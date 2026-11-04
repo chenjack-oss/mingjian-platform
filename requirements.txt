@@ -22,6 +22,9 @@ python-dotenv>=1.0
 # 文件上传（FastAPI 解析 multipart 必装，缺了会在导入阶段直接 RuntimeError）
 python-multipart>=0.0.9
 
+# 图存储（M5）：Neo4j 驱动（可选，未配 NEO4J_URI 时 graph_memory 降级跳过）
+neo4j>=5.0
+
 # LangGraph：图编排 + Postgres 检查点（P1 装配，P2 真正跑图）
 langgraph==1.2.14
 langgraph-checkpoint-postgres==3.1.2
@@ -45,7 +48,7 @@ redis>=5.0
 # P5：MCP 业务系统集成。
 # 注意是 mcp 2.x：2.0 起 FastMCP 改名 MCPServer，且所有字段改成 snake_case
 # （isError→is_error、structuredContent→structured_content、inputSchema→input_schema）。
-# 1.x 的代码在 2.x 上会 ModuleNotFoundError / AttributeError，面试问到要答得出这点。
+# 1.x 的代码在 2.x 上会 ModuleNotFoundError / AttributeError，升级前需确认兼容。
 mcp>=2.0,<3
 
 # P3：可观测（Langfuse trace）是**可选依赖**，放在 requirements-observe.txt 里。

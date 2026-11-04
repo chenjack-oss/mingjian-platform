@@ -14,16 +14,96 @@
 """
 from __future__ import annotations
 
+import asyncio
+import json
 from typing import Any, Dict, List, Optional
 
 from src import context
+from src.agent import embedding
 from src.db import repo
 from src.observe.logging_setup import get_logger
 
 logger = get_logger(__name__)
 
-# 注入上限：太多记忆会挤占上下文，且过时记忆比没有记忆更糟
+# 语义检索注入条数：按 query 召回 top-K（替换「全量前 20 条」）。
+# 记忆不是「越全越好」，是「对的时候注入对的那几条」。
+_SEARCH_TOP_K = 5
+
+# 全量回退上限：向量检索不可用（无 vec / embedding 降级）时的兜底，按 importance 取前 N。
 _MAX_INJECT = 20
+
+
+async def _encode_both(text: str):
+    """编码 dense + sparse，返回 (vec_json, sparse_json)。CPU 密集走 to_thread。"""
+    vec = await asyncio.to_thread(embedding.encode_dense, text)
+    svec = await asyncio.to_thread(embedding.encode_sparse, text)
+    return json.dumps(vec), json.dumps(svec)
+
+
+async def _extract_entities(content: str) -> List[Dict[str, str]]:
+    """LLM 提取专有名词实体。失败返回空列表。"""
+    prompt = (
+        "从下面这句话里提取【专有名词实体】（项目名、技术名、工具名、人名、公司名）。\n"
+        "规则：\n"
+        "1. 只提取专有名词（如「掌柜问数」「LangGraph」「BGE-M3」），不提取通用词（如「用户」「项目」）；\n"
+        "2. 输出 JSON 数组，每项 {\"name\":\"...\",\"type\":\"project|tech|tool|person|company\"}；\n"
+        "3. 没有就输出 []。\n\n"
+        f"记忆：{content}"
+    )
+    try:
+        from src.agent.core import build_model
+        model = build_model("direct")
+        resp = await model.ainvoke([("human", prompt)])
+        text = (getattr(resp, "content", "") or "").strip()
+        s = text.strip()
+        if s.startswith("```"):
+            s = s.strip("`")
+            if s.lower().startswith("json"):
+                s = s[4:]
+            s = s.strip()
+        i, j = s.find("["), s.rfind("]")
+        if i >= 0 and j > i:
+            s = s[i:j + 1]
+        import json as _json
+        data = _json.loads(s)
+        return data if isinstance(data, list) else []
+    except Exception as e:          # noqa: BLE001
+        logger.warning(f"[memory] 实体提取失败: {type(e).__name__}: {e}")
+        return []
+
+
+async def _link_entities_for(owner_id: str, memory_id: str, content: str) -> None:
+    """提取实体 + 落库 + 关联记忆 + 写关系图（失败不抛出，实体/图是增强不是必需）。"""
+    if not memory_id:
+        return
+    ents = await _extract_entities(content)
+    entity_names = []
+    for e in ents:
+        if not isinstance(e, dict):
+            continue
+        name = str(e.get("name", "")).strip()
+        if not name:
+            continue
+        etype = str(e.get("type", "tech")).strip()
+        eid = repo.upsert_entity(owner_id, name, etype)
+        if eid:
+            repo.link_memory_entity(memory_id, eid)
+        entity_names.append(name)
+
+    # M5：提取实体关系三元组 + 写 Neo4j 图（≥2 个实体才可能有关系，省 LLM 调用）
+    if len(entity_names) >= 2:
+        from src.agent import graph_memory as _graph
+        rels = await _graph.extract_relations(content)
+        for r in rels:
+            if not isinstance(r, dict):
+                continue
+            a = str(r.get("from", "")).strip()
+            b = str(r.get("to", "")).strip()
+            rel = str(r.get("relation", "related")).strip()
+            if a and b and a != b:
+                _graph.merge_entity(a, "entity")
+                _graph.merge_entity(b, "entity")
+                _graph.merge_relation(a, b, rel)
 
 
 def _model_fast():
@@ -66,13 +146,148 @@ async def extract_memories(user_id: str, session_id: str) -> None:
                 continue
             imp = int(f.get("importance", 1) or 1)
             imp = max(1, min(5, imp))
-            repo.upsert_memory(user_id, "user", kind, content,
-                               source_session=session_id, importance=imp)
+            # 向量化（BGE-M3 dense+sparse，CPU 密集 → to_thread 不阻塞事件循环）
+            vec, svec = await _encode_both(content)
+            mid = repo.upsert_memory(user_id, "user", kind, content,
+                                     source_session=session_id, importance=imp,
+                                     vec=vec, sparse_vec=svec)
+            # M4：提取实体 + 关联（异步 LLM，失败不致命）
+            await _link_entities_for(user_id, mid, content)
 
         repo.set_memory_extract(session_id, new_last)
         logger.info(f"[memory] 提炼完成：session={session_id} +{len(facts)} 条")
     except Exception as e:          # noqa: BLE001 记忆增强，失败不致命
         logger.warning(f"[memory] 提炼失败（忽略）: {type(e).__name__}: {e}")
+
+
+async def summarize_episode(user_id: str, session_id: str) -> None:
+    """会话结束时生成一条 episode（情节）摘要：做了什么 → 决策 → 结果。
+
+    与 extract_memories（提炼 fact/preference）互补：
+    - extract 抽「稳定事实/偏好」（跨会话有效）
+    - episode 存「本次会话做了什么」（跨会话连续性，recency 检索）
+
+    失败不抛出（记忆是增强，不是必需）。
+    """
+    try:
+        from src.db.engine import messages
+        from src.db import engine as db
+        rows = db.fetch_all(
+            messages.select()
+            .where(messages.c.session_id == session_id)
+            .order_by(messages.c.id.asc())
+            .limit(50)
+        )
+        if not rows:
+            return
+        dialogue = "\n".join(
+            f"{r['role']}: {r['content']}" for r in rows if r.get("content")
+        )[:6000]
+
+        summary = await _llm_summarize(dialogue)
+        if not summary:
+            return
+        vec, svec = await _encode_both(summary)
+        mid = repo.upsert_memory(user_id, "user", "episode", summary,
+                                 source_session=session_id, importance=2,
+                                 vec=vec, sparse_vec=svec)
+        await _link_entities_for(user_id, mid, summary)
+        logger.info(f"[memory] episode 总结完成：session={session_id}")
+        # M2：episode 累积到阈值就触发 reflection（episode → fact/preference）
+        # reflect_episodes 内部有阈值判断 + 幂等 + 兜底，这里直接 await 即可
+        await reflect_episodes(user_id)
+    except Exception as e:          # noqa: BLE001
+        logger.warning(f"[memory] episode 总结失败（忽略）: {type(e).__name__}: {e}")
+
+
+async def _llm_summarize(dialogue: str) -> str:
+    """用快模型生成会话摘要（一句话：做了什么 + 结论）。失败返回空串。"""
+    prompt = (
+        "用一句话总结这次对话用户做了什么、得出什么结论。\n"
+        "规则：\n"
+        "1. 只写「做了什么事 + 关键结论/决策」，不写寒暄；\n"
+        "2. 30 字以内；\n"
+        "3. 直接输出那句话，不要任何前缀。\n\n"
+        f"对话：\n{dialogue}"
+    )
+    try:
+        from src.agent.core import build_model
+        model = build_model("direct")
+        resp = await model.ainvoke([("human", prompt)])
+        text = (getattr(resp, "content", "") or "").strip()
+        return text[:200]
+    except Exception as e:          # noqa: BLE001
+        logger.warning(f"[memory] episode LLM 总结失败: {type(e).__name__}: {e}")
+        return ""
+
+
+# 未反思 episode 达到这个数才触发 reflection（避免每条 episode 都反思，浪费 token）
+_REFLECT_THRESHOLD = 10
+
+
+async def reflect_episodes(user_id: str, scope: str = "user") -> None:
+    """定期反思（M2）：把累积的 episode 提炼成稳定的 fact/preference。
+
+    触发条件：未反思的 episode 数量 >= _REFLECT_THRESHOLD。
+    幂等：反思后标记 reflected_at，重复调用不会重复反思同一批 episode。
+    失败不抛出（记忆是增强，不是必需）。
+    """
+    try:
+        eps = repo.list_unreflected_episodes(user_id, scope, limit=20)
+        if len(eps) < _REFLECT_THRESHOLD:
+            return
+        text = "\n".join(f"- {e['content']}" for e in eps if e.get("content"))
+        facts = await _llm_reflect(text)
+        for f in facts:
+            content = str(f.get("content", "")).strip()
+            kind = str(f.get("kind", "")).strip()
+            if not content or kind not in ("fact", "preference"):
+                continue
+            imp = int(f.get("importance", 1) or 1)
+            imp = max(1, min(5, imp))
+            vec, svec = await _encode_both(content)
+            mid = repo.upsert_memory(user_id, scope, kind, content, importance=imp,
+                                     vec=vec, sparse_vec=svec)
+            await _link_entities_for(user_id, mid, content)
+        repo.mark_episodes_reflected(user_id, [e["id"] for e in eps])
+        logger.info(f"[memory] reflection 完成：user={user_id} "
+                    f"{len(eps)} 条 episode → {len(facts)} 条事实/偏好")
+    except Exception as e:          # noqa: BLE001
+        logger.warning(f"[memory] reflection 失败（忽略）: {type(e).__name__}: {e}")
+
+
+async def _llm_reflect(episodes_text: str) -> List[Dict[str, Any]]:
+    """从 episode 摘要反思出稳定的 fact/preference。失败返回空列表。"""
+    import json as _json
+    prompt = (
+        "下面是关于用户的一批「会话摘要」。从中提炼出【稳定、跨会话有效】的事实和偏好。\n"
+        "规则：\n"
+        "1. 只提取长期有效的信息（身份、技术栈、稳定的偏好、反复出现的主题）；\n"
+        "2. 忽略一次性的、临时的事项（某次的具体操作、某次的临时问题）；\n"
+        "3. 输出 JSON 数组，每项 {\"content\":\"...\",\"kind\":\"fact|preference\","
+        "\"importance\":1~5}；\n"
+        "4. 没有可提取的就输出 []。\n\n"
+        f"会话摘要：\n{episodes_text}"
+    )
+    try:
+        from src.agent.core import build_model
+        model = build_model("direct")
+        resp = await model.ainvoke([("human", prompt)])
+        text = (getattr(resp, "content", "") or "").strip()
+        s = text.strip()
+        if s.startswith("```"):
+            s = s.strip("`")
+            if s.lower().startswith("json"):
+                s = s[4:]
+            s = s.strip()
+        i, j = s.find("["), s.rfind("]")
+        if i >= 0 and j > i:
+            s = s[i:j + 1]
+        data = _json.loads(s)
+        return data if isinstance(data, list) else []
+    except Exception as e:          # noqa: BLE001
+        logger.warning(f"[memory] reflection LLM 失败: {type(e).__name__}: {e}")
+        return []
 
 
 async def _llm_extract(user_id: str, dialogue: str) -> List[Dict[str, Any]]:
@@ -115,28 +330,52 @@ def format_memories(mems: List[Dict[str, Any]]) -> str:
     if not mems:
         return ""
     lines = ["## 关于用户的已知信息（若与当前请求无关请忽略）"]
+    _tag = {"fact": "事实", "preference": "偏好", "episode": "经历"}
     for m in mems:
-        tag = "偏好" if m.get("kind") == "preference" else "事实"
+        tag = _tag.get(m.get("kind"), "事实")
         lines.append(f"- [{tag}] {m.get('content', '')}")
     return "\n".join(lines) + "\n"
 
 
-def inject_memories(owner_id: str, org_id: str = "") -> str:
-    """装配记忆文本块：用户级 + 组织级（若提供 org_id）。"""
-    parts = []
-    try:
-        user_mems = repo.list_memories(owner_id, "user",
-                                       kinds=("fact", "preference"),
-                                       limit=_MAX_INJECT)
-        parts.append(format_memories(user_mems))
-    except Exception as e:          # noqa: BLE001
-        logger.warning(f"[memory] 用户记忆读取失败: {type(e).__name__}: {e}")
-    if org_id:
+async def inject_memories(owner_id: str, org_id: str = "",
+                          query: str = "") -> str:
+    """装配记忆文本块：按 query 语义检索 top-K（替换「全量前 20 条」）。
+
+    🔴 语义检索依赖 BGE-M3（生产）。本地 mock 向量无语义，检索无意义 → 回退全量，
+    保持原行为（本地开发不受影响，生产才走语义检索）。
+    记忆是「增强」不是「必需」：任何一步失败都回退全量 / 静默跳过，不阻塞主链路。
+    """
+    def _full_inject(oid: str, scope: str) -> str:
         try:
-            org_mems = repo.list_memories(org_id, "org",
-                                          kinds=("fact", "preference"),
-                                          limit=_MAX_INJECT)
-            parts.append(format_memories(org_mems))
+            mems = repo.list_memories(oid, scope,
+                                      kinds=("fact", "preference"),
+                                      limit=_MAX_INJECT)
+            return format_memories(mems)
         except Exception as e:      # noqa: BLE001
-            logger.warning(f"[memory] 组织记忆读取失败: {type(e).__name__}: {e}")
+            logger.warning(f"[memory] 记忆读取失败: {type(e).__name__}: {e}")
+            return ""
+
+    parts = []
+    if embedding.backend() == "bge-m3" and query:
+        try:
+            qvec = await asyncio.to_thread(embedding.encode_dense, query)
+            qsparse = await asyncio.to_thread(embedding.encode_sparse, query)
+            # 双路召回（dense 语义 + sparse 关键词）+ 实体命中 + importance/recency 排序
+            user_mems = repo.search_memories(
+                owner_id, "user", qvec, query_sparse=qsparse,
+                query=query, kinds=("fact", "preference", "episode"),
+                limit=_SEARCH_TOP_K)
+            if user_mems:
+                parts.append(format_memories(user_mems))
+            else:
+                # 双路检索无结果（向量化未完成）→ 回退全量
+                parts.append(_full_inject(owner_id, "user"))
+        except Exception as e:      # noqa: BLE001 检索失败回退全量
+            logger.warning(f"[memory] 检索失败（回退全量）: {type(e).__name__}: {e}")
+            parts.append(_full_inject(owner_id, "user"))
+    else:
+        parts.append(_full_inject(owner_id, "user"))
+
+    if org_id:
+        parts.append(_full_inject(org_id, "org"))
     return "\n".join(p for p in parts if p)

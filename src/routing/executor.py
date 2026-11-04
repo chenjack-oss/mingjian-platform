@@ -13,6 +13,7 @@ import os
 from typing import Any, Dict, List
 
 from src.agent import core
+from src.config import settings
 from src.routing.tiers import AGENT_TIERS, RAG, RESEARCH, TIER_META
 from src.observe.logging_setup import get_logger
 
@@ -110,10 +111,31 @@ async def execute(query: str, history: List[Dict[str, str]], tier: str,
     if tier == RESEARCH:
         try:
             from src.agent import orchestrator
-            orchestration = await orchestrator.orchestrate(query)
+            # S2：规划确认中断。开关打开时，复杂任务规划后先 interrupt 等人工确认，
+            # 而不是直接跑 125 秒才发现方向错。默认关闭（MJ_PLAN_CONFIRM=0），
+            # 不影响现有行为。
+            if settings.plan_confirm:
+                from src import context as _ctx
+                from src.identity.namespace import make_plan_thread_id
+                from src.agent.exceptions import PlanInterrupted
+                _uid = _ctx.get_user_id() or ""
+                _sid = _ctx.get_session_id() or ""
+                # 🔴 编排图用独立的 plan: 命名空间，绝不能与主图共用 thread_id，
+                #    否则两张图的 checkpoint 互相覆盖（见 namespace.make_plan_thread_id）。
+                _plan_tid = make_plan_thread_id(_uid, _sid)
+                orchestration = await orchestrator.orchestrate_with_interrupt(
+                    query, _plan_tid)
+                if orchestration.get("interrupted"):
+                    # 中断不是错误：穿透到 jobs 层标 interrupted，等人工确认
+                    raise PlanInterrupted(orchestration)
+            else:
+                orchestration = await orchestrator.orchestrate(query)
             plan_text = orchestration.get("plan_text", "")
             if plan_text:
                 effective_query = f"{plan_text}\n\n{query}"
+        except PlanInterrupted:
+            # 直接往上抛：中断信号必须穿透，不能被下面的 except Exception 吞掉
+            raise
         except Exception as e:      # noqa: BLE001 编排失败降级为原问题直跑
             logger.warning(f"编排前置失败（降级直跑）: {type(e).__name__}: {e}")
             orchestration = {}

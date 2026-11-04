@@ -830,6 +830,30 @@ async function trackTask(task){
     e.innerHTML = '<span class="tag bad">'+d.error+'</span>';
     w.appendChild(e);
   }
+  if(cur === 'stalled'){
+    // 崩溃恢复：stalled 优先给「从断点继续」（真续跑，从 checkpoint 接着跑），
+    // 兜底给「重试」（重跑，从头再来）。续跑比重跑省 token、不重复已完成的工具调用，
+    // 所以按钮顺序上续跑在前。
+    const rbtn = document.createElement('button'); rbtn.className='act'; rbtn.textContent='从断点继续';
+    rbtn.onclick = async ()=>{
+      rbtn.disabled = true; rbtn.textContent='续跑中…';
+      // 后端会先探测能不能续（/v1/resume/tasks 未 confirm 时返回 state+risk），
+      // 这里直接 confirm=true 触发；若不可续，后端返回 409 带 reason。
+      const rr = await api('/v1/resume/tasks/'+tid,
+        {method:'POST', body:JSON.stringify({confirm:true})});
+      if(rr.ok){
+        w.remove();
+        await trackTask({id:tid, tier:task.tier});
+      }else{
+        rbtn.disabled=false; rbtn.textContent='从断点继续';
+        let msg='续跑失败'; try{ msg=(await rr.json()).reason||(await rr.json()).detail||msg; }catch(e){}
+        const hint = document.createElement('div'); hint.className='meta';
+        hint.innerHTML = '<span class="tag bad">'+esc(msg)+'</span>';
+        w.appendChild(hint);
+      }
+    };
+    acts.appendChild(rbtn);
+  }
   if(cur === 'stalled' || cur === 'failure'){
     const rb = document.createElement('button'); rb.className='act'; rb.textContent='重试';
     rb.onclick = async ()=>{

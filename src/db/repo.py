@@ -17,8 +17,9 @@ from typing import Any, Dict, List, Optional
 import sqlalchemy as sa
 
 from src.db import engine as db
-from src.db.engine import (audit, files, memories, memory_extracts, messages,
-                           org_members, orgs, sessions, tasks, usage, users)
+from src.db.engine import (audit, entities, files, memories, memory_entities,
+                           memory_extracts, messages, org_members, orgs,
+                           sessions, tasks, usage, users)
 from src.identity import keys
 from src.config import settings
 
@@ -448,11 +449,16 @@ def update_task(task_id: str, **fields) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 def upsert_memory(owner_id: str, scope: str, kind: str, content: str,
                   source_session: str = "", importance: int = 1,
-                  memory_id: str = "") -> str:
+                  memory_id: str = "", vec: str = "", sparse_vec: str = "",
+                  occurred_at=None) -> str:
     """写入一条记忆。同 owner+scope+kind+content 存在时更新 importance，否则新建。
 
     返回 memory_id。用"内容相等"做去重（而非 exact 匹配）需要额外字段，
     P-1 先做最简：同 content 就更新 importance 取较大值。
+
+    vec：dense 向量（JSON 序列化字符串），语义检索用；空串 = 未向量化。
+    sparse_vec：sparse 词项权重（JSON），关键词检索用；空串 = 未向量化。
+    occurred_at：事件发生时间（M3 时间推理用），None = 用 created_at。
     """
     existing = db.fetch_all(
         memories.select()
@@ -473,6 +479,7 @@ def upsert_memory(owner_id: str, scope: str, kind: str, content: str,
     db.execute(memories.insert().values(
         id=mid, scope=scope, owner_id=owner_id, kind=kind, content=content,
         source_session=source_session or None, importance=importance,
+        vec=vec or None, sparse_vec=sparse_vec or None, occurred_at=occurred_at,
     ))
     return mid
 
@@ -488,6 +495,249 @@ def list_memories(owner_id: str, scope: str = "user", kinds: tuple = (),
     if kinds:
         stmt = stmt.where(memories.c.kind.in_(kinds))
     return db.fetch_all(stmt)
+
+
+def search_memories_by_vec(owner_id: str, scope: str, query_vec: List[float],
+                           kinds: tuple = (), limit: int = 5,
+                           floor: float = 0.0) -> List[Dict[str, Any]]:
+    """按余弦相似度检索记忆（应用层算）。
+
+    🔴 为什么应用层算而不是 PGVector：记忆量小（每 owner 几百条），O(n) 余弦秒级够用，
+    且 SQLite/Postgres 方言无关（本地可测）。量大（万级以上）再上 PGVector 原生索引。
+
+    返回带 `_score` 字段的记忆列表，按相似度降序。floor 为最低相似度阈值（过滤无关）。
+    """
+    stmt = (memories.select()
+            .where(memories.c.owner_id == owner_id)
+            .where(memories.c.scope == scope)
+            .where(memories.c.vec.isnot(None)))
+    if kinds:
+        stmt = stmt.where(memories.c.kind.in_(kinds))
+    rows = db.fetch_all(stmt)
+    if not rows or not query_vec:
+        return []
+
+    scored = []
+    for r in rows:
+        try:
+            import json as _json
+            v = _json.loads(r["vec"])
+        except Exception:        # noqa: BLE001 脏向量跳过
+            continue
+        s = _cosine(query_vec, v)
+        if s < floor:
+            continue
+        r["_score"] = s
+        scored.append(r)
+    scored.sort(key=lambda x: x["_score"], reverse=True)
+    return scored[:limit]
+
+
+def _cosine(a: List[float], b: List[float]) -> float:
+    """余弦相似度。维度不一致或零向量返回 0。"""
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(y * y for y in b) ** 0.5
+    if na == 0 or nb == 0:
+        return 0.0
+    return dot / (na * nb)
+
+
+def search_memories(owner_id: str, scope: str, query_dense: List[float],
+                    query_sparse: Optional[Dict[str, float]] = None,
+                    query: str = "", kinds: tuple = (), limit: int = 5,
+                    now=None) -> List[Dict[str, Any]]:
+    """双路召回（dense 语义 + sparse 关键词）+ 实体命中 + importance/recency 融合排序。
+
+    返回带 _score / _dense / _sparse / _ent 的记忆列表，按融合分降序。
+    query：当前提问原文，用于实体命中加分（包含记忆关联的实体名则加分）。
+    now 为 None 时用当前时间（时间衰减的基准，测试可注入固定值）。
+    """
+    stmt = (memories.select()
+            .where(memories.c.owner_id == owner_id)
+            .where(memories.c.scope == scope)
+            .where(memories.c.vec.isnot(None)))
+    if kinds:
+        stmt = stmt.where(memories.c.kind.in_(kinds))
+    rows = db.fetch_all(stmt)
+    if not rows or not query_dense:
+        return []
+
+    if now is None:
+        now = dt.datetime.now(dt.timezone.utc)
+
+    # 批量查实体名（实体命中加分用），一次 JOIN 查完
+    entity_map = get_memory_entity_names([r["id"] for r in rows])
+
+    scored = []
+    for r in rows:
+        try:
+            import json as _json
+            v = _json.loads(r["vec"])
+        except Exception:        # noqa: BLE001 脏向量跳过
+            continue
+        dense = _cosine(query_dense, v)
+        sparse = 0.0
+        if query_sparse and r.get("sparse_vec"):
+            try:
+                sv = _json.loads(r["sparse_vec"])
+                sparse = _sparse_cos(query_sparse, sv)
+            except Exception:    # noqa: BLE001
+                sparse = 0.0
+        imp = _norm_importance(r.get("importance") or 1)
+        ts = r.get("occurred_at") or r.get("created_at")
+        rec = _recency(ts, now, r.get("kind"))
+        ent = _entity_boost(query or "", entity_map.get(r["id"], []))
+        r["_score"] = _fuse(dense, sparse, imp, rec, ent, r.get("kind"))
+        r["_dense"] = dense
+        r["_sparse"] = sparse
+        r["_ent"] = ent
+        scored.append(r)
+    scored.sort(key=lambda x: x["_score"], reverse=True)
+    return scored[:limit]
+
+
+def _sparse_cos(q: Dict[str, float], m: Dict[str, float]) -> float:
+    """稀疏余弦：公共词项内积 / (||q|| × ||m||)。归一化到 0~1，与 dense 同量纲。"""
+    if not q or not m:
+        return 0.0
+    dot = sum(w * m.get(k, 0.0) for k, w in q.items())
+    nq = (sum(w * w for w in q.values())) ** 0.5
+    nm = (sum(w * w for w in m.values())) ** 0.5
+    if nq == 0 or nm == 0:
+        return 0.0
+    return dot / (nq * nm)
+
+
+def _norm_importance(imp) -> float:
+    """importance 1~5 归一化到 0~1。"""
+    try:
+        return max(0.0, min(1.0, (int(imp) - 1) / 4.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _recency(ts, now, kind: str) -> float:
+    """时间衰减：0~1，越新越接近 1。episode 半衰期短（7 天），fact/preference 长（90 天）。"""
+    if ts is None:
+        return 0.5  # 无时间信息，中性
+    try:
+        age = (now - ts).total_seconds()
+    except (TypeError, OverflowError):
+        # 时区不一致（aware vs naive）：SQLite 读出是 naive，now 可能是 aware
+        # 去掉 tzinfo 再算（只关心「时间差」，不关心绝对时区）
+        try:
+            age = (now.replace(tzinfo=None) - ts.replace(tzinfo=None)).total_seconds()
+        except Exception:        # noqa: BLE001
+            return 0.5
+    half_life = {"fact": 90 * 86400, "preference": 90 * 86400,
+                 "episode": 7 * 86400}.get(kind, 30 * 86400)
+    return 0.5 ** (age / half_life)
+
+
+def _fuse(dense: float, sparse: float, imp: float, rec: float,
+          ent: float, kind: str) -> float:
+    """加权融合：dense 主导（语义），sparse 关键词补充，ent 实体命中，imp/rec 微调。"""
+    w = {
+        "fact":       {"dense": 0.50, "sparse": 0.27, "imp": 0.05, "rec": 0.10, "ent": 0.08},
+        "preference": {"dense": 0.42, "sparse": 0.23, "imp": 0.18, "rec": 0.10, "ent": 0.07},
+        "episode":    {"dense": 0.32, "sparse": 0.18, "imp": 0.10, "rec": 0.35, "ent": 0.05},
+    }.get(kind, {"dense": 0.50, "sparse": 0.27, "imp": 0.05, "rec": 0.10, "ent": 0.08})
+    return (w["dense"] * dense + w["sparse"] * sparse +
+            w["imp"] * imp + w["rec"] * rec + w["ent"] * ent)
+
+
+def _entity_boost(query: str, names: List[str]) -> float:
+    """实体命中加分：query 包含记忆关联的实体名 → 每个命中 +0.1，封顶 0.2。"""
+    if not query or not names:
+        return 0.0
+    hits = sum(1 for n in names if n and n in query)
+    return min(0.2, hits * 0.1)
+
+
+def list_unreflected_episodes(owner_id: str, scope: str = "user",
+                              limit: int = 20) -> List[Dict[str, Any]]:
+    """取「未反思」的 episode（reflected_at IS NULL），按时间升序。M2 reflection 用。"""
+    return db.fetch_all(
+        memories.select()
+        .where(memories.c.owner_id == owner_id)
+        .where(memories.c.scope == scope)
+        .where(memories.c.kind == "episode")
+        .where(memories.c.reflected_at.is_(None))
+        .order_by(memories.c.created_at.asc())
+        .limit(limit)
+    )
+
+
+def mark_episodes_reflected(owner_id: str, ids: List[str]) -> int:
+    """标记 episode 已反思（reflected_at=now）。返回影响行数。"""
+    if not ids:
+        return 0
+    res = db.execute(
+        memories.update()
+        .where(memories.c.owner_id == owner_id)
+        .where(memories.c.id.in_(ids))
+        .values(reflected_at=sa.func.now())
+    )
+    return int(res.rowcount or 0)
+
+
+def upsert_entity(owner_id: str, name: str, etype: str = "tech") -> str:
+    """写入实体（同 owner+name 去重）。返回 entity_id。"""
+    name = (name or "").strip()
+    if not name:
+        return ""
+    existing = db.fetch_all(
+        entities.select()
+        .where(entities.c.owner_id == owner_id)
+        .where(entities.c.name == name)
+        .limit(1)
+    )
+    if existing:
+        return existing[0]["id"]
+    eid = keys.new_id("ent")
+    try:
+        db.execute(entities.insert().values(
+            id=eid, owner_id=owner_id, name=name, etype=etype,
+        ))
+        return eid
+    except Exception:        # noqa: BLE001 并发下唯一约束冲突，读回已存在的
+        again = db.fetch_all(
+            entities.select()
+            .where(entities.c.owner_id == owner_id)
+            .where(entities.c.name == name)
+            .limit(1)
+        )
+        return again[0]["id"] if again else ""
+
+
+def link_memory_entity(memory_id: str, entity_id: str) -> None:
+    """建立记忆 ↔ 实体关联（幂等：联合主键，重复插入忽略）。"""
+    if not memory_id or not entity_id:
+        return
+    try:
+        db.execute(memory_entities.insert().values(
+            memory_id=memory_id, entity_id=entity_id,
+        ))
+    except Exception:        # noqa: BLE001 联合主键冲突 = 已关联，忽略
+        pass
+
+
+def get_memory_entity_names(memory_ids: List[str]) -> Dict[str, List[str]]:
+    """批量查记忆关联的实体名，返回 {memory_id: [entity_name, ...]}。"""
+    if not memory_ids:
+        return {}
+    rows = db.fetch_all(
+        sa.select(memory_entities.c.memory_id, entities.c.name)
+        .join(entities, entities.c.id == memory_entities.c.entity_id)
+        .where(memory_entities.c.memory_id.in_(memory_ids))
+    )
+    out: Dict[str, List[str]] = {}
+    for r in rows:
+        out.setdefault(r["memory_id"], []).append(r["name"])
+    return out
 
 
 def delete_memory(owner_id: str, memory_id: str) -> bool:

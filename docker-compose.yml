@@ -62,6 +62,7 @@ services:
       # 两个服务都声明同一个 image: mingjian-platform:latest，compose 只会构建一次。
       args:
         INSTALL_RAG: "1"
+        INSTALL_OBSERVE: "1"
         DEBIAN_MIRROR: http://mirrors.tencentyun.com/debian
         DEBIAN_SECURITY_MIRROR: http://mirrors.tencentyun.com/debian-security
     image: mingjian-platform:latest
@@ -148,6 +149,7 @@ services:
       # 结果是 rag MCP 子进程起不来，且报错发生在运行时而非构建时，极难排查。
       args:
         INSTALL_RAG: "1"
+        INSTALL_OBSERVE: "1"
         DEBIAN_MIRROR: http://mirrors.tencentyun.com/debian
         DEBIAN_SECURITY_MIRROR: http://mirrors.tencentyun.com/debian-security
     image: mingjian-platform:latest
@@ -161,6 +163,10 @@ services:
       MJ_REDIS_URL: redis://redis:6379/0
       MJ_STORAGE_ROOT: /app/.data/files
       MJ_BUSINESS_DB: /app/.data/business/business.db
+      # 记忆向量化（2026-11-03）：BGE-M3 独立加载，不依赖 rag 容器
+      # （记忆是明辨自己的核心能力，不该绑在「知识库服务」的可用性上）
+      BGE_M3_PATH: /opt/models/bge-m3
+      MJ_EMBEDDING_BACKEND: bge-m3
       # 允许用宿主机环境变量临时覆盖，方便做混沌实验
       # （例：MJ_TASK_VISIBILITY_TIMEOUT=60 docker compose up -d worker，
       #   用来验证"worker 被 kill 后任务会被重新投递"）
@@ -173,6 +179,8 @@ services:
     volumes:
       - filedata:/app/.data/files
       - businessdata:/app/.data/business
+      # 记忆向量化：BGE-M3 权重（只读挂载，与 api/rag 共用宿主机权重）
+      - /home/ubuntu/models:/opt/models:ro
     networks: [mjnet]
     restart: unless-stopped
     # worker 没有 HTTP 端口，Dockerfile 里那条 curl /health 的 HEALTHCHECK 用在它身上必然失败，
@@ -224,6 +232,24 @@ services:
     networks: [mjnet]
     restart: unless-stopped
 
+  # ---------------------------------------------------------------------------
+  # Neo4j 图数据库（M5）：实体关系图存储 + 多跳遍历。
+  # 只对内部网络暴露 Bolt（7687），api/worker 通过 graph_memory.py 连它。
+  # Neo4j 是可选组件：未配 NEO4J_URI 或没装驱动时，实体关系退化为 PG 实体表查询。
+  # ---------------------------------------------------------------------------
+  neo4j:
+    image: neo4j:5-community
+    container_name: mingjian-platform-neo4j
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-mingjian}
+      # 服务器内存有限（~7.4G），显式压内存，避免 Neo4j 默认按机器内存狂吃
+      NEO4J_server_memory_heap_max__size: 512m
+      NEO4J_server_memory_pagecache_size: 256m
+    volumes:
+      - neo4jdata:/data
+    networks: [mjnet]
+    restart: unless-stopped
+
 volumes:
   pgdata:
   filedata:
@@ -232,6 +258,8 @@ volumes:
   redisdata:
   # P5：业务库（订单/库存/工单）。丢了也不致命 —— 种子确定性，重启会重建同数据
   businessdata:
+  # M5：Neo4j 图数据
+  neo4jdata:
 
 networks:
   mjnet:

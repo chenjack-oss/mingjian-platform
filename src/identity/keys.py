@@ -19,7 +19,7 @@ import secrets
 
 
 ID_PREFIX = {"user": "u_", "session": "s_", "file": "f_", "task": "t_",
-             "mem": "m_", "org": "o_"}
+             "mem": "m_", "org": "o_", "ent": "e_"}
 KEY_PREFIX = "mj_"
 
 

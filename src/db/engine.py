@@ -154,6 +154,10 @@ memories = sa.Table(
     sa.Column("content", sa.Text, nullable=False),               # 提炼后的原子事实
     sa.Column("source_session", sa.String(64), nullable=True),   # 溯源
     sa.Column("importance", sa.Integer, nullable=False, default=1),  # 1~5
+    sa.Column("vec", sa.Text, nullable=True),                    # dense 向量（JSON 序列化，语义检索用）
+    sa.Column("sparse_vec", sa.Text, nullable=True),             # sparse 词项权重（JSON 序列化，关键词检索用，M3）
+    sa.Column("occurred_at", sa.DateTime(timezone=True), nullable=True),  # 事件发生时间（M3 时间推理用，≠created_at）
+    sa.Column("reflected_at", sa.DateTime(timezone=True), nullable=True),  # episode 被 reflection 提炼的时间（NULL=未反思，M2 用）
     sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
     sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
 )
@@ -164,6 +168,26 @@ memory_extracts = sa.Table(
     sa.Column("session_id", sa.String(64), primary_key=True),
     sa.Column("last_message_id", sa.Integer, nullable=False, default=0),
     sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+)
+
+# 实体（M4 图检索起步）：从记忆里抽出的实体（人名/项目/工具/技术名词）。
+# 同 owner 同 name 唯一（upsert 去重），用于「实体查询 + 检索加分」。
+entities = sa.Table(
+    "entities", metadata,
+    sa.Column("id", sa.String(64), primary_key=True),           # e_xxxx
+    sa.Column("owner_id", sa.String(64), nullable=False, index=True),
+    sa.Column("name", sa.String(128), nullable=False),           # 实体名
+    sa.Column("etype", sa.String(32), nullable=False, default="tech"),  # person/project/tool/tech/company
+    sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    sa.UniqueConstraint("owner_id", "name", name="uq_entity_owner_name"),
+)
+
+# 记忆 ↔ 实体 多对多关联（M4 实体链接）。
+memory_entities = sa.Table(
+    "memory_entities", metadata,
+    sa.Column("memory_id", sa.String(64), nullable=False, index=True),
+    sa.Column("entity_id", sa.String(64), nullable=False),
+    sa.PrimaryKeyConstraint("memory_id", "entity_id", name="pk_memory_entity"),
 )
 
 # 审计日志（P-4）：关键操作留痕，中台"可运营"的合规底线。
@@ -292,6 +316,13 @@ def _migrate_add_column_if_missing() -> None:
             "phase_timings": "JSON",
             "interrupt_count": "INTEGER NOT NULL DEFAULT 0",
             "retry_count": "INTEGER NOT NULL DEFAULT 0",
+        },
+        "memories": {
+            # 记忆向量化（2026-11-03 补）：dense 向量（JSON）+ sparse 词项权重 + 事件发生时间 + reflection 标记
+            "vec": "TEXT",
+            "sparse_vec": "TEXT",
+            "occurred_at": "TIMESTAMP",
+            "reflected_at": "TIMESTAMP",
         },
     }
 

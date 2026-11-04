@@ -260,6 +260,9 @@ async def tools_for_tier(tier: str) -> List[Any]:
                                         write_document)
     from src.capabilities.search import internet_search
     from src.agent.subagents import registry
+    # 工具级 exactly-once：给所有工具包一层幂等（断点续跑时防 superstep 重放重复执行）。
+    # 只对 StructuredTool 生效，非工具对象透传；用环境变量 MJ_TOOL_IDEMPOTENCY 可关。
+    from src.resume import toolwrap as _tw
 
     if tier == "direct":
         return []
@@ -288,17 +291,19 @@ async def tools_for_tier(tier: str) -> List[Any]:
 
     if tier == "tool":
         # tool 档不挂子智能体，文件工具由主智能体自己握（写文档在这里是主智能体直用）
-        return [list_my_files, read_uploaded_file, write_document] + await _mcp_kept()
+        return _tw.wrap_tools(
+            [list_my_files, read_uploaded_file, write_document] + await _mcp_kept())
 
     if tier == "rag":
         # P5：知识库已通过 MCP 接入（kb_search / kb_lookup / kb_stats）。
         # P6：这三个工具改由 kb-analyst 子智能体持有，主智能体只剩派发权。
-        return [list_my_files, read_uploaded_file, write_document] + await _mcp_kept()
+        return _tw.wrap_tools(
+            [list_my_files, read_uploaded_file, write_document] + await _mcp_kept())
 
     # auto / research：内置工具也参与剥离（research 档下 web/doc 子智能体后，
     # 主智能体手里的 internet_search / write_document 要摘掉，否则不派发）
     builtins = [internet_search, list_my_files, read_uploaded_file, write_document]
-    return _strip(builtins) + await _mcp_kept()
+    return _tw.wrap_tools(_strip(builtins) + await _mcp_kept())
 
 
 # ---------------------------------------------------------------------------
@@ -477,66 +482,26 @@ def compose_input(query: str, tier: str) -> str:
 # ---------------------------------------------------------------------------
 # 执行（产出事件流）
 # ---------------------------------------------------------------------------
-async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
-                    thread_id: str, provider: Any = None
-                    ) -> AsyncIterator[Dict[str, Any]]:
+def recursion_limit() -> int:
+    """图递归上限（首跑与续跑共用同一环境变量、同一默认值，保证行为一致）。"""
+    return int(os.getenv("MJ_RECURSION_LIMIT", "80"))
+
+
+async def _stream_graph(graph: Any, stream_input: Any,
+                        config: Dict[str, Any],
+                        initial_text: str = ""
+                        ) -> AsyncIterator[Dict[str, Any]]:
+    """把图的 astream 事件流转成平台事件协议（token/tool/error/done）。
+
+    这是「首跑」与「续跑」共用的唯一解析路径（P-4 正式集成后，续跑不再复制一份）。
+
+    :param stream_input: 首跑传 ``{"messages": [...]}``，续跑传 ``None``
+        （LangGraph 约定：None = 从最后一个 checkpoint 继续，messages = 新一轮）。
+        **这一个参数就是「续跑」与「新一轮」的全部区别**，调用方必须显式表态。
+    :param initial_text: 续跑前已经生成过的文本。只在本次没有产出任何新 AI 文本时兜底，
+        不参与拼接（拼接会和本次重新生成的内容重复）。首跑传空串即可。
     """
-    异步产出事件：{"type": "token"|"tool"|"done"|"error", ...}
-
-    为什么做成事件流而不是等跑完再返回：
-    旧项目的调研要 165~186s 且全程只在节点边界推事件，中间几十秒完全黑屏。
-    有了 token 级事件，用户"感知延迟"会大幅下降（P3 再把它接到前端）。
-    """
-    from langchain_core.messages import AIMessageChunk, HumanMessage
-
-    # effort（推理强度）从 ContextVar 读取 —— run_agent 不接收 effort 参数，
-    # 避免改 executor/service 的调用链；请求边界已在 bind() 时 set 好。
-    # 空串 = 用户没选，走模型默认（high）。
-    from src import context as _ctx
-    _effort = _ctx.get_effort() or ""
-
-    # 能力边界前置门控：越权写操作 / 外部事务（订票、发邮件、打印）在**进图之前**拒掉。
-    # 为什么不在出口改：流式已经把错误内容吐给用户了，且模型已经烧掉一轮工具调用。
-    # 为什么不用 prompt 兜：prompt 是软约束，实测仍会"先查一次、查不到再编一个"。
-    # 放在 get_graph 之前 —— 拒答不需要建图，也就不会加载工具、不会产生任何 token。
-    from src.capabilities import capability_gate as _gate
-    _refusal = _gate.preflight(query)
-    if _refusal:
-        yield {"type": "token", "text": _refusal}
-        yield {"type": "done", "content": _refusal, "usage": {}}
-        return
-
-    # provider 非空 = 走备用供应商（由 executor 在主链路不可用时传入）
-    graph = await get_graph(tier, _effort, provider)
-
-    messages = []
-    # P-1：长期记忆注入。放在 history 最前面，作为一条带标记的"上下文提示"，
-    # 而不是 system prompt（system 是档位相关的，记忆是用户相关的，两者正交）。
-    # 用 ContextVar 拿 user_id —— run_agent 本身不接收 user_id 参数，
-    # 避免改 executor/service 的调用链；请求边界已在 bind() 时 set 好。
-    # 记忆是"增强"不是"必需"：读取失败、为空都静默跳过，绝不阻塞主链路。
-    try:
-        from src import context as _ctx
-        from src.agent import memory as _mem
-        _uid = _ctx.get_user_id() or ""
-        if _uid:
-            _block = _mem.inject_memories(_uid)
-            if _block:
-                messages.append(HumanMessage(content=_block))
-    except Exception:   # noqa: BLE001 记忆注入失败不致命
-        pass
-    for h in history or []:
-        if h.get("role") == "user":
-            messages.append(HumanMessage(content=h.get("content", "")))
-        else:
-            from langchain_core.messages import AIMessage
-            messages.append(AIMessage(content=h.get("content", "")))
-    messages.append(HumanMessage(content=compose_input(query, tier)))
-
-    config = {
-        "configurable": {"thread_id": thread_id},
-        "recursion_limit": int(os.getenv("MJ_RECURSION_LIMIT", "80")),
-    }
+    from langchain_core.messages import AIMessageChunk
 
     final_text = ""
     # 只保留**最后一条** AI 消息的文本。
@@ -552,8 +517,7 @@ async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
     # 累加会直接翻倍，数字就假了。取最后一个非空值是两种情况下都安全的做法。
     usage_seen: Dict[str, int] = {}
     try:
-        async for chunk in graph.astream({"messages": messages},
-                                         config=config,
+        async for chunk in graph.astream(stream_input, config=config,
                                          stream_mode="messages"):
             msg, meta = chunk if isinstance(chunk, tuple) else (chunk, {})
             node = (meta or {}).get("langgraph_node", "")
@@ -595,6 +559,74 @@ async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
         yield {"type": "error", "error": f"{type(e).__name__}: {e}"}
         return
 
-    if not final_text:
-        final_text = "（模型未返回内容）"
-    yield {"type": "done", "content": final_text, "usage": usage_seen}
+    content = final_text or initial_text
+    if not content:
+        content = "（模型未返回内容）"
+    yield {"type": "done", "content": content, "usage": usage_seen}
+
+
+async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
+                    thread_id: str, provider: Any = None
+                    ) -> AsyncIterator[Dict[str, Any]]:
+    """
+    异步产出事件：{"type": "token"|"tool"|"done"|"error", ...}
+
+    为什么做成事件流而不是等跑完再返回：
+    旧项目的调研要 165~186s 且全程只在节点边界推事件，中间几十秒完全黑屏。
+    有了 token 级事件，用户"感知延迟"会大幅下降（P3 再把它接到前端）。
+    """
+    from langchain_core.messages import HumanMessage
+
+    # effort（推理强度）从 ContextVar 读取 —— run_agent 不接收 effort 参数，
+    # 避免改 executor/service 的调用链；请求边界已在 bind() 时 set 好。
+    # 空串 = 用户没选，走模型默认（high）。
+    from src import context as _ctx
+    _effort = _ctx.get_effort() or ""
+
+    # 能力边界前置门控：越权写操作 / 外部事务（订票、发邮件、打印）在**进图之前**拒掉。
+    # 为什么不在出口改：流式已经把错误内容吐给用户了，且模型已经烧掉一轮工具调用。
+    # 为什么不用 prompt 兜：prompt 是软约束，实测仍会"先查一次、查不到再编一个"。
+    # 放在 get_graph 之前 —— 拒答不需要建图，也就不会加载工具、不会产生任何 token。
+    from src.capabilities import capability_gate as _gate
+    _refusal = _gate.preflight(query)
+    if _refusal:
+        yield {"type": "token", "text": _refusal}
+        yield {"type": "done", "content": _refusal, "usage": {}}
+        return
+
+    # provider 非空 = 走备用供应商（由 executor 在主链路不可用时传入）
+    graph = await get_graph(tier, _effort, provider)
+
+    messages = []
+    # P-1：长期记忆注入。放在 history 最前面，作为一条带标记的"上下文提示"，
+    # 而不是 system prompt（system 是档位相关的，记忆是用户相关的，两者正交）。
+    # 用 ContextVar 拿 user_id —— run_agent 本身不接收 user_id 参数，
+    # 避免改 executor/service 的调用链；请求边界已在 bind() 时 set 好。
+    # 记忆是"增强"不是"必需"：读取失败、为空都静默跳过，绝不阻塞主链路。
+    try:
+        from src import context as _ctx
+        from src.agent import memory as _mem
+        _uid = _ctx.get_user_id() or ""
+        if _uid:
+            _block = await _mem.inject_memories(_uid, query=query)
+            if _block:
+                messages.append(HumanMessage(content=_block))
+    except Exception:   # noqa: BLE001 记忆注入失败不致命
+        pass
+    for h in history or []:
+        if h.get("role") == "user":
+            messages.append(HumanMessage(content=h.get("content", "")))
+        else:
+            from langchain_core.messages import AIMessage
+            messages.append(AIMessage(content=h.get("content", "")))
+    messages.append(HumanMessage(content=compose_input(query, tier)))
+
+    config = {
+        "configurable": {"thread_id": thread_id},
+        "recursion_limit": recursion_limit(),
+    }
+
+    # 首跑：塞完整 messages（记忆 + 历史 + 档位引导语 + 本轮提问）。
+    # 事件解析统一走 _stream_graph（与续跑共用同一条路径，P-4 正式集成）。
+    async for ev in _stream_graph(graph, {"messages": messages}, config):
+        yield ev

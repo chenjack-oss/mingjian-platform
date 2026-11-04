@@ -230,8 +230,84 @@ class _Span:
 
 
 class _Trace(_Span):
+    def __init__(self, obj, cm=None):
+        super().__init__(obj)
+        self._cm = cm
+        self._cm_closed = False
+
     def span(self, name: str, as_type: str = "span", **kw):
         return self.start(name, as_type=as_type, **kw)
+
+    def close_propagation(self) -> None:
+        """关掉 trace 级属性的传播上下文（只关一次）。"""
+        if self._cm is None or self._cm_closed:
+            return
+        self._cm_closed = True
+        try:
+            self._cm.__exit__(None, None, None)
+        except Exception:                   # noqa: BLE001 上下文可能在另一个 task 里
+            pass
+
+
+# ---------------------------------------------------------------------------
+# trace 级属性（user_id / session_id / trace 名）
+# ---------------------------------------------------------------------------
+def _ascii(v: Any, n: int = 200) -> str:
+    """Langfuse 要求 user_id / session_id / trace 名为 US-ASCII 且 ≤200 字符。"""
+    s = "" if v is None else str(v)
+    try:
+        s = s.encode("ascii", "ignore").decode()
+    except Exception:                       # noqa: BLE001
+        pass
+    return s[:n]
+
+
+# SDK 自动塞进来的 OTEL 噪音，不往上带（带上去只是把 metadata 撑肿）
+_PROP_SKIP = {"resourceAttributes", "scope", "attributes"}
+
+
+def _prop_metadata(metadata: Optional[Dict]) -> Optional[Dict[str, str]]:
+    """只挑扁平标量往上带：嵌套结构会被 SDK JSON 化后再截断，反而污染 trace 级 metadata。"""
+    out: Dict[str, str] = {}
+    for k, v in (metadata or {}).items():
+        if not isinstance(k, str) or not k.isascii() or k in _PROP_SKIP:
+            continue
+        if isinstance(v, (str, int, float, bool)):
+            out[k] = _ascii(v)
+    return out or None
+
+
+def _open_propagation(name: str, user_id: str = "", session_id: str = "",
+                      metadata: Optional[Dict] = None) -> Any:
+    """
+    把 trace 级属性（user/session/名字）真正写进 Langfuse。
+
+    **为什么必须用它**：SDK 5.x 的 `start_observation` 只产出 span 级数据，
+    它自己建出来的根 span 不会把 user_id / session_id 提升到 trace 级；
+    而 Langfuse 后台的 Sessions / Users 视图和「按用户算成本」都是按
+    `trace.userId` / `trace.sessionId` 聚合的，**不读 metadata 里的同名字段**。
+    实测（2026-11-03）：原先只塞 metadata，12 条 trace 的 userId/sessionId 全是
+    None，Sessions 视图整页空白；换成 propagate_attributes 后立即有值。
+
+    返回上下文管理器（失败返回 None）。之所以手动 __enter__/__exit__ 而不是用
+    with：我们的调用方是"开 trace → 跨 await 传递 → 结束 trace"的句柄式写法，
+    整个链路包进 with 需要把三层调用全部改成缩进块，代价远大于收益。
+    """
+    try:
+        from langfuse import propagate_attributes
+    except Exception:                       # noqa: BLE001 老版本 SDK 没这个符号
+        return None
+    try:
+        cm = propagate_attributes(
+            user_id=_ascii(user_id) or None,
+            session_id=_ascii(session_id) or None,
+            trace_name=_ascii(name) or None,
+            metadata=_prop_metadata(metadata),
+        )
+        cm.__enter__()
+        return cm
+    except Exception:                       # noqa: BLE001
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -250,11 +326,21 @@ def start_trace(name: str, *, user_id: str = "", session_id: str = "",
                                input=input, metadata=metadata)
         return _NoOpTrace()
     try:
-        obj = cli.start_observation(
-            name=name, as_type="span", input=input,
-            metadata={**(metadata or {}), "user_id": user_id, "session_id": session_id},
-        )
-        return _Trace(obj)
+        cm = _open_propagation(name, user_id=user_id, session_id=session_id,
+                               metadata=metadata)
+        try:
+            obj = cli.start_observation(
+                name=name, as_type="span", input=input,
+                metadata={**(metadata or {}), "user_id": user_id, "session_id": session_id},
+            )
+        except Exception:                   # noqa: BLE001
+            if cm is not None:
+                try:
+                    cm.__exit__(None, None, None)
+                except Exception:           # noqa: BLE001
+                    pass
+            return _NoOpTrace()
+        return _Trace(obj, cm=cm)
     except Exception:                       # noqa: BLE001
         return _NoOpTrace()
 
@@ -273,6 +359,12 @@ def end_trace(tr: Any, output: Any = None, metadata: Optional[Dict] = None,
         tr.end(output=output, metadata=metadata, usage_details=usage_details)
     except Exception:                       # noqa: BLE001
         return
+    finally:
+        # 关传播上下文：不关的话当前 task 的 contextvars 里会一直挂着上一轮的
+        # user/session，同一 task 复用时会把属性串到下一轮。
+        close = getattr(tr, "close_propagation", None)
+        if callable(close):
+            close()
     cli = _get()
     if cli is None:
         return

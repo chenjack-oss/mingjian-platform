@@ -104,7 +104,8 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
     t0 = time.time()
     ctx = context.bind(user_id=user_id, session_id=session_id, thread_id=thread_id,
                        effort=effort)
-    sp = tr.span("agent.execute", metadata={"tier": tier, "stream": True})
+    sp = tr.span("agent.execute", input=query,
+                 metadata={"tier": tier, "stream": True})
 
     content = ""
     usage: Dict[str, int] = {}
@@ -179,7 +180,8 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
     except Exception as e:  # 闸门不可用不影响主流程
         meta["quality_gates_error"] = f"{type(e).__name__}: {e}"
 
-    sp.end(metadata={"elapsed_sec": elapsed, "tools_used": tools_used,
+    sp.end(output={"tools_used": tools_used, "ok": not error, "chars": len(content)},
+           metadata={"elapsed_sec": elapsed, "tools_used": tools_used,
                      "search_used": search_used, "ok": not error})
 
     if ck and not error and not (settings.cache_zero_tool_only and tools_used):

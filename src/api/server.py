@@ -134,6 +134,28 @@ async def on_startup() -> None:
             "这是多租户隔离的硬缺口。请关闭匿名开关或改用 dev 环境。"
         )
 
+    # 断点恢复能力（正式集成，P-4）：把 /v1/resume/* 路由与后台回收器挂到本 app 上。
+    # install 幂等（重复调用不会重复挂路由），uvicorn --reload 下安全。
+    # 🔴 这里在 startup 事件**派发中**调用，所以回收器直接**内联启动**，
+    #    不依赖事件再触发一次（install 只挂路由，不注册事件）。
+    # 用 MJ_REAPER_ENABLED=0 可只关自动回收器；要整体关断点恢复，删下面这段即可。
+    from src.resume.install import install as _install_resume
+    _install_resume(app)
+    from src.resume import config as _rcfg
+    from src.resume import reaper as _reaper
+    from src.resume import store as _rstore
+    _rstore.ensure()
+    if _rcfg.REAPER_ENABLED:
+        # 🔴 不能 await！reaper.start() 是**同步函数**（def 不是 async def），
+        #    内部用 asyncio.ensure_future 把无限循环 _loop 注册到事件循环后
+        #    立即返回 Task。若写 await _reaper.start()，等于 await 一个永不完结的
+        #    循环 Task，on_startup 会永久阻塞，uvicorn 永远不监听 8000 ——
+        #    表现为「日志停在 reaper 启动、health 一直 starting、端口连不上」。
+        #    （2026-11-03 服务器端到端部署实测踩到，本地 MJ_REAPER_ENABLED=0 恰好绕开）
+        _reaper.start()
+    else:
+        logger.info("[resume] 续跑模块已挂载，自动回收器关闭（MJ_REAPER_ENABLED=0）")
+
 
 # ---------------------------------------------------------------------------
 # 元信息
@@ -145,6 +167,12 @@ async def on_shutdown() -> None:
     try:
         from src.mcp_client.client import close_all
         close_all()
+    except Exception:
+        pass
+    # 断点恢复回收器收尾：等已派发的续跑收干净再退出（见 reaper.stop 说明）
+    try:
+        from src.resume import reaper as _reaper
+        await _reaper.stop()
     except Exception:
         pass
 
@@ -214,7 +242,7 @@ async def health():
         "agentic_rag": rag_health,
         "llm_circuit": cb,
         # P4：子智能体动态注册的当前生效名单（含环境变量覆盖 + 禁用名单后的最终结果）。
-        # 运维/面试从这里一眼看到"实际装配了哪些能力"，而不是去猜代码里的默认值。
+        # 运维从这里一眼看到"实际装配了哪些能力"，而不是去猜代码里的默认值。
         "subagents": _subagents_health(),
         **lf,
     }

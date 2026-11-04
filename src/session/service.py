@@ -97,7 +97,8 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
     # 绑定上下文：工具层的预算键/文件目录/引用池全部由此派生
     ctx = context.bind(user_id=user_id, session_id=session_id, thread_id=thread_id,
                        effort=effort)
-    sp = tr.span("agent.execute", metadata={"tier": tier, "tools_allowed": tier})
+    sp = tr.span("agent.execute", input=query,
+                 metadata={"tier": tier, "tools_allowed": tier})
     try:
         result = await executor.execute(query, history, tier, thread_id)
     finally:
@@ -117,7 +118,12 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
     })
     if usage:
         meta["usage"] = usage
-    sp.end(metadata={"elapsed_sec": elapsed, "tools_used": result.get("tools_used", []),
+    # 执行层的 input/output 要自解释：只挂 metadata 的话，trace 列表/树里看不出
+    # "这一步在干什么"，还得点进 llm.generate 才知道问的是什么（实测痛点）。
+    sp.end(output={"tools_used": result.get("tools_used", []),
+                   "ok": meta.get("ok", True),
+                   "chars": len(content)},
+           metadata={"elapsed_sec": elapsed, "tools_used": result.get("tools_used", []),
                      "search_used": search_used, "ok": meta.get("ok", True)})
 
     # ---- 缓存写：只写"零工具"的回答 ----
@@ -189,6 +195,9 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
     try:
         from src.agent import memory as _mem
         asyncio.create_task(_mem.extract_memories(user_id, session_id))
+        # 情节记忆（episode）：会话摘要，供跨会话连续性检索。
+        # 与 extract_memories 一样 fire-and-forget，失败不致命。
+        asyncio.create_task(_mem.summarize_episode(user_id, session_id))
     except Exception:   # noqa: BLE001 提炼触发失败不致命
         pass
 

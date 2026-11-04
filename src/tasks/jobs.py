@@ -26,6 +26,7 @@ from typing import Any, Dict
 
 from celery.exceptions import SoftTimeLimitExceeded
 
+from src.agent.exceptions import PlanInterrupted
 from src.config import settings
 from src.db import engine as dbeng
 from src.db import repo
@@ -83,6 +84,10 @@ async def _arun(user_id: str, session_id: str, query: str, tier: str) -> Dict[st
     worker 是独立进程，没有 FastAPI 的 startup 钩子，所以这里自己补两件事：
     建表（幂等）与初始化 checkpointer —— 漏了前者第一次跑会 no such table，
     漏了后者 LangGraph 会拿不到检查点。
+
+    🔴 PlanInterrupted（规划确认中断）会从这里自然往上抛：
+    Celery 路径由 run_message 捕获标 interrupted；eager 路径由 dispatch.create 捕获。
+    _arun 自己不需要知道 task_id —— 它只管把控制流信号继续往上抛。
     """
     dbeng.init_db()
     from src.session import checkpointer
@@ -109,7 +114,16 @@ def run_message(self, task_id: str, user_id: str, session_id: str,
 
     try:
         result = _get_loop().run_until_complete(
-            _run_with_heartbeat(task_id, _arun(user_id, session_id, query, tier)))
+            _run_with_heartbeat(
+                task_id, _arun(user_id, session_id, query, tier)))
+    except PlanInterrupted as pi:
+        # 规划确认中断：不是失败，任务还活着，等人工确认后从断点续跑。
+        # 🔴 必须放在 except Exception 之前，否则被兜底吞成 failure（经典坑）。
+        from src.tasks import dispatch
+        dispatch.mark_interrupted(
+            user_id, task_id,
+            pi.checkpoint_id, pi.interrupt_payload)
+        return {"ok": True, "task_id": task_id, "interrupted": True}
     except SoftTimeLimitExceeded:
         repo.update_task(task_id, status="failure",
                          error=f"任务超过软时限 {settings.task_soft_time_limit}s 被终止")
@@ -121,3 +135,31 @@ def run_message(self, task_id: str, user_id: str, session_id: str,
 
     repo.update_task(task_id, status="success", result=result)
     return {"ok": True, "task_id": task_id}
+
+
+async def _resume_arun(task_id: str, manual: bool) -> Dict[str, Any]:
+    """worker 侧执行续跑：初始化依赖 → 读任务 → 交给 runner.resume_task。
+
+    与 _arun 一样，worker 是独立进程，这里自己补 init_db + checkpointer。
+    🔴 resume_task 内部自带心跳（15s，见 runner._with_heartbeat），所以这里
+    不再包 _run_with_heartbeat，避免双重心跳。
+    """
+    dbeng.init_db()
+    from src.session import checkpointer
+    await checkpointer.get_checkpointer()
+
+    row = repo.get_task(task_id)
+    from src.resume import runner
+    return await runner.resume_task(row, manual=manual)
+
+
+@app.task(bind=True, name="mingjian.resume", acks_late=True,
+          soft_time_limit=settings.task_soft_time_limit,
+          time_limit=settings.task_time_limit)
+def run_resume(self, task_id: str, manual: bool = False) -> Dict[str, Any]:
+    """在 worker 进程执行一次续跑（从 checkpoint 继续，不是重跑）。
+
+    🔴 resume_task 内部已把一切异常收口并落 failure，不会往上抛；
+    只有「读任务 / 初始化依赖」失败才会抛（让 Celery 知道，配合 acks_late 决定重投）。
+    """
+    return _get_loop().run_until_complete(_resume_arun(task_id, manual))

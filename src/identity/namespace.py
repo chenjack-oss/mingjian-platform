@@ -23,6 +23,22 @@ def make_thread_id(user_id: str, session_id: str) -> str:
     return f"u{SEP}{user_id}{SEP}s{SEP}{session_id}"
 
 
+def make_plan_thread_id(user_id: str, session_id: str) -> str:
+    """编排图（orchestrator）专用的 thread_id，与主图**强制分开**。
+
+    为什么必须单独一个命名空间：
+    LangGraph 的 checkpoint 按 thread_id 存。主图（deepagents ReAct）用
+    `u:{user_id}:s:{session_id}`，若编排图也用它，两张图的 checkpoint 会互相
+    覆盖 —— 主图续跑时可能读到编排图的 state（没有 messages 键），
+    编排图 resume 时又可能读到主图的 checkpoint，两边都错。
+
+    用 `plan:` 前缀在 thread_id 层就把两个命名空间切开，杜绝覆盖。
+    依赖 user_id + session_id（不依赖 task_id），所以 executor / dispatch 都能
+    从已有信息重新构造同一个值，不需要额外透传 task_id。
+    """
+    return f"plan{SEP}{user_id}{SEP}{session_id}"
+
+
 def parse_thread_id(thread_id: str) -> Tuple[Optional[str], Optional[str]]:
     """
     解析三段式 thread_id。解析失败返回 (None, None) —— 调用方必须当作非法输入处理，

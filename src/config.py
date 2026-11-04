@@ -132,7 +132,7 @@ class Settings:
     # 模型单价：每 100 万 token 的价格（元）。留空 = 不做金额换算，只报 token 数。
     # 为什么是"每百万 token"：token 数量级是百万级，按百万计价避免浮点误差。
     # 单价是**配置**（可能配错），token 数是**事实**（不会错）—— 两者分离，诚实原则。
-    # 🔴 取值口径（与 scripts/measure_cost.py 示例、台账成本口径一致，别各说各的）：
+    # 🔴 取值口径（与 scripts/measure_cost.py 的示例保持一致，别各说各的）：
     #   deepseek-v4-pro 官方价（元/百万 token，缓存未命中）：
     #     空闲时段  输入 4.5 / 输出 13.5   ← **取这一档**
     #     高峰时段  输入 9.0 / 输出 27.0   （工作日 9-12、14-18，翻倍）
@@ -207,6 +207,9 @@ class Settings:
     # 窗口的意义：狂点按钮 / 断线重连都发生在几秒到几分钟内；
     # 超过窗口的重复提问应当真的再跑一次（模型与知识都在变），不能永远返回旧答案。
     task_dedupe_window: int = 120
+    # 规划确认中断开关（S2）：research 档复杂任务规划出子任务后，是否先 interrupt
+    # 等人工确认再执行。默认 False —— 不影响现有行为（向后兼容）。
+    plan_confirm: bool = False
 
     # ---------- MCP（P5：业务系统集成）----------
     # 关闭时工具集为空，主链路不受影响（/health 如实报 mcp=off）。
@@ -342,6 +345,7 @@ class Settings:
             task_heartbeat_sec=_env_int("MJ_TASK_HEARTBEAT_SEC", 30),
             task_stall_sec=_env_int("MJ_TASK_STALL_SEC", 120),
             task_dedupe_window=_env_int("MJ_TASK_DEDUPE_WINDOW", 120),
+            plan_confirm=_env_bool("MJ_PLAN_CONFIRM", False),
             mcp_enabled=_env_bool("MJ_MCP_ENABLED", True),
             mcp_servers=_env("MJ_MCP_SERVERS", "business"),
             mcp_tools=_env("MJ_MCP_TOOLS", ""),

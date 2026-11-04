@@ -14,6 +14,7 @@ import datetime as dt
 import hashlib
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar
 
+from src.agent.exceptions import PlanInterrupted
 from src.cache.redis_client import normalize_query
 from src.config import settings
 from src.db import repo
@@ -114,6 +115,12 @@ async def create(user: Dict[str, Any], session_id: str, query: str,
             # 见 _run_off_loop 的注释：125s 的长任务不能占死事件循环
             result = await _run_off_loop(
                 lambda: _arun(user_id, session_id, query, tier))
+        except PlanInterrupted as pi:
+            # S2：规划确认中断（eager 路径）。标 interrupted 而非 failure，
+            # 等人工通过 POST /v1/tasks/{id}/resume 确认后续跑。
+            mark_interrupted(user_id, row["id"],
+                             pi.checkpoint_id, pi.interrupt_payload)
+            return _apply_stall(repo.get_task(row["id"])), False
         except Exception as e:                  # noqa: BLE001
             repo.update_task(row["id"], status="failure",
                              error=f"{type(e).__name__}: {e}")
@@ -237,7 +244,12 @@ async def resume(user_id: str, task_id: str,
                          error="任务缺少 checkpoint_id，无法续跑")
         return False, repo.get_task(task_id)
 
-    thread_id = row.get("session_id") or task_id  # 编排图的 thread 用 task_id 隔离更清晰
+    # 🔴 编排图 thread_id 必须与首次编排（executor 里 orchestrate_with_interrupt）
+    # 用的是**同一个值**，否则 Command(resume) 找不到 checkpoint。
+    # 用 plan: 前缀的独立命名空间，由 user_id + session_id 派生，
+    # 与主图 u:{uid}:s:{sid} 强制分开（两张图绝不能共用 thread_id，checkpoint 会互盖）。
+    from src.identity.namespace import make_plan_thread_id
+    thread_id = make_plan_thread_id(row["user_id"], row["session_id"])
     try:
         from src.agent import orchestrator
         plan_result = await orchestrator.resume_plan(
