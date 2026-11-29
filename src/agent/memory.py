@@ -389,7 +389,7 @@ def format_memories(mems: List[Dict[str, Any]]) -> str:
 
 
 async def inject_memories(owner_id: str, org_id: str = "",
-                          query: str = "") -> str:
+                          query: str = "", dept_id: str = "") -> str:
     """装配记忆文本块：按 query 语义检索 top-K（替换「全量前 20 条」）。
 
     🔴 语义检索依赖 BGE-M3（生产）。本地 mock 向量无语义，检索无意义 → 回退全量，
@@ -432,11 +432,12 @@ async def inject_memories(owner_id: str, org_id: str = "",
                 parts.append(format_memories(user_mems) if user_mems
                              else _full_inject(owner_id, "user"))
                 # org 级记忆也走语义检索（复用 qvec/qsparse，不再全量注入）
+                # P2：带 dept_id 做部门隔离（全组织可见 dept 为空 / 部门记忆只本部门可见）
                 if org_id:
                     org_mems = repo.search_memories(
                         org_id, "org", qvec, query_sparse=qsparse,
                         query=query, kinds=("fact", "preference"),
-                        limit=_SEARCH_TOP_K)
+                        limit=_SEARCH_TOP_K, dept_id=dept_id)
                     parts.append(format_memories(org_mems) if org_mems
                                  else _full_inject(org_id, "org"))
             except Exception as e:  # noqa: BLE001 检索失败回退全量

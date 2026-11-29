@@ -458,7 +458,7 @@ _DEDUP_SIM_THRESHOLD = 0.95
 def upsert_memory(owner_id: str, scope: str, kind: str, content: str,
                   source_session: str = "", importance: int = 1,
                   memory_id: str = "", vec: str = "", sparse_vec: str = "",
-                  occurred_at=None) -> str:
+                  occurred_at=None, dept_id: str = "") -> str:
     """写入一条记忆。同 owner+scope+kind+content 存在时更新 importance，否则新建。
 
     返回 memory_id。用"内容相等"做去重（而非 exact 匹配）需要额外字段，
@@ -519,6 +519,7 @@ def upsert_memory(owner_id: str, scope: str, kind: str, content: str,
         id=mid, scope=scope, owner_id=owner_id, kind=kind, content=content,
         source_session=source_session or None, importance=importance,
         vec=vec or None, sparse_vec=sparse_vec or None, occurred_at=occurred_at,
+        dept_id=dept_id or None,
     ))
     return mid
 
@@ -587,12 +588,17 @@ def _cosine(a: List[float], b: List[float]) -> float:
 def search_memories(owner_id: str, scope: str, query_dense: List[float],
                     query_sparse: Optional[Dict[str, float]] = None,
                     query: str = "", kinds: tuple = (), limit: int = 5,
-                    now=None) -> List[Dict[str, Any]]:
+                    now=None,
+                    dept_id: Optional[str] = None) -> List[Dict[str, Any]]:
     """双路召回（dense 语义 + sparse 关键词）+ 实体命中 + importance/recency 融合排序。
 
     返回带 _score / _dense / _sparse / _ent 的记忆列表，按融合分降序。
     query：当前提问原文，用于实体命中加分（包含记忆关联的实体名则加分）。
     now 为 None 时用当前时间（时间衰减的基准，测试可注入固定值）。
+    dept_id：企业权限 P2 三态——
+        None  = 不过滤（向后兼容/内部调用）
+        ""    = 无部门用户，只召回 dept 为空（全组织可见）的记忆
+        "d_x" = 召回「全组织 + 本部门」的记忆
     """
     stmt = (memories.select()
             .where(memories.c.owner_id == owner_id)
@@ -600,6 +606,13 @@ def search_memories(owner_id: str, scope: str, query_dense: List[float],
             .where(memories.c.vec.isnot(None)))
     if kinds:
         stmt = stmt.where(memories.c.kind.in_(kinds))
+    # 企业权限 P2：org 级记忆按部门隔离（三态，见 docstring）
+    if dept_id is not None:
+        if dept_id:
+            stmt = stmt.where(sa.or_(memories.c.dept_id.is_(None),
+                                     memories.c.dept_id == dept_id))
+        else:
+            stmt = stmt.where(memories.c.dept_id.is_(None))
     rows = db.fetch_all(stmt)
     if not rows or not query_dense:
         return []

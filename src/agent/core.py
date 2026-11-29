@@ -277,6 +277,13 @@ async def tools_for_tier(tier: str) -> List[Any]:
     # 与被动注入（inject_memories）正交互补。
     memory = [memory_search, memory_entities]
 
+    # 工具包装顺序：幂等在内层（防 superstep 重放重复执行），网关鉴权在外层
+    # （越权调用在进执行前就被拒，返回 denied 让模型收敛而不是整轮失败）。
+    from src.authz.gateway import wrap_tools_with_authz as _authz
+
+    def _wrap(tools: List[Any]) -> List[Any]:
+        return _authz(_tw.wrap_tools(tools))
+
     # P6：已经下放给子智能体的工具，主智能体手里要摘掉。
     # 不摘的话主智能体会直接调而不派发，子智能体永远用不上，
     # 上下文隔离和返回契约也就都白做了。
@@ -301,19 +308,17 @@ async def tools_for_tier(tier: str) -> List[Any]:
 
     if tier == "tool":
         # tool 档不挂子智能体，文件工具由主智能体自己握（写文档在这里是主智能体直用）
-        return _tw.wrap_tools(
-            memory + [list_my_files, read_uploaded_file, write_document] + await _mcp_kept())
+        return _wrap(memory + [list_my_files, read_uploaded_file, write_document] + await _mcp_kept())
 
     if tier == "rag":
         # P5：知识库已通过 MCP 接入（kb_search / kb_lookup / kb_stats）。
         # P6：这三个工具改由 kb-analyst 子智能体持有，主智能体只剩派发权。
-        return _tw.wrap_tools(
-            memory + [list_my_files, read_uploaded_file, write_document] + await _mcp_kept())
+        return _wrap(memory + [list_my_files, read_uploaded_file, write_document] + await _mcp_kept())
 
     # auto / research：内置工具也参与剥离（research 档下 web/doc 子智能体后，
     # 主智能体手里的 internet_search / write_document 要摘掉，否则不派发）
     builtins = memory + [internet_search, list_my_files, read_uploaded_file, write_document]
-    return _tw.wrap_tools(_strip(builtins) + await _mcp_kept())
+    return _wrap(_strip(builtins) + await _mcp_kept())
 
 
 # ---------------------------------------------------------------------------
@@ -618,7 +623,15 @@ async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
         from src.agent import memory as _mem
         _uid = _ctx.get_user_id() or ""
         if _uid:
-            _block = await _mem.inject_memories(_uid, query=query)
+            # P2：org 级记忆按部门隔离——取当前用户部门传给检索
+            _dept = ""
+            try:
+                from src.db import repo as _repo
+                _u = _repo.get_user_by_id(_uid)
+                _dept = (_u or {}).get("dept_id") or ""
+            except Exception:      # noqa: BLE001 取不到就按「无部门」，只看全组织记忆
+                pass
+            _block = await _mem.inject_memories(_uid, query=query, dept_id=_dept)
             if _block:
                 messages.append(HumanMessage(content=_block))
     except Exception:   # noqa: BLE001 记忆注入失败不致命

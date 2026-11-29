@@ -161,6 +161,8 @@ memories = sa.Table(
     sa.Column("sparse_vec", sa.Text, nullable=True),             # sparse 词项权重（JSON 序列化，关键词检索用，M3）
     sa.Column("occurred_at", sa.DateTime(timezone=True), nullable=True),  # 事件发生时间（M3 时间推理用，≠created_at）
     sa.Column("reflected_at", sa.DateTime(timezone=True), nullable=True),  # episode 被 reflection 提炼的时间（NULL=未反思，M2 用）
+    # 企业权限 P2：org 级记忆的「所属部门」（NULL=全组织可见；非空=仅该部门可见）
+    sa.Column("dept_id", sa.String(64), nullable=True),
     sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
     sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
 )
@@ -372,6 +374,8 @@ def _migrate_add_column_if_missing() -> None:
             "sparse_vec": "TEXT",
             "occurred_at": "TIMESTAMP",
             "reflected_at": "TIMESTAMP",
+            # 企业权限 P2（2026-11-29）：org 级记忆的部门归属
+            "dept_id": "VARCHAR(64)",
         },
     }
 
