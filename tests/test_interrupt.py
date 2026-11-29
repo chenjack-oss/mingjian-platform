@@ -20,6 +20,34 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from src.agent import orchestrator
 
+# ---------------------------------------------------------------------------
+# 离线桩：把「规划拆解」用的模型换成本地假模型
+#
+# 为什么必须打这个桩（CI 抓到的真问题）：`_plan` 会 `model.ainvoke(...)` 真调一次 LLM
+# 来拆子任务。本地 `.env` 里有真 Key，所以这个脚本一直是「过」的；CI 用假 Key → 401
+# → 规划按设计降级成空清单 → confirm 没有 plan 可确认 → 中断压根不发生。
+# 于是失败信息看起来像「中断机制坏了」，实际是**测试没离线**。
+#
+# 为什么能 patch 到已编译的图：`_plan` 内部是「函数内 import build_model」，
+# 图绑定的是节点函数 `_plan` 本身，它每次执行时才去 `src.agent.core` 取 build_model。
+# 所以改模块属性对已编译图同样生效（直接 monkeypatch `orchestrator._plan` 则无效）。
+# ---------------------------------------------------------------------------
+from src.agent import core as _core   # noqa: E402
+
+
+class _FakePlanModel:
+    """返回固定 3 条子任务的假模型（形状与真模型一致：有 .content 字符串）。"""
+
+    async def ainvoke(self, messages):
+        class _Resp:
+            content = ("- 拆解子任务 A：对比两方案的能力边界\n"
+                       "- 拆解子任务 B：对比成本与延迟\n"
+                       "- 拆解子任务 C：给出选型建议")
+        return _Resp()
+
+
+_core.build_model = lambda *a, **k: _FakePlanModel()
+
 _passed = 0
 _failed = 0
 
