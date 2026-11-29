@@ -136,7 +136,7 @@ pytest tests/test_resume_parity.py -v     # 事件协议对齐（需要 langchai
 `parity` 是**防腐测试**不是覆盖率测试：`stream.py` 复制了 `core.run_agent` 的解析逻辑，
 哪天原文件加了新事件类型，这里会 FAIL 而不是悄悄不一致。
 
-## 8. 已知限制（面试要能讲清楚）
+## 8. 已知限制（要能讲清楚）
 
 | 限制 | 原因 | 升级路径 |
 |---|---|---|
@@ -164,7 +164,7 @@ pytest tests/test_resume_parity.py -v     # 事件协议对齐（需要 langchai
 | `toolwrap.py` | 工具包装器：给每个 StructuredTool 包一层幂等，对 deepagents 透明 |
 | `tests/test_idempotency.py` | 11 条验收（幂等键稳定性 / 生命周期 / 重复调用只执行一次 / 写工具拦截） |
 
-**关键设计决策**（面试要能讲）：
+**关键设计决策**（要能讲）：
 
 1. **幂等键不含 superstep**：`call_id = sha256(thread_id | tool_name | 归一化 args)`。
    superstep 号在「工具已执行但没落盘」窗口里恢复后会重算成同一个值，含它不增加
@@ -194,7 +194,7 @@ CPU 密集工具会占用主事件循环。
 | `runner.py` | 新增 `schedule_resume(row, manual)`：非 eager 派发到 worker，eager 返回 inline 信号 |
 | `reaper.py` / `api.py` | 续跑入口改调 `schedule_resume`，worker 派发失败退回 inline |
 
-**关键设计（面试要能讲）**：
+**关键设计（要能讲）**：
 
 1. **eager 不能走 Celery**：eager 下 `delay()` 会同步内联执行，125s 续跑会把
    reaper 循环 / API 请求整个堵死。所以 eager 保持「后台协程」执行方式，

@@ -118,7 +118,7 @@ def planned_for(tier: str) -> List[str]:
 def enabled_subagents() -> List[str]:
     """返回全平台**当前生效**的子智能体名（去重、按定义顺序），供 /health 与启动日志核对。
 
-    这是「动态注册」的可观测出口：运维/面试都能从这里一眼看到实际装配了哪些能力。
+    这是「动态注册」的可观测出口：运维/技术评审都能从这里一眼看到实际装配了哪些能力。
     """
     seen: List[str] = []
     for tier in _DEFAULT_TIER_SUBAGENTS:

@@ -435,7 +435,11 @@ def touch_task(task_id: str) -> None:
 
 
 def update_task(task_id: str, **fields) -> Dict[str, Any]:
-    allowed = {"celery_id", "status", "result", "error"}
+    # 🔴 checkpoint_id / interrupt_payload 必须进白名单：mark_interrupted 靠它们
+    # 把断点写进 tasks 表，续跑（resume）时再读出来从断点续。之前不在白名单里，
+    # 这两个字段被静默丢弃 → 中断后 tasks 表没有 checkpoint_id → 续跑分支恒判 failure。
+    allowed = {"celery_id", "status", "result", "error",
+               "checkpoint_id", "interrupt_payload"}
     patch = {k: v for k, v in fields.items() if k in allowed}
     if not patch:
         return get_task(task_id)
@@ -447,6 +451,10 @@ def update_task(task_id: str, **fields) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 长期记忆（P-1）
 # ---------------------------------------------------------------------------
+# 语义去重阈值：向量余弦 > 此值视为「同一事实」的重复，合并 importance 跳过新建
+_DEDUP_SIM_THRESHOLD = 0.95
+
+
 def upsert_memory(owner_id: str, scope: str, kind: str, content: str,
                   source_session: str = "", importance: int = 1,
                   memory_id: str = "", vec: str = "", sparse_vec: str = "",
@@ -474,6 +482,37 @@ def upsert_memory(owner_id: str, scope: str, kind: str, content: str,
         db.execute(memories.update().where(memories.c.id == old["id"])
                    .values(importance=new_imp, updated_at=sa.func.now()))
         return old["id"]
+
+    # 语义去重（M8）：ADD-only 会堆积语义相近的 fact（如「喜欢篮球」「爱打篮球」）。
+    # vec 非空时，查同 kind 候选算余弦，超过阈值则合并 importance 跳过新建，防冗余。
+    if vec:
+        try:
+            import json as _json
+            qv = _json.loads(vec)
+            # 🔴 低维（mock）向量不做语义去重：低维向量余弦都偏高，会误合并不同内容。
+            # 真实 BGE-M3 是 1024 维，语义相近/相近但可区分才有意义。
+            if len(qv) >= 100:
+                candidates = db.fetch_all(
+                    memories.select()
+                    .where(memories.c.owner_id == owner_id)
+                    .where(memories.c.scope == scope)
+                    .where(memories.c.kind == kind)
+                    .where(memories.c.vec.isnot(None))
+                    .limit(50)
+                )
+                for c in candidates:
+                    try:
+                        cv = _json.loads(c["vec"])
+                        sim = _cosine(qv, cv)
+                        if _DEDUP_SIM_THRESHOLD < sim < 1.0 - 1e-6:
+                            new_imp = max(c["importance"], importance)
+                            db.execute(memories.update().where(memories.c.id == c["id"])
+                                       .values(importance=new_imp, updated_at=sa.func.now()))
+                            return c["id"]
+                    except Exception:   # noqa: BLE001 脏向量跳过
+                        continue
+        except Exception:               # noqa: BLE001 语义去重失败不影响写入
+            pass
 
     mid = memory_id or keys.new_id("mem")
     db.execute(memories.insert().values(
@@ -682,6 +721,38 @@ def mark_episodes_reflected(owner_id: str, ids: List[str]) -> int:
         .values(reflected_at=sa.func.now())
     )
     return int(res.rowcount or 0)
+
+
+def list_stale_episodes(owner_id: str, scope: str = "user",
+                        max_age_days: int = 30) -> List[Dict[str, Any]]:
+    """取「已反思 + 过期」的 episode（可安全清理，B6）。
+
+    清理条件（AND）：① kind=episode ② reflected_at 非空（已反思，稳定信息已沉淀到
+    fact/preference）③ created_at 早于 now - max_age_days（过期）。
+    未反思的 episode 不在这里 —— 它是 reflection 的原料，不能提前删。
+    时区在 Python 侧对齐（SQLite naive / Postgres aware 都兼容）。
+    """
+    rows = db.fetch_all(
+        memories.select()
+        .where(memories.c.owner_id == owner_id)
+        .where(memories.c.scope == scope)
+        .where(memories.c.kind == "episode")
+        .where(memories.c.reflected_at.isnot(None))
+    )
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=max_age_days)
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        ts = r.get("created_at")
+        if ts is None:
+            continue
+        try:
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=dt.timezone.utc)
+            if ts < cutoff:
+                out.append(r)
+        except (TypeError, OverflowError):      # noqa: BLE001
+            continue
+    return out
 
 
 def upsert_entity(owner_id: str, name: str, etype: str = "tech") -> str:

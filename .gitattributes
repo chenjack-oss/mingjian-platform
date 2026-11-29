@@ -1,0 +1,9 @@
+# 统一行尾符：生产协作规范，避免 Windows(CRLF) / Linux(LF) 混用导致 diff 混乱
+* text=auto
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sh text eol=lf
+*.txt text eol=lf

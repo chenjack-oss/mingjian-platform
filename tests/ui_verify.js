@@ -6,7 +6,7 @@ const pw = require(path.join(process.env.PW_CORE, "playwright-core"));
 
 const KEY = process.argv[2] || "";
 const BASE = process.argv[3] || "http://127.0.0.1:8765";
-const OUT = process.argv[4] || "C:/Users/19838/Desktop/项目文件/_mj_repo/ui_shots";
+const OUT = process.argv[4] || path.join(__dirname, "..", "ui_shots");
 
 const fs = require("fs");
 if (!fs.existsSync(OUT)) fs.mkdirSync(OUT, { recursive: true });

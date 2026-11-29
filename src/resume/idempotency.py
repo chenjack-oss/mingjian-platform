@@ -201,7 +201,7 @@ def rollback(call_id: str) -> None:
 
 
 def stats(thread_id: str = "") -> Dict[str, int]:
-    """幂等层命中统计（只读，供观测/面试讲「重复被拦截了几次」）。"""
+    """幂等层命中统计（只读，供观测「重复被拦截了几次」）。"""
     ensure()
     out: Dict[str, int] = {"done": 0, "running": 0}
     stmt = sa.select(tool_invocations.c.status)

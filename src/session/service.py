@@ -77,6 +77,12 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
         metadata={"tier": tier, "decision_source": decision.source,
                   "model": _model_label(tier), "async": False},
     )
+    # 路由决策子 span：把 requested/preferred → 最终 tier + 来源 + 原因完整留痕
+    tr.span("routing.decision",
+            input={"requested": requested_tier,
+                   "preferred": sess.get("preferred_tier", AUTO)},
+            metadata={"source": decision.source}).end(
+        output={"tier": tier, "reason": decision.reason})
 
     # ---- 缓存读 ----
     ck = ""

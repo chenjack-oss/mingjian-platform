@@ -118,6 +118,10 @@ async def extract_memories(user_id: str, session_id: str) -> None:
     幂等：memory_extracts 记录 last_message_id，重复调用不会重复提炼。
     提炼失败不抛出（记忆是增强，不是必需），只记日志。
     """
+    from src.observe import tracing
+    tr = tracing.start_trace("memory.extract", user_id=user_id,
+                             input={"session_id": session_id})
+    n_extracted = 0
     try:
         last = repo.get_memory_extract(session_id)
         # 拉取该会话中 id > last 的消息
@@ -155,9 +159,12 @@ async def extract_memories(user_id: str, session_id: str) -> None:
             await _link_entities_for(user_id, mid, content)
 
         repo.set_memory_extract(session_id, new_last)
+        n_extracted = len(facts)
         logger.info(f"[memory] 提炼完成：session={session_id} +{len(facts)} 条")
     except Exception as e:          # noqa: BLE001 记忆增强，失败不致命
         logger.warning(f"[memory] 提炼失败（忽略）: {type(e).__name__}: {e}")
+    finally:
+        tracing.end_trace(tr, output={"n_extracted": n_extracted})
 
 
 async def summarize_episode(user_id: str, session_id: str) -> None:
@@ -169,6 +176,10 @@ async def summarize_episode(user_id: str, session_id: str) -> None:
 
     失败不抛出（记忆是增强，不是必需）。
     """
+    from src.observe import tracing
+    tr = tracing.start_trace("memory.summarize", user_id=user_id,
+                             input={"session_id": session_id})
+    summarized = False
     try:
         from src.db.engine import messages
         from src.db import engine as db
@@ -192,12 +203,15 @@ async def summarize_episode(user_id: str, session_id: str) -> None:
                                  source_session=session_id, importance=2,
                                  vec=vec, sparse_vec=svec)
         await _link_entities_for(user_id, mid, summary)
+        summarized = True
         logger.info(f"[memory] episode 总结完成：session={session_id}")
         # M2：episode 累积到阈值就触发 reflection（episode → fact/preference）
         # reflect_episodes 内部有阈值判断 + 幂等 + 兜底，这里直接 await 即可
         await reflect_episodes(user_id)
     except Exception as e:          # noqa: BLE001
         logger.warning(f"[memory] episode 总结失败（忽略）: {type(e).__name__}: {e}")
+    finally:
+        tracing.end_trace(tr, output={"summarized": summarized})
 
 
 async def _llm_summarize(dialogue: str) -> str:
@@ -232,6 +246,11 @@ async def reflect_episodes(user_id: str, scope: str = "user") -> None:
     幂等：反思后标记 reflected_at，重复调用不会重复反思同一批 episode。
     失败不抛出（记忆是增强，不是必需）。
     """
+    from src.observe import tracing
+    tr = tracing.start_trace("memory.reflect", user_id=user_id, input={"scope": scope})
+    n_eps = 0
+    n_facts = 0
+    cleaned = 0
     try:
         eps = repo.list_unreflected_episodes(user_id, scope, limit=20)
         if len(eps) < _REFLECT_THRESHOLD:
@@ -250,10 +269,42 @@ async def reflect_episodes(user_id: str, scope: str = "user") -> None:
                                      vec=vec, sparse_vec=svec)
             await _link_entities_for(user_id, mid, content)
         repo.mark_episodes_reflected(user_id, [e["id"] for e in eps])
+        n_eps = len(eps)
+        n_facts = len(facts)
+        # M7/B6：顺带清理「已反思 + 过期」的 episode（防情节记忆无限膨胀）
+        cleaned = cleanup_stale_episodes(user_id, scope)
         logger.info(f"[memory] reflection 完成：user={user_id} "
-                    f"{len(eps)} 条 episode → {len(facts)} 条事实/偏好")
+                    f"{len(eps)} 条 episode → {len(facts)} 条事实/偏好，"
+                    f"清理 {cleaned} 条过期 episode")
     except Exception as e:          # noqa: BLE001
         logger.warning(f"[memory] reflection 失败（忽略）: {type(e).__name__}: {e}")
+    finally:
+        tracing.end_trace(tr, output={"n_episodes": n_eps, "n_facts": n_facts,
+                                      "cleaned": cleaned})
+
+
+# 已反思 episode 的保留天数：超过这个天数的「已反思」episode 可安全清理
+_STALE_EPISODE_DAYS = 30
+
+
+def cleanup_stale_episodes(owner_id: str, scope: str = "user",
+                           max_age_days: int = _STALE_EPISODE_DAYS) -> int:
+    """清理「已反思 + 过期」的 episode（M7/B6），防情节记忆无限膨胀。
+
+    只清「已反思」的 —— reflection 已把稳定信息沉淀到 fact/preference，episode 本身
+    可安全删除；未反思的 episode 保留（它是 reflection 的原料）。
+    返回清理条数。失败不抛出（清理是增强，不是必需）。
+    """
+    try:
+        stale = repo.list_stale_episodes(owner_id, scope, max_age_days)
+        for r in stale:
+            repo.delete_memory(owner_id, r["id"])
+        if stale:
+            logger.info(f"[memory] 清理 {len(stale)} 条过期 episode（>={max_age_days} 天）")
+        return len(stale)
+    except Exception as e:          # noqa: BLE001
+        logger.warning(f"[memory] episode 清理失败（忽略）: {type(e).__name__}: {e}")
+        return 0
 
 
 async def _llm_reflect(episodes_text: str) -> List[Dict[str, Any]]:
@@ -344,7 +395,12 @@ async def inject_memories(owner_id: str, org_id: str = "",
     🔴 语义检索依赖 BGE-M3（生产）。本地 mock 向量无语义，检索无意义 → 回退全量，
     保持原行为（本地开发不受影响，生产才走语义检索）。
     记忆是「增强」不是「必需」：任何一步失败都回退全量 / 静默跳过，不阻塞主链路。
+
+    观测（阶段 1）：开 memory.inject trace + memory.search 子 span，
+    Langfuse 里能看到「这次检索命中了哪些记忆、注入了多少」，让记忆链路可观测。
     """
+    from src.observe import tracing
+
     def _full_inject(oid: str, scope: str) -> str:
         try:
             mems = repo.list_memories(oid, scope,
@@ -355,27 +411,49 @@ async def inject_memories(owner_id: str, org_id: str = "",
             logger.warning(f"[memory] 记忆读取失败: {type(e).__name__}: {e}")
             return ""
 
-    parts = []
-    if embedding.backend() == "bge-m3" and query:
-        try:
-            qvec = await asyncio.to_thread(embedding.encode_dense, query)
-            qsparse = await asyncio.to_thread(embedding.encode_sparse, query)
-            # 双路召回（dense 语义 + sparse 关键词）+ 实体命中 + importance/recency 排序
-            user_mems = repo.search_memories(
-                owner_id, "user", qvec, query_sparse=qsparse,
-                query=query, kinds=("fact", "preference", "episode"),
-                limit=_SEARCH_TOP_K)
-            if user_mems:
-                parts.append(format_memories(user_mems))
-            else:
+    backend = embedding.backend()
+    tr = tracing.start_trace("memory.inject", user_id=owner_id,
+                             input={"query": query})
+    block = ""
+    n_hits = 0
+    try:
+        parts = []
+        if backend == "bge-m3" and query:
+            try:
+                qvec = await asyncio.to_thread(embedding.encode_dense, query)
+                qsparse = await asyncio.to_thread(embedding.encode_sparse, query)
+                # 双路召回（dense 语义 + sparse 关键词）+ 实体命中 + importance/recency 排序
+                user_mems = repo.search_memories(
+                    owner_id, "user", qvec, query_sparse=qsparse,
+                    query=query, kinds=("fact", "preference", "episode"),
+                    limit=_SEARCH_TOP_K)
+                n_hits = len(user_mems)
                 # 双路检索无结果（向量化未完成）→ 回退全量
+                parts.append(format_memories(user_mems) if user_mems
+                             else _full_inject(owner_id, "user"))
+                # org 级记忆也走语义检索（复用 qvec/qsparse，不再全量注入）
+                if org_id:
+                    org_mems = repo.search_memories(
+                        org_id, "org", qvec, query_sparse=qsparse,
+                        query=query, kinds=("fact", "preference"),
+                        limit=_SEARCH_TOP_K)
+                    parts.append(format_memories(org_mems) if org_mems
+                                 else _full_inject(org_id, "org"))
+            except Exception as e:  # noqa: BLE001 检索失败回退全量
+                logger.warning(f"[memory] 检索失败（回退全量）: {type(e).__name__}: {e}")
                 parts.append(_full_inject(owner_id, "user"))
-        except Exception as e:      # noqa: BLE001 检索失败回退全量
-            logger.warning(f"[memory] 检索失败（回退全量）: {type(e).__name__}: {e}")
+                if org_id:
+                    parts.append(_full_inject(org_id, "org"))
+        else:
             parts.append(_full_inject(owner_id, "user"))
-    else:
-        parts.append(_full_inject(owner_id, "user"))
+            if org_id:
+                parts.append(_full_inject(org_id, "org"))
 
-    if org_id:
-        parts.append(_full_inject(org_id, "org"))
-    return "\n".join(p for p in parts if p)
+        block = "\n".join(p for p in parts if p)
+    finally:
+        tr.span("memory.search", input=query,
+                metadata={"backend": backend}).end(
+            output={"n_hits": n_hits,
+                    "mode": "semantic" if backend == "bge-m3" else "full"})
+        tracing.end_trace(tr, output={"n_chars": len(block), "backend": backend})
+    return block

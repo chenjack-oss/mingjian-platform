@@ -252,6 +252,11 @@ async def mcp_tools() -> List[Any]:
     except Exception as e:
         logger.warning(f"[agent] MCP 工具加载失败（降级为空）: {type(e).__name__}: {e}")
         _mcp_tools_cache = []
+        # 观测：MCP 降级是低频关键事件，开独立 trace 留痕（不在主 trace 上下文里）
+        from src.observe import tracing
+        _tr = tracing.start_trace("mcp.degraded", metadata={"reason": type(e).__name__})
+        tracing.end_trace(_tr, output={"degraded_to": "empty"},
+                          metadata={"reason": type(e).__name__})
     return _mcp_tools_cache
 
 
@@ -259,6 +264,7 @@ async def tools_for_tier(tier: str) -> List[Any]:
     from src.capabilities.files import (list_my_files, read_uploaded_file,
                                         write_document)
     from src.capabilities.search import internet_search
+    from src.capabilities.memory_tools import memory_search, memory_entities
     from src.agent.subagents import registry
     # 工具级 exactly-once：给所有工具包一层幂等（断点续跑时防 superstep 重放重复执行）。
     # 只对 StructuredTool 生效，非工具对象透传；用环境变量 MJ_TOOL_IDEMPOTENCY 可关。
@@ -266,6 +272,10 @@ async def tools_for_tier(tier: str) -> List[Any]:
 
     if tier == "direct":
         return []
+
+    # 记忆主动查询工具：所有非 direct 档都挂（记忆是通用能力，不是某档专属）。
+    # 与被动注入（inject_memories）正交互补。
+    memory = [memory_search, memory_entities]
 
     # P6：已经下放给子智能体的工具，主智能体手里要摘掉。
     # 不摘的话主智能体会直接调而不派发，子智能体永远用不上，
@@ -292,17 +302,17 @@ async def tools_for_tier(tier: str) -> List[Any]:
     if tier == "tool":
         # tool 档不挂子智能体，文件工具由主智能体自己握（写文档在这里是主智能体直用）
         return _tw.wrap_tools(
-            [list_my_files, read_uploaded_file, write_document] + await _mcp_kept())
+            memory + [list_my_files, read_uploaded_file, write_document] + await _mcp_kept())
 
     if tier == "rag":
         # P5：知识库已通过 MCP 接入（kb_search / kb_lookup / kb_stats）。
         # P6：这三个工具改由 kb-analyst 子智能体持有，主智能体只剩派发权。
         return _tw.wrap_tools(
-            [list_my_files, read_uploaded_file, write_document] + await _mcp_kept())
+            memory + [list_my_files, read_uploaded_file, write_document] + await _mcp_kept())
 
     # auto / research：内置工具也参与剥离（research 档下 web/doc 子智能体后，
     # 主智能体手里的 internet_search / write_document 要摘掉，否则不派发）
-    builtins = [internet_search, list_my_files, read_uploaded_file, write_document]
+    builtins = memory + [internet_search, list_my_files, read_uploaded_file, write_document]
     return _tw.wrap_tools(_strip(builtins) + await _mcp_kept())
 
 
