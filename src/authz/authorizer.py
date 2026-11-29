@@ -73,35 +73,16 @@ def can_access(user: Optional[Dict[str, Any]],
 
 
 def is_manager_of(user_id: str, target_id: str, max_depth: int = 6) -> bool:
-    """ReBAC：user_id 是否 target_id 的「上级」（沿 reports_to 链向上，深度上限防环）。
+    """ReBAC：user_id 是否 target_id 的「上级」。
 
-    P1 用「实时查 user_relations」实现——组织树不深时够用；
-    P4 再上 Redis 缓存「上下级集合」以支持高频判定。
-    🔴 max_depth 必须有上限：组织树若因数据错误成环，无上限会死循环。
+    P4：改为「查用户的下级集合」——集合来自 Redis 缓存（未命中则实时 BFS 回填），
+    判定退化为 O(1) 的 set 成员检查，支撑「每次工具调用都判权限」的高频场景。
+    🔴 max_depth：BFS 深度上限，防脏数据成环死循环。
     """
     if not user_id or not target_id or user_id == target_id:
         return False
-
-    import sqlalchemy as sa
-
-    from src.db import engine as db
-    from src.db.engine import user_relations as ur
-
-    cur = target_id
-    for _ in range(max_depth):
-        rows = db.fetch_all(
-            sa.select(ur.c.object_id)
-            .where(ur.c.subject_id == cur)
-            .where(ur.c.relation == "reports_to")
-            .limit(1)
-        )
-        if not rows:
-            return False
-        boss = rows[0]["object_id"]
-        if boss == user_id:
-            return True
-        cur = boss
-    return False
+    from src.authz.rebac_cache import downstream_ids
+    return str(target_id) in downstream_ids(str(user_id), max_depth)
 
 
 def can_view_with_rebac(user: Optional[Dict[str, Any]],
