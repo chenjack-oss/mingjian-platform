@@ -149,6 +149,8 @@ def wrap_tools_with_authz(tools: List[Any]) -> List[Any]:
             async def _guarded_async(**kw):
                 u = _current_user()
                 ok, reason = check_tool_permission(name, kw, u)
+                from src.authz import audit as _audit
+                _audit.record(u, "tool_call", "tool", name, ok, reason)
                 if not ok:
                     logger.info(f"[gateway] 拒绝 tool={name} user={(u or {}).get('id')}: {reason}")
                     return {"denied": True, "error": reason}
@@ -162,6 +164,8 @@ def wrap_tools_with_authz(tools: List[Any]) -> List[Any]:
             def _guarded_sync(**kw):
                 u = _current_user()
                 ok, reason = check_tool_permission(name, kw, u)
+                from src.authz import audit as _audit
+                _audit.record(u, "tool_call", "tool", name, ok, reason)
                 if not ok:
                     logger.info(f"[gateway] 拒绝 tool={name} user={(u or {}).get('id')}: {reason}")
                     return {"denied": True, "error": reason}

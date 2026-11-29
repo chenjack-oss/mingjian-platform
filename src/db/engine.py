@@ -280,6 +280,22 @@ documents = sa.Table(
     sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
 )
 
+# 权限审计（P3）：每次鉴权决策落一条，回答「谁、对什么资源、什么动作、允许还是拒绝、依据」。
+# 出事能查、合规能举证——这是「企业级」和「demo」的关键区别之一。
+audit_logs = sa.Table(
+    "audit_logs", metadata,
+    sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
+    sa.Column("org_id", sa.String(64), nullable=True, index=True),
+    sa.Column("user_id", sa.String(64), nullable=False, index=True),
+    sa.Column("role", sa.String(32), nullable=False, default=""),
+    sa.Column("action", sa.String(32), nullable=False),                    # tool_call / view_doc / search
+    sa.Column("resource_type", sa.String(32), nullable=False, default=""),  # tool / document / memory
+    sa.Column("resource_id", sa.String(128), nullable=False, default=""),
+    sa.Column("decision", sa.String(8), nullable=False),                    # allow / deny
+    sa.Column("reason", sa.String(256), nullable=False, default=""),
+    sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+)
+
 
 # ---------------------------------------------------------------------------
 # 引擎
