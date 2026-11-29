@@ -36,6 +36,9 @@ users = sa.Table(
     sa.Column("api_key_hash", sa.String(128), nullable=False, unique=True),
     sa.Column("api_key_prefix", sa.String(32), nullable=False),  # 仅用于人眼识别，不可用于登录
     sa.Column("role", sa.String(32), nullable=False, default="user"),
+    # 企业权限 P1（2026-11-29）：所属部门 + 密级上限（1 公开 / 2 部门内 / 3 机密）
+    sa.Column("dept_id", sa.String(64), nullable=True),
+    sa.Column("secret_clearance", sa.Integer, nullable=False, default=1),
     sa.Column("status", sa.String(32), nullable=False, default="active"),
     sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
     # API Key 过期时间（NULL = 永久有效）。2026-10-14 补：之前 key 长期有效，
@@ -234,6 +237,49 @@ org_members = sa.Table(
 
 
 # ---------------------------------------------------------------------------
+# 企业权限 P1：组织树 + 用户关系 + 文档元数据（2026-11-29）
+#
+# 为什么不用「角色字符串」判权限：企业里「同角色不同部门」权限不同，必须把
+# 租户/部门/角色/密级四维落到数据里，检索和工具层才能「每次请求独立证明」，
+# 而不是「信 Agent 自称是经理」。
+#   departments     组织树（parent_id + path 物化路径，子树判定用前缀比较）
+#   user_relations  ReBAC 关系（reports_to，支撑「上级看下级」）
+#   documents       文档元数据（dept_id/secret_level/owner_id，AC 前置过滤依据）
+# ---------------------------------------------------------------------------
+departments = sa.Table(
+    "departments", metadata,
+    sa.Column("id", sa.String(64), primary_key=True),             # d_xxxx
+    sa.Column("org_id", sa.String(64), sa.ForeignKey("orgs.id"), nullable=False, index=True),
+    sa.Column("parent_id", sa.String(64), nullable=True),          # NULL = 根部门
+    sa.Column("name", sa.String(128), nullable=False, default=""),
+    # 物化路径 /d_root/d_dev/d_ai/ ：判断「是否子树」只需前缀比较，避免递归查询
+    sa.Column("path", sa.String(512), nullable=False, default=""),
+    sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+)
+
+user_relations = sa.Table(
+    "user_relations", metadata,
+    sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
+    sa.Column("subject_id", sa.String(64), nullable=False, index=True),   # 主体（用户）
+    sa.Column("relation", sa.String(32), nullable=False),                  # reports_to / member_of
+    sa.Column("object_id", sa.String(64), nullable=False, index=True),     # 客体（上级/部门）
+    sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+)
+
+documents = sa.Table(
+    "documents", metadata,
+    sa.Column("id", sa.String(64), primary_key=True),              # doc_xxxx
+    sa.Column("org_id", sa.String(64), nullable=False, index=True),
+    sa.Column("dept_id", sa.String(64), nullable=True, index=True),
+    # 密级 1-3：1=公开 2=部门内 3=机密（员工/经理/HR 可见上限不同）
+    sa.Column("secret_level", sa.Integer, nullable=False, default=1),
+    sa.Column("owner_id", sa.String(64), nullable=True, index=True),
+    sa.Column("title", sa.String(256), nullable=False, default=""),
+    sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+)
+
+
+# ---------------------------------------------------------------------------
 # 引擎
 # ---------------------------------------------------------------------------
 _engine: Engine | None = None
@@ -301,6 +347,9 @@ def _migrate_add_column_if_missing() -> None:
             "expires_at": "TIMESTAMP",
             "prev_key_hash": "VARCHAR(128)",
             "prev_key_expires_at": "TIMESTAMP",
+            # 企业权限 P1（2026-11-29）：所属部门 + 密级上限
+            "dept_id": "VARCHAR(64)",
+            "secret_clearance": "INTEGER NOT NULL DEFAULT 1",
         },
         "tasks": {
             # P-3 断点续跑预留字段（10 月版本新增，旧库升级必须补上，否则 resume 失效）
