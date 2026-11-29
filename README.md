@@ -147,6 +147,13 @@
 | 11-03 | 断点续跑 L4 | `src/resume/`（13 文件）：kill worker → 心跳断 120s → reaper 判 `stalled` → 按 checkpoint 位置续跑 → `success`，全程无人工干预（retry 0→1，耗时 90s）。工具副作用按 `idempotency.py` 做 exactly-once 保护 |
 | 11-04 | 四层记忆 + 五信号检索 | `src/agent/memory.py`：语义（fact/preference）/ 情节（episode）/ 反思（episode→事实沉淀）/ 图（实体关系多跳）。存储 ADD-only 保时间线，**检索用 BGE-M3 dense + sparse + 实体命中 + importance + recency 五信号排序**，注入从「全量前 20 条」改为「按 query 检索 top-5」 |
 | 11-23 | 记忆系统闭环 + 度量 + 观测 | 记忆系统补全生命周期：主动查询工具（`memory_search`/`memory_entities`）、episode 过期清理（`cleanup_stale_episodes`）、语义去重（`_DEDUP_SIM_THRESHOLD`，防 ADD-only 冗余）、org 级记忆也走语义检索；建 `scripts/benchmark/`（记忆召回评测 Recall@K/MRR + 基线对比 `compare.py`）；记忆读写/路由决策/MCP 降级全链路 trace 可观测 |
+| 11-29 | 指标分层 + 面板 + CI | ①`mj_authz_denied_total{level}` 改成在**拒绝发生的那一层**上报（auth/tool/resource/param）——此前统一记成 `tool`，把「越权卡在哪一层」这个最有用的信号抹平了；②`deploy/observability/`：Prometheus 抓取 + Grafana provisioning + 总览面板（四组：总览/延迟/权限/模型，含抓取健康面板，避免把「没流量」看成「没错误」）；③`.github/workflows/ci.yml`：pytest 142 用例 + 8 个脚本式自检 + 密钥形态扫描 |
+
+### 可观测性与 CI
+
+- **`/metrics`**（Prometheus exposition）：HTTP 请求数/延迟、工具 allow-deny、分层拒绝、记忆注入模式、LLM 调用。label 只放可枚举维度，`user_id`/`query`/`doc_id` 绝不进 label。
+- **Grafana 面板**：`docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d` → http://localhost:3000。面板 JSON 在仓库里，容器重建不丢。详见 [`deploy/observability/README.md`](deploy/observability/README.md)。
+- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 8 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（142 用例）+ `python -m tests.run_scripts`（8 文件）。
 
 三条贯穿始终的取舍：
 

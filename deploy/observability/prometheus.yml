@@ -1,0 +1,26 @@
+# Prometheus 抓取配置（明辨 AI 中台）
+#
+# 只抓一个目标：api:8000/metrics。
+# 为什么 worker / rag 不在这里抓：worker 是 Celery 消费进程，没有 HTTP 端点；
+# 它的价值指标（任务成功率/续跑次数）当前是落在 tasks 表里的业务数据，
+# 要变成 Prometheus 指标需要额外起一个 exporter —— 那是下一步的事，不在这一版硬凑。
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  # 抓取时统一打上来源标签，多环境（本机/服务器）混看时能区分
+  external_labels:
+    env: local
+
+scrape_configs:
+  - job_name: mingjian-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:8000"]
+        labels:
+          service: mingjian-api
+
+  # Prometheus 自身：面板里的「抓取是否正常」要靠它判断，
+  # 否则分不清「业务没流量」和「Prometheus 抓不到」。
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

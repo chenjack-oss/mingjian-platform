@@ -1,0 +1,17 @@
+# Grafana 面板自动装载：把 dashboards/ 目录下的 JSON 直接读进来。
+# allowUiUpdates=false 是刻意的：面板的「唯一真相」应该是版本库里的 JSON，
+# 而不是某个人的浏览器里改了没提交的一份。
+apiVersion: 1
+
+providers:
+  - name: mingjian
+    orgId: 1
+    folder: 明辨中台
+    type: file
+    disableDeletion: false
+    # 每 30s 扫一次目录：改完 JSON 不用重启 Grafana
+    updateIntervalSeconds: 30
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards
+      foldersFromFilesStructure: false

@@ -1,0 +1,19 @@
+# Grafana 数据源自动装配。
+# 用 provisioning 而不是「进 UI 手点」：容器重建后面板还在，数据源不会丢，
+# 也不用每次重新填 URL —— 手点的配置本质上是没进版本库的隐形状态。
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    # uid 固定下来：面板 JSON 里用 uid 引用数据源，换环境不用改面板。
+    uid: mj-prom
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      # 与 prometheus.yml 的 scrape_interval 对齐：
+      # 这里填小了会让 rate() 在抓取间隙里算出锯齿。
+      timeInterval: 15s
+      httpMethod: POST

@@ -1,0 +1,98 @@
+name: CI
+
+# 触发策略：
+#   push 到主分支 → 必须绿（否则 main 就是坏的）
+#   PR → 必须绿（合并前的门）
+#   手动 → 排查时能单跑
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+# 同一分支连续推送时，取消上一次还在跑的 CI：省额度、也避免旧提交的绿灯误导人。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: 单测（pytest + 脚本式自检）
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          # 与本地开发环境保持一致（本地 .venv = 3.13）。
+          # 差异只会在「本地绿、CI 红」上体现，所以版本必须对齐而不是挑顺手的。
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          # pytest 不在 requirements.txt 里：它是开发依赖，不该进运行时镜像。
+          # 也**不需要** pytest-asyncio —— 全库用例都是同步的（147 处 monkeypatch、
+          # 36 处 tmp_path，0 处 mark.asyncio），异步逻辑在用例内部 asyncio.run 掉。
+          pip install pytest
+
+      - name: 语法自检（快速失败）
+        # 比跑测试快一个数量级，能在装完依赖后第一时间抓出 import 级语法错误。
+        run: python -m compileall -q src scripts tests
+
+      - name: pytest 用例（A 类）
+        # A 类 = def test_xxx() + fixture。
+        # B 类「脚本式自检」被 tests/conftest.py 的 collect_ignore 挡在外面，
+        # 否则它们 import 期的 sys.exit() 会让 pytest 直接 INTERNALERROR。
+        env:
+          # 用例全程离线（mock），这里给的是**假值**：真调外部 API 会 401 立刻暴露，
+          # 而不是悄悄消耗额度或卡住。CI 里永远不放真 Key。
+          MJ_DB_URL: sqlite:///./ci_test.db
+          MJ_LLM_API_KEY: ci-dummy-key
+          MJ_LLM_FALLBACK_API_KEY: ci-dummy-key
+          MJ_ADMIN_TOKEN: ci-dummy-admin-token
+          MJ_ENV: ""
+        run: |
+          pytest tests/ -q --no-header --junitxml=junit-pytest.xml
+
+      - name: 脚本式自检（B 类）
+        # 8 个文件：模块顶层即断言、末尾 sys.exit()。runner 逐个起子进程，
+        # 隔离 sys.exit / 环境变量 / sqlite 文件，任一失败即红。
+        env:
+          MJ_DB_URL: sqlite:///./ci_test.db
+          MJ_LLM_API_KEY: ci-dummy-key
+          MJ_ADMIN_TOKEN: ci-dummy-admin-token
+        run: python -m tests.run_scripts
+
+      - name: 校验无密钥误入库
+        # 低成本兜底：公开仓一旦推上真 Key，撤回也来不及（fork / 爬虫已经拿走）。
+        # 本项目历史上 .env / server.env 里长期放着真 Key 与服务器 IP（未进 git，
+        # 但打包发人就会漏），所以这道闸门放在 CI 里而不是靠自觉。
+        run: |
+          if grep -rnE "(sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})" \
+               --include="*.py" --include="*.md" --include="*.yml" --include="*.example" \
+               --exclude-dir=.git --exclude-dir=.venv . ; then
+            echo "::error::检测到疑似真实 API Key，请改用占位符"
+            exit 1
+          fi
+          echo "未发现密钥形态字符串"
+
+      - name: 上传测试报告
+        # 绿了也传：出问题时要能翻历史趋势，而不是只有失败那次有记录。
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-report
+          path: junit-pytest.xml
+          retention-days: 14

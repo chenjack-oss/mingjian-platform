@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from langchain_core.tools import StructuredTool
 
+from src.observe import metrics as _m
 from src.observe.logging_setup import get_logger
 
 logger = get_logger(__name__)
@@ -62,11 +63,24 @@ TOOL_ROLE_ALLOW: Dict[str, set] = {
 }
 
 
+def _deny(level: str, reason: str) -> Tuple[bool, str]:
+    """拒绝的统一出口：记一条分层拒绝指标后返回 (False, reason)。
+
+    集中在这里是为了保证「每一处拒绝都有指标」——散落在各个 return 后面加埋点，
+    迟早会漏一处，而漏掉的那层往往正好是最该被看到的那层。
+    """
+    try:
+        _m.record_authz_denied(level)
+    except Exception:      # noqa: BLE001 埋点失败不影响鉴权结论
+        pass
+    return False, reason
+
+
 def check_tool_permission(tool_name: str, args: Dict[str, Any],
                           user: Optional[Dict[str, Any]]) -> Tuple[bool, str]:
     """三级鉴权，返回 (允许, 拒绝原因)。拒绝原因空串表示放行。"""
     if not user:
-        return False, "未认证用户，拒绝一切工具调用"
+        return _deny("auth", "未认证用户，拒绝一切工具调用")
     if not isinstance(args, dict):
         args = {}
 
@@ -75,7 +89,7 @@ def check_tool_permission(tool_name: str, args: Dict[str, Any],
 
     # ---- 1. 工具级 ----
     if "*" not in allow and tool_name not in allow:
-        return False, f"角色「{role}」无权调用工具 {tool_name}"
+        return _deny("tool", f"角色「{role}」无权调用工具 {tool_name}")
 
     # ---- 2. 资源级：参数含 doc_id → 查 documents 判 ABAC+ReBAC ----
     doc_id = args.get("doc_id") or args.get("document_id")
@@ -89,17 +103,18 @@ def check_tool_permission(tool_name: str, args: Dict[str, Any],
 
             rows = db.fetch_all(sa.select(_docs).where(_docs.c.id == doc_id).limit(1))
             if rows and not can_view_with_rebac(user, rows[0]):
-                return False, f"无权访问文档 {doc_id}"
+                return _deny("resource", f"无权访问文档 {doc_id}")
         except Exception as e:      # noqa: BLE001 查不到就当放行？不，资源级失败按拒绝
             logger.warning(f"[gateway] 资源级鉴权异常（拒绝）: {type(e).__name__}: {e}")
-            return False, f"资源鉴权失败（{type(e).__name__}）"
+            return _deny("resource", f"资源鉴权失败（{type(e).__name__}）")
 
     # ---- 3. 参数级：查「他人数据」类工具，只能查自己 ----
     if tool_name in ("hr_query", "team_report") or "order" in tool_name:
         target = (args.get("user_id") or args.get("target_id")
                   or args.get("owner_id") or args.get("employee_id"))
         if target and str(target) != str(user.get("id")):
-            return False, f"{tool_name} 只能查询自己的数据（目标 {target} ≠ 当前用户）"
+            return _deny("param",
+                         f"{tool_name} 只能查询自己的数据（目标 {target} ≠ 当前用户）")
 
     return True, ""
 
@@ -111,8 +126,19 @@ def _is_coroutine(fn: Any) -> bool:
 def _current_user() -> Optional[Dict[str, Any]]:
     """从请求上下文动态取当前用户记录。
 
-    🔴 图按 tier 缓存、跨用户复用，鉴权不能在 build 图时绑死 user，
-    必须在「工具执行时」从 context.get_user_id() 现查。
+    🔴 为什么在「工具执行时」现查，而不是在构建工具/建图时把 user 绑进闭包：
+
+    1. **判定必须用最新数据**。`repo.get_user_by_id` 每次执行都重新查库——管理员
+       刚把这个人的角色从 employee 改成 hr、或把他调了部门，下一条工具调用就该按新
+       权限判。若在请求早期快照进闭包，一个跑几分钟的深度调研会全程沿用旧权限。
+    2. **工具对象不携带身份**。`tools_for_tier(tier)` 只按档位取工具、签名里没有
+       user，工具是「通用件」。闭包绑 user 会让工具与用户耦合，任何缓存或复用
+       工具对象的地方都会串台（第二个用户拿到第一个用户的身份）。
+    3. 取不到 user → 返回 None → 鉴权按「未认证」拒绝（fail-closed）。
+
+    （注：早前此处注释写「图按 tier 缓存、跨用户复用」，与代码不符——
+    `run_agent` 每次请求都 `tools_for_tier` + `create_deep_agent` 重建，没有
+    档位缓存。理由 1、2 本身成立，不需要那个错误前提。）
     """
     try:
         from src import context
@@ -150,7 +176,6 @@ def wrap_tools_with_authz(tools: List[Any]) -> List[Any]:
                 u = _current_user()
                 ok, reason = check_tool_permission(name, kw, u)
                 from src.authz import audit as _audit
-                from src.observe import metrics as _m
                 _audit.record(u, "tool_call", "tool", name, ok, reason)
                 _m.record_tool_call(name, ok)
                 if not ok:
@@ -167,7 +192,6 @@ def wrap_tools_with_authz(tools: List[Any]) -> List[Any]:
                 u = _current_user()
                 ok, reason = check_tool_permission(name, kw, u)
                 from src.authz import audit as _audit
-                from src.observe import metrics as _m
                 _audit.record(u, "tool_call", "tool", name, ok, reason)
                 _m.record_tool_call(name, ok)
                 if not ok:

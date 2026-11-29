@@ -1,0 +1,68 @@
+# 可观测性叠加层（Prometheus + Grafana）
+#
+# ## 为什么不写进主 docker-compose.yml
+#
+# 主 compose 是「跑起来服务用户」的最小集合；监控是**旁路**，装了更好、不装也得能跑。
+# 拆成 overlay 的好处：
+#   · 默认 `docker compose up -d` 不起监控 → 省内存（Grafana+Prom 约 250MB）
+#   · 要用时一条命令叠上来，不用改主文件、也不用维护两份 compose
+#
+# ## 用法
+#
+#   docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
+#   Grafana    http://localhost:3000   （admin / 见 GRAFANA_ADMIN_PASSWORD）
+#   Prometheus http://localhost:9090
+#
+# ## 端口暴露
+#
+# 9090 / 3000 都绑在 0.0.0.0。这是有意的取舍：只在服务器上跑时请用防火墙
+# 挡住这两个端口，或把 ports 改成 "127.0.0.1:3000:3000" 只在本机访问。
+# 🔴 Grafana 默认口令必须改（GRAFANA_ADMIN_PASSWORD）；它不只是一个看图工具，
+#    能读到全部指标，也能被改成任意数据源。
+
+services:
+  prometheus:
+    # 版本显式锁死：监控组件自己升级把面板搞崩，是最没必要的故障来源。
+    # 想升级就改这一行，并顺手看一眼 dashboard 是否还对得上。
+    image: prom/prometheus:v2.55.1
+    container_name: mj-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # 15 天：够回溯一次「上周改完之后是不是变慢了」，再多就只是占盘
+      - --storage.tsdb.retention.time=15d
+      # 允许热重载配置（改完 prometheus.yml 不需要重启容器）
+      - --web.enable-lifecycle
+    volumes:
+      - ./deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+    ports:
+      - "9090:9090"
+    networks: [mjnet]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    container_name: mj-grafana
+    environment:
+      GRAFANA_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GRAFANA_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me-before-exposing}
+      # 关掉注册与遥测：内网工具没有开放注册的理由
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      # 数据源 + 面板都由 provisioning 从仓库读取：容器重建后配置不丢
+      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/observability/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    networks: [mjnet]
+    restart: unless-stopped
+
+volumes:
+  promdata:
+  grafanadata:

@@ -1,0 +1,477 @@
+{
+  "uid": "mj-overview",
+  "title": "明辨 AI 中台 · 总览",
+  "description": "指标全部来自 /metrics（src/observe/metrics.py）。label 只放可枚举维度，不放 user_id / query / doc_id——高基数会打爆 Prometheus。",
+  "tags": ["mingjian", "llm-platform"],
+  "timezone": "browser",
+  "editable": false,
+  "graphTooltip": 1,
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "version": 1,
+  "time": { "from": "now-3h", "to": "now" },
+  "timepicker": {},
+  "templating": { "list": [] },
+  "annotations": { "list": [] },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "① 总览：现在到底怎么样",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "panels": []
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "QPS",
+      "description": "sum(rate(mj_http_requests_total[1m]))\n\n注意：这是**HTTP 请求**速率，不等于模型调用速率。一次对话可能打多个接口。",
+      "datasource": { "type": "prometheus", "uid": "mj-prom" },
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "mj-prom" },
+          "expr": "sum(rate(mj_http_requests_total[1m]))",
+          "legendFormat": "QPS",
+          "instant": true
+        }
+      ],
+      "options": {
+        "reduceOptions": { "values": false, "calcs": ["lastNotNull"], "fields": "" },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "decimals": 2,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "green", "value": 0.01 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "P95 延迟",
+      "description": "histogram_quantile(0.95, ...)\n\n直方图分位数是**桶内插值估算**，不是精确分位；桶边界见 metrics.py 的 buckets（0.01~60s）。\nP95 掉到 0 通常意味着没流量，而不是变快了——先看 QPS。",
+      "datasource": { "type": "prometheus", "uid": "mj-prom" },
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "mj-prom" },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(mj_http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "P95",
+          "instant": true
+        }
+      ],
+      "options": {
+        "reduceOptions": { "values": false, "calcs": ["lastNotNull"], "fields": "" },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 2,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 3 },
+              { "color": "red", "value": 10 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "5xx 占比",
+      "description": "sum(rate(status=~\"5..\")) / sum(rate(全部))\n\n分母用 clamp_min(..., 1e-9) 防止除零把面板打成 No data——\n「没流量」和「没有错误」是两件事，必须能分开看。",
+      "datasource": { "type": "prometheus", "uid": "mj-prom" },
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "mj-prom" },
+          "expr": "sum(rate(mj_http_requests_total{status=~\"5..\"}[5m])) / clamp_min(sum(rate(mj_http_requests_total[5m])), 1e-9)",
+          "legendFormat": "5xx",
+          "instant": true
+        }
+      ],
+      "options": {
+        "reduceOptions": { "values": false, "calcs": ["lastNotNull"], "fields": "" },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "background",
+        "graphMode": "area",
+        "justifyMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 2,
+          "min": 0,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 0.01 },
+              { "color": "red", "value": 0.05 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "工具拒绝率",
+      "description": "deny / (allow + deny)\n\n这个数字**不是**越低越好：\n· 突然归零 → 网关可能没接上（鉴权失效反而看起来健康）\n· 突然飙高 → 有人在越权试探，或角色配置错了\n看板的价值是看**变化**，不是看绝对值。",
+      "datasource": { "type": "prometheus", "uid": "mj-prom" },
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "mj-prom" },
+          "expr": "sum(rate(mj_tool_calls_total{decision=\"deny\"}[5m])) / clamp_min(sum(rate(mj_tool_calls_total[5m])), 1e-9)",
+          "legendFormat": "拒绝率",
+          "instant": true
+        }
+      ],
+      "options": {
+        "reduceOptions": { "values": false, "calcs": ["lastNotNull"], "fields": "" },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "background",
+        "graphMode": "area",
+        "justifyMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 2,
+          "min": 0,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "text", "value": null },
+              { "color": "orange", "value": 0.2 },
+              { "color": "red", "value": 0.5 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+
+    {
+      "id": 10,
+      "type": "row",
+      "title": "② 延迟与流量：慢在哪条路径",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 6 },
+      "panels": []
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "延迟分位（按路由模板）",
+      "description": "path 用的是 FastAPI 的**路由模板**（/agent/query），不是真实 URL。\n这是刻意的：把 /doc/123 和 /doc/456 当两条序列会让时间序列数爆炸。",
+      "datasource": { "type": "prometheus", "uid": "mj-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 7 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "mj-prom" },
+          "expr": "histogram_quantile(0.50, sum by (le, path) (rate(mj_http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "P50 {{path}}"
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "mj-prom" },
+          "expr": "histogram_quantile(0.95, sum by (le, path) (rate(mj_http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "P95 {{path}}"
+        },
+        {
+          "refId": "C",
+          "datasource": { "type": "prometheus", "uid": "mj-prom" },
+          "expr": "histogram_quantile(0.99, sum by (le, path) (rate(mj_http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "P99 {{path}}"
+        }
+      ],
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisPlacement": "auto",
+            "scaleDistribution": { "type": "linear" }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "请求量（按路由 + 状态码）",
+      "description": "status 是**状态码**而不是 status_class：分到 5xx / 4xx 之后仍然可枚举，基数安全。\n4xx 高通常是客户端参数错（或鉴权 401/403 被拒），不该和 5xx 混为一谈。",
+      "datasource": { "type": "prometheus", "uid": "mj-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 7 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "mj-prom" },
+          "expr": "sum by (path, status) (rate(mj_http_requests_total[5m]))",
+          "legendFormat": "{{path}} {{status}}"
+        }
+      ],
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 60,
+            "showPoints": "never",
+            "stacking": { "mode": "normal", "group": "A" },
+            "axisPlacement": "auto"
+          }
+        },
+        "overrides": []
+      }
+    },
+
+    {
+      "id": 20,
+      "type": "row",
+      "title": "③ 权限：越权卡在哪一层（本项目重点）",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 15 },
+      "panels": []
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "拒绝分布（按鉴权层级）",
+      "description": "level 四个取值，对应 Tool Gateway 的三级鉴权 + 认证：\n· auth      未认证\n· tool      角色无权调该工具\n· resource  有权调工具但无权看该文档（ABAC + ReBAC）\n· param     只能查自己的数据\n\n这张图能回答「员工为什么被挡住」——是没登录、还是角色不够、还是这条文档不该他看。",
+      "datasource": { "type": "prometheus", "uid": "mj-prom" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 16 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "mj-prom" },
+          "expr": "sum by (level) (rate(mj_authz_denied_total[5m]))",
+          "legendFormat": "{{level}}"
+        }
+      ],
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 15,
+            "showPoints": "never",
+            "spanNulls": true,
+            "axisPlacement": "auto"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "工具调用 allow / deny（按工具）",
+      "description": "deny 与上图 level=tool 同源，这里是按**工具名**切分：\n能直接看出「哪个工具被拒得最多」——通常是角色白名单配漏了，而不是有人在攻击。",
+      "datasource": { "type": "prometheus", "uid": "mj-prom" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 16 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "mj-prom" },
+          "expr": "sum by (tool, decision) (rate(mj_tool_calls_total[5m]))",
+          "legendFormat": "{{tool}} {{decision}}"
+        }
+      ],
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": true,
+            "axisPlacement": "auto"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "记忆注入（按模式）",
+      "description": "mode 只有两个值：\n· semantic  装了 BGE-M3，走向量语义召回\n· full      没装模型，退化成全量/关键词路径\n\n这是「降级有没有真的发生」的直接证据——比读日志可靠。",
+      "datasource": { "type": "prometheus", "uid": "mj-prom" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 16 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "mj-prom" },
+          "expr": "sum by (mode) (rate(mj_memory_inject_total[5m]))",
+          "legendFormat": "{{mode}}"
+        }
+      ],
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 50,
+            "showPoints": "never",
+            "stacking": { "mode": "normal", "group": "A" },
+            "axisPlacement": "auto"
+          }
+        },
+        "overrides": []
+      }
+    },
+
+    {
+      "id": 30,
+      "type": "row",
+      "title": "④ 模型与采集健康",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 24 },
+      "panels": []
+    },
+    {
+      "id": 31,
+      "type": "timeseries",
+      "title": "LLM 调用（按模型 / 状态）",
+      "description": "model 是模型名（可枚举），status 是 ok/fail。\n主备切换发生时，会看到主力模型 fail 上升、备用模型调用量抬起来——\n这是「降级链真的切了」的运行时证据，比配置里写了什么可信。",
+      "datasource": { "type": "prometheus", "uid": "mj-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 25 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "mj-prom" },
+          "expr": "sum by (model, status) (rate(mj_llm_calls_total[5m]))",
+          "legendFormat": "{{model}} {{status}}"
+        }
+      ],
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "axisPlacement": "auto"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 32,
+      "type": "timeseries",
+      "title": "抓取健康（Prometheus 侧）",
+      "description": "up{job=...}：1 = 抓得到，0 = 抓不到。\n这张图必须放在面板里：否则「业务没流量」和「指标根本没采上来」在其它图上是**一模一样**的。\nscrape_duration_seconds 接近 scrape_interval(15s) 说明 /metrics 自身变慢了（指标数太多或进程卡住）。",
+      "datasource": { "type": "prometheus", "uid": "mj-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 25 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "mj-prom" },
+          "expr": "up{job=~\"mingjian-api|prometheus\"}",
+          "legendFormat": "up {{job}}"
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "mj-prom" },
+          "expr": "scrape_duration_seconds{job=\"mingjian-api\"}",
+          "legendFormat": "scrape 耗时"
+        }
+      ],
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "always",
+            "pointSize": 6,
+            "spanNulls": true,
+            "axisPlacement": "auto"
+          },
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      }
+    }
+  ]
+}

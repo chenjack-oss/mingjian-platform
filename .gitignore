@@ -30,3 +30,9 @@ build*.log
 
 # 本地备份文件
 *.bak
+
+# pytest 临时目录：tmp_path 清理失败时 pytest 会把这些留在仓库根（本机 safe-delete
+# 钩子抢锁失败就会发生），里面全是 garbage-* 空壳，不该进版本库。
+pytest-of-*/
+.pytest_cache/
+junit-*.xml

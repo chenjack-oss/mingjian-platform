@@ -48,17 +48,29 @@ LLM_CALLS = Counter("mj_llm_calls_total", "LLM 调用数", ["model", "status"])
 
 
 def record_tool_call(tool: str, allowed: bool) -> None:
-    """工具调用埋点（allow/deny）。鉴权拒绝同时计入权限拒绝。"""
+    """工具调用埋点（allow/deny）。
+
+    🔴 这里**只**记调用量，不记权限拒绝：拒绝的分层信息由调用方在确切的拒绝点
+    用 `record_authz_denied(level)` 上报。早先在这里顺手记一次 `level="tool"`，
+    结果是 resource/param 层拒绝的 level 永远是 "tool"、面板上只有一条曲线，
+    而真正的分层信号（越权卡在哪一层）被抹平了。
+    """
     try:
         TOOL_CALLS.labels(tool or "unknown", "allow" if allowed else "deny").inc()
-        if not allowed:
-            AUTHZ_DENIED.labels("tool").inc()
     except Exception:      # noqa: BLE001 埋点失败不影响主链路
         pass
 
 
 def record_authz_denied(level: str) -> None:
-    """权限拒绝埋点（level: tool / resource / param）。"""
+    """权限拒绝埋点。
+
+    level 取值必须是**拒绝发生的那一层**，这样面板才能回答
+    「越权到底卡在工具层、资源层还是参数层」：
+      - auth     ：未认证（没有用户身份，一切工具拒绝）
+      - tool     ：角色无权调用该工具
+      - resource ：有权调工具，但无权访问目标文档（doc_id）
+      - param    ：参数越界（只能查自己的数据）
+    """
     try:
         AUTHZ_DENIED.labels(level or "unknown").inc()
     except Exception:      # noqa: BLE001
