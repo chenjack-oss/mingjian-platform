@@ -452,9 +452,11 @@ async def inject_memories(owner_id: str, org_id: str = "",
 
         block = "\n".join(p for p in parts if p)
     finally:
+        mode = "semantic" if backend == "bge-m3" else "full"
         tr.span("memory.search", input=query,
                 metadata={"backend": backend}).end(
-            output={"n_hits": n_hits,
-                    "mode": "semantic" if backend == "bge-m3" else "full"})
+            output={"n_hits": n_hits, "mode": mode})
         tracing.end_trace(tr, output={"n_chars": len(block), "backend": backend})
+        from src.observe import metrics as _m
+        _m.record_memory_inject(mode)
     return block

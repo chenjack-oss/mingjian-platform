@@ -150,7 +150,9 @@ def wrap_tools_with_authz(tools: List[Any]) -> List[Any]:
                 u = _current_user()
                 ok, reason = check_tool_permission(name, kw, u)
                 from src.authz import audit as _audit
+                from src.observe import metrics as _m
                 _audit.record(u, "tool_call", "tool", name, ok, reason)
+                _m.record_tool_call(name, ok)
                 if not ok:
                     logger.info(f"[gateway] 拒绝 tool={name} user={(u or {}).get('id')}: {reason}")
                     return {"denied": True, "error": reason}
@@ -165,7 +167,9 @@ def wrap_tools_with_authz(tools: List[Any]) -> List[Any]:
                 u = _current_user()
                 ok, reason = check_tool_permission(name, kw, u)
                 from src.authz import audit as _audit
+                from src.observe import metrics as _m
                 _audit.record(u, "tool_call", "tool", name, ok, reason)
+                _m.record_tool_call(name, ok)
                 if not ok:
                     logger.info(f"[gateway] 拒绝 tool={name} user={(u or {}).get('id')}: {reason}")
                     return {"denied": True, "error": reason}

@@ -8,6 +8,10 @@ fastapi>=0.115
 uvicorn[standard]>=0.30
 pydantic>=2.7
 
+# 监控（P5）：Prometheus 指标采集。/metrics 端点 + HTTP/工具/权限指标。
+# 轻量（无传递依赖），未装时 src/observe/metrics.py 降级为 no-op 不影响主链路。
+prometheus-client>=0.20
+
 # 数据层：SQLAlchemy Core 吸收 Postgres / SQLite 方言差异
 sqlalchemy>=2.0
 psycopg[binary]>=3.1

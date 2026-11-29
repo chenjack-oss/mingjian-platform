@@ -18,7 +18,8 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import (FileResponse, JSONResponse, Response,
+                               StreamingResponse)
 from pydantic import BaseModel, Field
 
 from src import __version__
@@ -36,6 +37,7 @@ from src.session import checkpointer, service, stream
 from src.tasks import dispatch as tasks
 
 from src.observe.logging_setup import configure_logging, get_logger
+from src.observe import metrics as _metrics
 
 logger = get_logger(__name__)
 
@@ -43,6 +45,34 @@ WEB_DIR = Path(__file__).resolve().parents[1] / "web"
 
 app = FastAPI(title="明辨平台", version=__version__,
               description="P1 身份与会话层 + P2 执行核 + P3 异步任务/缓存/限流")
+
+
+# ---------------------------------------------------------------------------
+# Prometheus 监控（P5）：/metrics 供抓取 + HTTP 指标中间件
+# ---------------------------------------------------------------------------
+@app.get("/metrics", include_in_schema=False)
+def metrics_endpoint():
+    from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
+@app.middleware("http")
+async def _metrics_mw(request, call_next):
+    """记录 HTTP 请求数/延迟。path 用「路由模板」而非真实路径，避免路径参数导致 label 爆炸。"""
+    import time
+    t0 = time.time()
+    try:
+        resp = await call_next(request)
+    except Exception:
+        _metrics.HTTP_REQUESTS.labels(request.method, "/error", "500").inc()
+        raise
+    route = request.scope.get("route")
+    path = getattr(route, "path", None) or request.url.path
+    dur = time.time() - t0
+    _metrics.HTTP_REQUESTS.labels(request.method, path, str(resp.status_code)).inc()
+    _metrics.HTTP_DURATION.labels(path).observe(dur)
+    return resp
+
 
 def _cors_policy():
     """
