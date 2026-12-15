@@ -362,7 +362,10 @@ def case_citation() -> None:
     token = ctx.bind(user_id="cite-u", session_id="cite-s")
     try:
         out = F.write_document.func("selftest.md", "自测", "正文无链接。")
-        body = open(out["path"], encoding="utf-8").read()
+        from src.identity.namespace import storage_dir
+        _p = os.path.join(storage_dir(settings.storage_root, "cite-u", "cite-s"),
+                          out["filename"])
+        body = open(_p, encoding="utf-8").read()
     finally:
         token.reset()
         settings.storage_root = old_root

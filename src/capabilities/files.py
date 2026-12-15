@@ -238,7 +238,9 @@ def write_document(filename: str, title: str, content: str) -> Dict[str, Any]:
     直接在回复里输出 Markdown，不要调用本工具。
 
     落盘前会自动做引用溯源校验，并在文末追加「引用溯源校验」章节。
-    返回 filename / chars / coverage 等；回复时告诉用户文件名并给摘要即可，
+    同名文件已存在时不会覆盖，会自动追加 _v2 / _v3 版本后缀（返回的 filename
+    才是最终文件名，回复时以它为准）。
+    返回 filename / chars / coverage / versioned 等；回复时告诉用户文件名并给摘要即可，
     不要把全文再贴一遍。
 
     :param filename: 文件名，例如 调研报告.md（缺 .md 后缀会自动补上）
@@ -260,13 +262,33 @@ def write_document(filename: str, title: str, content: str) -> Dict[str, Any]:
         full = body + audit
     else:
         full = f"# {title}\n\n{body}" + audit
-    p = _session_dir() / name
+    d = _session_dir()
+    # 同名产物不覆盖：同一会话里第二次写 report.md 时改为 report_v2.md，
+    # 旧版本保留可下载（否则「重新生成/再写一版」会把上一版悄悄吃掉）。
+    final_name = name
+    versioned = False
+    if (d / name).exists():
+        stem = name[:-3] if name.endswith(".md") else name
+        i = 2
+        while (d / f"{stem}_v{i}.md").exists():
+            i += 1
+        final_name = f"{stem}_v{i}.md"
+        versioned = True
+    p = d / final_name
     p.write_text(full, encoding="utf-8")
+    try:
+        from src.capabilities import artifact_probe
+        artifact_probe.add(final_name, p.stat().st_size)
+    except Exception:  # noqa: BLE001 探针失败不影响写文档
+        pass
 
+    # 不返回服务器绝对路径：工具结果会进模型上下文与 trace，属于内部路径泄露。
     return {
         "ok": True,
-        "path": str(p),
-        "filename": name,
+        "filename": final_name,
+        "requested_filename": name,
+        "versioned": versioned,
+        "overwritten": False,
         "chars": len(full),
         "citation_total": result["total"],
         "citation_verified": result["verified"],

@@ -179,8 +179,9 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
     stats: Dict[str, Any] = {}
     error = ""
     try:
-        from src.capabilities import evidence_probe
+        from src.capabilities import artifact_probe, evidence_probe
         evidence_probe.begin()
+        artifact_probe.begin()
     except Exception:  # noqa: BLE001
         pass
 

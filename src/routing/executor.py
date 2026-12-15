@@ -145,8 +145,9 @@ async def execute(query: str, history: List[Dict[str, str]], tier: str,
     artifacts: List[Dict[str, Any]] = []
     error = ""
     try:
-        from src.capabilities import evidence_probe
+        from src.capabilities import artifact_probe, evidence_probe
         evidence_probe.begin()
+        artifact_probe.begin()
     except Exception:  # noqa: BLE001
         pass
 
@@ -458,6 +459,21 @@ def _collect_artifacts() -> List[Dict[str, Any]]:
         d = Path(storage_dir(settings.storage_root, uid, sid))
         if not d.exists():
             return []
+        # 优先用产物探针：只返回本轮 write_document 真正写过的文件（避免旧版本/
+        # 上一轮产物在 10 分钟窗口内串进本轮交付）。探针未启用时回退目录扫描。
+        from src.capabilities import artifact_probe
+        probed = artifact_probe.last()
+        if probed:
+            out = []
+            for it in probed:
+                name = str(it.get("name") or "")
+                if not name or is_uploaded_name(name):
+                    continue
+                fp = d / name
+                if fp.is_file():
+                    out.append({"name": name, "size": fp.stat().st_size})
+            if out:
+                return out
         now = time.time()
         out = []
         for p in sorted(d.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):

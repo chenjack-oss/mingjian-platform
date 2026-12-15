@@ -4,6 +4,13 @@
 
 ## 已修复
 
+### 2026-12-16 · 第九轮：同名产物版本化 + 产物探针 + 历史 artifacts path 清洗（已修）
+- **同名覆盖**：`write_document("report.md")` 第二次直接覆盖旧文件。→ 目标存在时自动追加 `_v2`/`_v3` 后缀（`requested_filename`/`versioned`/`overwritten`），旧版保留可下载；工具结果移除服务器绝对 `path`。
+- **版本化副作用（产物串轮）**：旧文件仍在 10 分钟 mtime 窗口内，第二轮 `_collect_artifacts` 会把新旧两版一起返回。→ 新增 `src/capabilities/artifact_probe.py`（ContextVar 可变 list，请求边界 `begin()`，`write_document` 登记最终文件名），`_collect_artifacts` 优先按探针只返回本轮产物；探针未启用回退目录扫描。
+- **历史旧 path**：新增 `scripts/clean_artifact_paths.py`（默认 dry-run，`--apply` 写库）剥离历史消息 `meta.artifacts[].path`，保留 name/size 等其他字段，幂等。
+- 测试：新增 `tests/test_artifact_hygiene.py` 5 条（版本后缀/不同名不版本化/sanitize_meta/清洗 dry-run→apply 幂等/产物探针只带本轮），全量 **287 passed** + 8 脚本自检。
+- 实测（本地 uvicorn + 真实模型 flash + API）：同一会话两次要求写 `report.md` → 第一轮 `artifacts=[report.md]`，第二轮 `artifacts=[report_v2.md]`（旧版不串轮）；HTTP 下载 `report.md` 200/1818B、`report_v2.md` 200/2441B，内容分别为第一版/第二版；本地库 `clean_artifact_paths` dry-run：`{"scanned": 394, "changed": 0, "applied": false}`。
+
 ### 2026-12-16 · 第八轮：回答过程轻量可观测性（已修）
 - **现象**：回答底部只有总耗时与工具名，看不到「检索到几条 / 模型几轮 / 首字多久 / 预检索花了多少」——企业用户无法判断答案从哪来、慢在哪。
 - **修复**：
@@ -96,8 +103,8 @@
 - 浏览器实测：知识库页显示「已接入 · 文档条数 5734 · local · local_norefine · 维度 1024 · 重排开 · 路由开 · MCP ✅」；个人空间显示真实账户与默认设置；任务结果渲染 `md` 类、无裸 `**`、带反馈按钮；无 console error。新增 `tests/test_kb_status.py` 3 条，全量 **263 passed**。
 
 ## 待办（按优先级）
-- [ ] P2 **历史数据清洗**：旧消息 `meta.artifacts` 里仍带 `path` 字段（新代码已不返回）；可选一次性清洗。
-- [ ] P2 **同名产物覆盖**：`write_document("report.md")` 直接覆盖旧文件；考虑自动加版本后缀或返回 overwritten 标记。
+- [x] P2 **历史数据清洗**：已修（第九轮，`scripts/clean_artifact_paths.py` dry-run/--apply，幂等剥离旧 `meta.artifacts[].path`）。
+- [x] P2 **同名产物覆盖**：已修（第九轮，同名自动 `_v2/_v3` 后缀 + `versioned` 标记 + 产物探针避免旧版串轮）。
 - [ ] P2 **管理后台 / 知识库文档管理**：建用户、发 Key、角色、配额、模型配置、知识库文档上传/删除仍只有 API/外部服务；响应式（窄屏/手机）缺失。
 - [ ] P3 **auto 模式简单问题快路径**：`direct` 档的快模型/零工具约束不会自动应用，简单问题延迟偏高（可把 complexity.judge 的 simple 信号用于自动快路径）。
 - [x] P1 **回答过程可观测性**：已修（第八轮，`meta.timing`/`meta.run_stats` + 前端标签：模型轮次/首字/预检索/来源条数）。
