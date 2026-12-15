@@ -467,10 +467,9 @@
     <section class="view" id="view-space">
       <div class="page">
         <h2>个人空间</h2>
-        <div class="sub">账户信息 · 规划中</div>
+        <div class="sub">账户信息来自 /v1/me 实时读取</div>
         <div class="panel" id="mePanel"><h3>账户</h3><p id="meInfo">…</p></div>
-        <div class="panel"><h3>偏好设置 <span class="st no">未接入</span></h3>
-          <p>会话默认档位、上下文长度等设置项在后续版本开放。</p></div>
+        <div class="panel"><h3>当前默认设置</h3><p id="meDefaults">…</p></div>
       </div>
     </section>
 
@@ -478,9 +477,8 @@
     <section class="view" id="view-kb">
       <div class="page">
         <h2>知识库 · 技能</h2>
-        <div class="sub">技能真实挂载，知识库待 P4 接入自建 Agentic RAG</div>
-        <div class="panel"><h3>知识库（RAG）<span class="st no">未接入</span></h3>
-          <p>选「检索答」档会诚实降级，不编造检索结果。接入后此页可上传文档、建索引。</p></div>
+        <div class="sub">知识库接入状态来自实时探活（MCP + HTTP 双通道），不是静态文案</div>
+        <div id="kbStatus"><div class="panel"><h3>知识库（RAG）</h3><p>正在探活…</p></div></div>
         <div id="skillList"></div>
       </div>
     </section>
@@ -677,7 +675,7 @@ function showView(v){
   document.querySelectorAll('.view').forEach(x=>x.classList.remove('on'));
   $('view-'+v).classList.add('on');
   if(v==='stats') renderStats();
-  if(v==='kb') renderSkills();
+  if(v==='kb'){ renderSkills(); renderKbStatus(); }
   if(v==='space') renderMe();
   if(v==='audit') renderAudit();
   if(v==='agents') renderAgents();
@@ -1419,7 +1417,10 @@ async function trackTask(task){
   if(cur === 'success'){
     const d = (await (await api('/v1/tasks/'+tid)).json()).task;
     const res = d.result || {};
-    b.textContent = res.content || '（任务成功但没有返回内容）';
+    // 调研报告/任务结果是 Markdown（标题、列表、链接），必须走安全渲染，
+    // 否则用户看到的是一堆 # 和 ** 原文（与普通消息的阅读体验不一致）。
+    b.className = 'bubble md';
+    b.innerHTML = renderMarkdown(res.content || '（任务成功但没有返回内容）');
     renderArtifacts(w, res.artifacts || (res.meta && res.meta.artifacts) || [], acts);
     renderSources(w, res.meta || {}, acts);
     if(res.meta){
@@ -1427,7 +1428,8 @@ async function trackTask(task){
       m.innerHTML = '<span class="tag">'+res.tier+'</span>'
         + '<span class="tag">'+(mt.elapsed_sec||0)+'s</span>'
         + (mt.search_used? '<span class="tag">检索 '+mt.search_used+' 次</span>':'')
-        + (mt.tools_used&&mt.tools_used.length? '<span class="tag">工具: '+mt.tools_used.join(' / ')+'</span>':'');
+        + (mt.tools_used&&mt.tools_used.length? '<span class="tag">工具: '+mt.tools_used.join(' / ')+'</span>':'')
+        + (mt.degradation? '<span class="tag bad" title="'+esc(mt.degradation)+'">降级: '+esc(degradationLabel(mt.degradation))+'</span>':'');
     }
     addFeedbackUI(w, res.message_id, res.content || '');
     return;
@@ -1587,9 +1589,44 @@ function renderSkills(){
 async function renderMe(){
   const r = await api('/v1/me');
   if(!r.ok) return;
-  const d = await r.json();
-  $('meInfo').textContent = d.user.name+' · '+d.user.id+' · 角色 '+d.user.role
-    +' · Key 前缀 '+d.user.api_key_prefix+'…';
+  const d = await r.json(); const u = d.user || {};
+  $('meInfo').innerHTML = '姓名 <b>'+esc(u.name||'-')+'</b> · 用户 ID <code>'+esc(u.id||'-')+'</code>'
+    +' · 角色 '+esc(tierRoleLabel(u.role))+' · 部门 '+esc(u.dept_id||'未分配')
+    +' · 密级 '+esc(String(u.secret_clearance==null?'-':u.secret_clearance))
+    +' · Key 前缀 '+esc((u.api_key_prefix||'')+'…');
+  const el = $('meDefaults');
+  if(el){
+    const mm = (meta && meta.model) || {};
+    el.textContent = '默认档位：自动（auto，由系统判断直答/检索/调研）· 默认模型：'
+      + (mm.main || '未配置') + ' · 上下文轮数：' + ((meta && meta.context_turns) || '-');
+  }
+}
+function tierRoleLabel(r){
+  return ({employee:'员工',manager:'主管',hr:'人事',admin:'管理员'})[r] || (r||'-');
+}
+async function renderKbStatus(){
+  const box = $('kbStatus'); if(!box) return;
+  box.innerHTML = '<div class="panel"><h3>知识库（RAG）</h3><p>正在探活…（首次约 1~2 秒）</p></div>';
+  try{
+    const r = await api('/v1/kb/status');
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    const d = await r.json();
+    const st = d.connected ? '<span class="st ok">已接入</span>' : '<span class="st no">未就绪</span>';
+    const fmt = v => (v===null || v===undefined || v==='') ? '-' : v;
+    const ch = d.channels || {};
+    const mcp = ch.mcp || {}, http = ch.http || {};
+    box.innerHTML = '<div class="panel"><h3>知识库（RAG） '+st+'</h3>'
+      + '<p>文档条数 <b>'+fmt(d.doc_count)+'</b> · 检索后端 '+esc(fmt(d.backend))
+      + ' · 索引 '+esc(fmt(d.index))+' · 向量维度 '+esc(String(fmt(d.embedding_dim)))
+      + ' · 重排 '+(d.reranker?'开':'关')+' · 自适应路由 '+(d.route?'开':'关')+'</p>'
+      + '<p>可用通道：MCP '+(mcp.ok?('✅ '+esc((mcp.tools||[]).join(' / '))):'—')
+      + ' · HTTP '+(http.ok?'✅':'—')+(d.error?(' · '+esc(String(d.error))):'')+'</p>'
+      + (d.mock?'<p><span class="st no">当前为 mock 模式（检索结果不代表真实索引）</span></p>':'')
+      + '<p>自动档/检索档提问会先做一次 kb_lookup 预检索（相关度达标才注入原文片段），'
+      + '回答底部可展开「参考来源」查看出处；未命中时会如实说明知识库未覆盖。</p></div>';
+  }catch(e){
+    box.innerHTML = '<div class="panel"><h3>知识库（RAG）<span class="st no">探活失败</span></h3><p>'+esc(String(e))+'</p></div>';
+  }
 }
 
 /* ---------- 审计日志（P-4） ---------- */

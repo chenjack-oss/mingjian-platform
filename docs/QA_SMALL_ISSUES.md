@@ -58,6 +58,12 @@
 - **连带修复**：`executor`/`stream` 的 `rag_no_retrieval` 只查 `"task" in tools_used`，预检索命中会被误标；抽 `kb_retrieved()` 同时认 task 与预检索证据。
 - **实测**：auto 电池问题 4.7s + 5 条来源；rag 同问 4.5s + 5 条来源（此前 11.8~24s）；「解释一下 TCP 三次握手」4.5s 不注入、0 来源；「查一下订单 SO-9001」3.1s 正常调 `query_order`。新增 `tests/test_kb_prefetch.py` 6 条，全量 **260 passed**。
 
+### 2026-12-16 · 第五轮：任务结果裸文本 + 知识库页过时文案（已修）
+- **异步任务结果不渲染 Markdown**：`trackTask` 成功分支 `b.textContent = res.content` → 调研报告里的标题/列表/链接显示成 `#`、`**` 原文；改为 `bubble md` + `renderMarkdown`，并在任务 meta 里补降级标签。
+- **知识库 · 技能页仍在说「未接入」**：P4 静态文案早已过时（实际 MCP 文档 5734 条可检索）。新增 `GET /v1/kb/status`（`src/capabilities/kb_status.py`）：实时调 MCP `kb_stats` + HTTP 健康检查，返回 `connected/doc_count/backend/index(仅末段目录名)/embedding_dim/reranker/route/mock/channels`；页面渲染真实状态与 KB-first 预检索说明。
+- **个人空间页占位文案**：去掉「规划中/未接入」，改为实时 `/v1/me` 字段（姓名/ID/角色/部门/密级/Key 前缀）与默认设置（自动档位/默认模型/上下文轮数，`/v1/meta` 新增 `context_turns`）。
+- 浏览器实测：知识库页显示「已接入 · 文档条数 5734 · local · local_norefine · 维度 1024 · 重排开 · 路由开 · MCP ✅」；个人空间显示真实账户与默认设置；任务结果渲染 `md` 类、无裸 `**`、带反馈按钮；无 console error。新增 `tests/test_kb_status.py` 3 条，全量 **263 passed**。
+
 ## 待办（按优先级）
 - [ ] P1 **重新生成 / 编辑重问**：目前只有复制与失败重试；重新生成需后端支持（避免重复落用户消息）。
 - [ ] P2 **历史数据清洗**：旧消息 `meta.artifacts` 里仍带 `path` 字段（新代码已不返回）；可选一次性清洗。
@@ -72,3 +78,4 @@
 - [ ] P2 **.env.example / 部署文档补 LOCAL_INDEX_DIR 与百炼变量说明**：已补 `.env.example`，`docs/` 部署文档需同步。
 - [ ] P1 **预检索阈值与多语言/短追问**：短追问（「那第二条呢」）dense 分数低不会预检索，需决定是否沿用上一轮证据；阈值 0.60 需在更多问句上回归。
 - [ ] P2 **预检索命中但仍调 kb-analyst 的浪费**：实测已按引导语不调，但需监控 `tools_used` 里是否出现 kb_prefetch + task 同时存在的浪费（可作为后续指标）。
+- [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。

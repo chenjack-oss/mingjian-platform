@@ -289,6 +289,13 @@ def _subagents_health() -> Dict[str, Any]:
     }
 
 
+@app.get("/v1/kb/status")
+async def kb_status(user: Dict = Depends(auth.current_user)):
+    """知识库接入状态（实时探活 MCP kb_stats + HTTP 健康检查）。"""
+    from src.capabilities import kb_status as _kb
+    return await _kb.collect()
+
+
 @app.get("/v1/tiers")
 async def list_tiers(user: Dict = Depends(auth.current_user)):
     """四档清单（供前端渲染切换器）。"""
@@ -368,6 +375,7 @@ async def meta(user: Dict = Depends(auth.current_user)):
                   "fast": settings.llm_model_fast or settings.llm_model,
                   "default": model_catalog.DEFAULT_ID,
                   "options": model_catalog.list_models()},
+        "context_turns": settings.context_turns,
         "skills": _scan_skills(),
         "features": {
             "web_search": search_available(),
