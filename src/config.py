@@ -122,6 +122,9 @@ class Settings:
     judge_api_key: str = ""
     judge_base_url: str = ""
     judge_timeout: float = 60.0
+    # 百炼（阿里云 DashScope）多模型通道：供 /v1/models 的 10 模型选择使用
+    bailian_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    bailian_api_key: str = ""
     # 总开关：置 0 表示"宁可给兜底话术也不跨供应商"（合规/数据出境场景会用到）
     llm_fallback_enabled: bool = True
 
@@ -286,6 +289,8 @@ class Settings:
                         _env("OPENAI_BASE_URL", "https://api.deepseek.com"))
         llm_key = _env("MJ_LLM_API_KEY", _env("OPENAI_API_KEY", ""))
         llm_model_v = _env("MJ_LLM_MODEL", _env("LLM_QWEN_MAX", "deepseek-v4-pro"))
+        fallback_key = _env("MJ_LLM_FALLBACK_API_KEY", _env("DASHSCOPE_API_KEY", ""))
+        bailian_key = _env("MJ_BAILIAN_API_KEY", fallback_key)
         return cls(
             host=_env("MJ_HOST", "0.0.0.0"),
             port=_env_int("MJ_PORT", 8000),
@@ -312,14 +317,17 @@ class Settings:
                 "MJ_LLM_FALLBACK_BASE_URL",
                 "https://dashscope.aliyuncs.com/compatible-mode/v1"),
             # DASHSCOPE_API_KEY 作为兜底变量：老环境里百炼的 key 常叫这个名字
-            llm_fallback_api_key=_env("MJ_LLM_FALLBACK_API_KEY",
-                                      _env("DASHSCOPE_API_KEY", "")),
+            llm_fallback_api_key=fallback_key,
             llm_fallback_model_fast=_env("MJ_LLM_FALLBACK_MODEL_FAST", "qwen-flash"),
             llm_fallback_enabled=_env_bool("MJ_LLM_FALLBACK_ENABLED", True),
             judge_model=_env("MJ_JUDGE_MODEL", llm_model_v),
             judge_api_key=_env("MJ_JUDGE_API_KEY", llm_key),
             judge_base_url=_env("MJ_JUDGE_BASE_URL", llm_base),
             judge_timeout=float(_env("MJ_JUDGE_TIMEOUT", "60")),
+            bailian_base_url=_env(
+                "MJ_BAILIAN_BASE_URL",
+                "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            bailian_api_key=bailian_key,
             context_turns=_env_int("MJ_CONTEXT_TURNS", 8),
             context_msg_chars=_env_int("MJ_CONTEXT_MSG_CHARS", 1200),
             quota_searches_per_day=_env_int("MJ_QUOTA_SEARCHES_PER_DAY", 50),

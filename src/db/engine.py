@@ -129,6 +129,7 @@ tasks = sa.Table(
     sa.Column("status", sa.String(16), nullable=False, default="pending", index=True),
     # pending / running / success / failure / revoked / stalled
     sa.Column("tier", sa.String(32), nullable=False, default=""),
+    sa.Column("model", sa.String(64), nullable=True),   # 任务选择的模型 id（空=按档位默认）
     sa.Column("query", sa.Text, nullable=False, default=""),
     # 幂等键 = sha256(user|session|tier|归一化提问)。
     # 用户狂点按钮、前端断线重连都会重复提交，靠它把重复请求收敛到同一个任务。
@@ -388,6 +389,8 @@ def _migrate_add_column_if_missing() -> None:
             # P-3 断点续跑预留字段（10 月版本新增，旧库升级必须补上，否则 resume 失效）
             "checkpoint_id": "VARCHAR(64)",
             "interrupt_payload": "JSON",
+            # 模型选择（2026-12-16）：异步任务也需要记住用户选的模型，重试时不能丢
+            "model": "VARCHAR(64)",
             # 任务级埋点（2026-10-22 补）。token_* 与 phase_timings 为 nullable，
             # 三个计数列 NOT NULL DEFAULT 0 —— SQLite 的 ADD COLUMN 要求
             # 非空列必须带默认值，否则报错，故显式带 DEFAULT 0。

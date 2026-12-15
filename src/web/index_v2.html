@@ -74,7 +74,7 @@
   /* 输入卡片（hero 与对话态共用） */
   .card{width:min(680px,100%);background:#fff;border:1px solid var(--line);
         border-radius:16px;box-shadow:var(--shadow);padding:10px 12px 8px}
-  .card .rowtop{display:flex;align-items:center;gap:6px;padding:2px 4px 6px}
+  .card .rowtop{display:flex;align-items:center;gap:10px;padding:2px 4px 6px;flex-wrap:wrap}
   .chip{display:flex;align-items:center;gap:5px;height:26px;padding:0 9px;
         border-radius:7px;font-size:12.5px;color:var(--muted)}
   .chip svg{width:13px;height:13px;stroke:var(--muted)}
@@ -82,6 +82,43 @@
   select.chipsel{border:none;background:none;font-size:12.5px;color:var(--text);
                  padding:2px 4px;border-radius:6px;outline:none;cursor:pointer}
   select.chipsel:hover{background:var(--hover)}
+  /* 档位 / 推理强度：两段独立的 pill 分段控件（各自 hover，不再共用一个 .chip 底） */
+  .ctl{display:flex;align-items:center;gap:6px}
+  .ctl-label{font-size:12px;color:var(--muted);user-select:none}
+  .seg{display:inline-flex;align-items:center;gap:2px;padding:2px;
+       border-radius:9px;background:var(--hover)}
+  .seg button{border:none;background:none;font-size:12.5px;color:var(--muted);
+              padding:3px 9px;border-radius:7px;cursor:pointer;line-height:1.45;
+              transition:background .12s,color .12s}
+  .seg button:hover{background:#fff;color:var(--text)}
+  .seg button.on{background:#fff;color:var(--brand);font-weight:500;
+                 box-shadow:0 1px 2px rgba(16,24,40,.10)}
+  .seg button.on:hover{background:#fff;color:var(--brand)}
+  /* 模型选择：按钮 + 浮层列表 */
+  .modelpick{margin-left:auto;display:flex;align-items:center;gap:5px;height:26px;
+             padding:0 9px;border:none;background:none;border-radius:7px;
+             font-size:12.5px;color:var(--muted);max-width:220px}
+  .modelpick:hover{background:var(--hover);color:var(--text)}
+  .modelpick svg{width:13px;height:13px;stroke:var(--muted);flex:0 0 13px}
+  .modelpick .chev{width:11px;height:11px;flex:0 0 11px}
+  .modelpick:hover svg{stroke:var(--text)}
+  .modelpick .mname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .modelpop{position:fixed;z-index:60;width:312px;max-height:min(430px,62vh);overflow:auto;
+            background:#fff;border:1px solid var(--line);border-radius:12px;
+            box-shadow:0 10px 30px rgba(16,24,40,.14);padding:6px}
+  .modelpop[hidden]{display:none}
+  .mprow{display:flex;flex-direction:column;gap:2px;width:100%;text-align:left;
+         border:none;background:none;padding:8px 9px;border-radius:9px;cursor:pointer}
+  .mprow:hover{background:var(--hover)}
+  .mprow.on{background:var(--brand-soft)}
+  .mprow:disabled{opacity:.5;cursor:not-allowed}
+  .mprow .mtop{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--text)}
+  .mprow .mtop em{font-style:normal;font-size:11px;color:var(--brand);background:#fff;
+                  border:1px solid var(--brand);border-radius:999px;padding:0 6px}
+  .mprow .mtags{margin-left:auto;display:flex;gap:4px}
+  .mprow .mtags i{font-style:normal;font-size:11px;color:var(--muted);
+                  background:var(--hover);border-radius:5px;padding:0 5px}
+  .mprow .mdesc{font-size:12px;color:var(--muted)}
   textarea{width:100%;border:none;outline:none;resize:none;font:inherit;
            min-height:52px;max-height:180px;padding:4px 6px;background:none}
   textarea::placeholder{color:#b6bac1}
@@ -242,23 +279,14 @@
         <h1>审问之，明辨之</h1>
         <div class="card">
           <div class="rowtop">
-            <span class="chip">
-              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round">
-                <path d="M4 6h16M4 12h10M4 18h7"/></svg>
-              <select class="chipsel" id="tierSel" title="档位 = 允许模型用什么能力">
-                <option value="auto">档位：自动判断</option>
-                <option value="direct">档位：直接答（最快）</option>
-                <option value="tool">档位：用工具（读文件）</option>
-                <option value="rag">档位：检索答（未接入）</option>
-                <option value="research">档位：深度调研（出报告）</option>
-              </select>
-              <select class="chipsel" id="effortSel" title="推理强度 = DeepSeek effort 参数（low 快 / high 均衡 / max 深）">
-                <option value="">推理：均衡（默认）</option>
-                <option value="low">推理：快速</option>
-                <option value="high">推理：均衡</option>
-                <option value="max">推理：深度</option>
-              </select>
-            </span>
+            <div class="ctl">
+              <span class="ctl-label">档位</span>
+              <div class="seg" id="tierSeg" role="group" aria-label="档位"></div>
+            </div>
+            <div class="ctl">
+              <span class="ctl-label">推理</span>
+              <div class="seg" id="effortSeg" role="group" aria-label="推理强度"></div>
+            </div>
           </div>
           <textarea id="input" rows="2"
             placeholder="问点什么？Enter 发送，Shift+Enter 换行"></textarea>
@@ -268,10 +296,13 @@
                 <path d="M12 5v14M5 12h14"/></svg></button>
             <input type="file" id="file" style="display:none">
             <span id="upInfo"></span>
-            <span class="modeltag" id="modelTag" title="当前主模型（服务端配置）">
+            <button class="modelpick" id="modelPick" type="button" title="选择本次对话使用的模型">
               <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round">
                 <rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg>
-              <span id="modelName">…</span></span>
+              <span class="mname" id="modelName">…</span>
+              <svg class="chev" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round">
+                <path d="m6 9 6 6 6-6"/></svg>
+            </button>
             <button class="send" id="send" title="发送">
               <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round">
                 <path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg></button>
@@ -289,6 +320,16 @@
 
       <div class="hero" id="heroBottom" style="display:none;padding:12px 24px 18px;flex:0 0 auto">
         <div class="card" style="margin:0 auto">
+          <div class="rowtop">
+            <div class="ctl">
+              <span class="ctl-label">档位</span>
+              <div class="seg" id="tierSeg2" role="group" aria-label="档位"></div>
+            </div>
+            <div class="ctl">
+              <span class="ctl-label">推理</span>
+              <div class="seg" id="effortSeg2" role="group" aria-label="推理强度"></div>
+            </div>
+          </div>
           <textarea id="input2" rows="1" style="min-height:24px"
             placeholder="继续问点什么？Enter 发送，Shift+Enter 换行"></textarea>
           <div class="rowbot">
@@ -296,13 +337,13 @@
               <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round">
                 <path d="M12 5v14M5 12h14"/></svg></button>
             <span id="upInfo2"></span>
-            <select class="chipsel" id="effortSel2" title="推理强度 = DeepSeek effort 参数（low 快 / high 均衡 / max 深）">
-              <option value="">推理：均衡（默认）</option>
-              <option value="low">推理：快速</option>
-              <option value="high">推理：均衡</option>
-              <option value="max">推理：深度</option>
-            </select>
-            <span class="modeltag"><span id="modelName2">…</span></span>
+            <button class="modelpick" id="modelPick2" type="button" title="选择本次对话使用的模型">
+              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round">
+                <rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg>
+              <span class="mname" id="modelName2">…</span>
+              <svg class="chev" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round">
+                <path d="m6 9 6 6 6-6"/></svg>
+            </button>
             <button class="send" id="send2" title="发送">
               <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round">
                 <path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg></button>
@@ -365,6 +406,7 @@
     </section>
   </main>
 </div>
+<div class="modelpop" id="modelPop" hidden></div>
 
 <!-- 登录 -->
 <div class="mask" id="mask">
@@ -381,6 +423,97 @@
 const K = 'mj_api_key';
 let key = localStorage.getItem(K) || '';
 let sid = null, tiers = [], meta = null;
+const MK = 'mj_model';
+let curModel = localStorage.getItem(MK) || '';
+let curTier = 'auto', curEffort = '';
+let MODELS = [];
+
+/* ---------- 档位 / 推理强度：两段独立分段控件，欢迎态与对话态共享同一份状态 ---------- */
+const TIER_OPTS = [
+  ['auto',     '自动', '自动判断档位（按问题类型选能力）'],
+  ['direct',   '直接', '直接回答，不带任何工具（最快）'],
+  ['tool',     '工具', '可调用工具（读文件等）'],
+  ['rag',      '检索', '检索知识库（未接入时如实提示）'],
+  ['research', '调研', '深度调研，异步出报告'],
+];
+const EFFORT_OPTS = [
+  ['',    '均衡', '模型默认推理强度（推荐）'],
+  ['low', '快速', '低推理强度，最快'],
+  ['max', '深度', '最大推理强度，更慢更深'],
+];
+function paintSeg(id, opts, cur, onPick){
+  const el = $(id); if(!el) return;
+  el.innerHTML = '';
+  opts.forEach(([v,label,title])=>{
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = label; b.title = title;
+    if(v === cur) b.classList.add('on');
+    b.onclick = ()=>onPick(v);
+    el.appendChild(b);
+  });
+}
+function paintControls(){
+  ['tierSeg','tierSeg2'].forEach(id =>
+    paintSeg(id, TIER_OPTS, curTier, v=>{ curTier = v; paintControls(); }));
+  ['effortSeg','effortSeg2'].forEach(id =>
+    paintSeg(id, EFFORT_OPTS, curEffort, v=>{ curEffort = v; paintControls(); }));
+}
+
+/* ---------- 模型选择：按钮 + 浮层列表（来自 /v1/models，不写死） ---------- */
+function modelLabel(){
+  const m = MODELS.find(x=>x.id === curModel);
+  if(m) return m.label;
+  const def = MODELS.find(x=>x.default) || MODELS.find(x=>x.ready) || MODELS[0];
+  return def ? def.label : ((meta && meta.model && meta.model.main) || '模型未配置');
+}
+function paintModel(){
+  const label = modelLabel();
+  $('modelName').textContent = label;
+  $('modelName2').textContent = label;
+  const pop = $('modelPop');
+  pop.innerHTML = '';
+  if(!MODELS.length){
+    const d = document.createElement('div');
+    d.className = 'mprow'; d.style.cursor = 'default';
+    d.textContent = '模型列表暂不可用（/v1/models 未返回）';
+    pop.appendChild(d); return;
+  }
+  MODELS.forEach(m=>{
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'mprow' + (m.id === curModel ? ' on' : '');
+    const top = '<span class="mtop">' + esc(m.label)
+      + (m.default ? '<em>默认</em>' : '')
+      + (m.tags && m.tags.length ? '<span class="mtags">'
+          + m.tags.map(t=>'<i>'+esc(t)+'</i>').join('') + '</span>' : '')
+      + '</span>';
+    const desc = '<span class="mdesc">' + esc(m.description)
+      + (m.ready ? '' : ' · 未配置 Key') + '</span>';
+    b.innerHTML = top + desc;
+    if(!m.ready){
+      // 未配 Key 的供应商选了也调不通，直接禁用并写明原因
+      b.disabled = true;
+      b.title = '该供应商未配置 API Key';
+    }
+    b.onclick = ()=>{
+      curModel = m.id;
+      localStorage.setItem(MK, curModel);
+      paintModel();
+      togglePop(false);
+    };
+    pop.appendChild(b);
+  });
+}
+function togglePop(open, btn){
+  const pop = $('modelPop');
+  const show = (open === undefined) ? pop.hidden : !!open;
+  pop.hidden = !show;
+  if(show && btn){
+    const r = btn.getBoundingClientRect();
+    pop.style.left = Math.max(12, Math.min(r.left, window.innerWidth - 324)) + 'px';
+    pop.style.bottom = (window.innerHeight - r.top + 8) + 'px';
+  }
+}
 
 // 服务器上平台挂在 /mj/ 路径下（80 端口与 Yuxi 共用），接口必须带 /mj 前缀；
 // 本地直接跑（无前缀）时 BASE 为空串，同一份代码两种部署都能用。
@@ -429,9 +562,21 @@ async function boot(){
     tiers = (await (await api('/v1/tiers')).json()).tiers;
     meta  = await (await api('/v1/meta')).json();
   }catch(e){ /* meta 拿不到不阻塞聊天 */ }
-  const mn = meta ? meta.model.main : '';
-  $('modelName').textContent = mn || '模型未配置';
-  $('modelName2').textContent = mn || '模型未配置';
+  try{
+    const mr = await api('/v1/models');
+    if(mr.ok) MODELS = (await mr.json()).models || [];
+  }catch(e){ /* 拿不到就用 meta.model.options 兜底 */ }
+  if(!MODELS.length && meta && meta.model && meta.model.options)
+    MODELS = meta.model.options;
+  // 本地记住的模型可能已下线/未配置 Key → 回落到默认可用模型
+  const saved = MODELS.find(m=>m.id === curModel);
+  if(!saved || !saved.ready){
+    const def = MODELS.find(m=>m.default && m.ready)
+             || MODELS.find(m=>m.ready) || MODELS.find(m=>m.default);
+    curModel = def ? def.id : '';
+  }
+  paintControls();
+  paintModel();
   renderSkills(); renderStats(); renderMe();
   await refreshList();
 }
@@ -674,12 +819,12 @@ async function send(text){
   const s = await ensureSession();
   if(!s){ paint('assistant','会话创建失败，请重试','',null); setBusy(false); return; }
 
-  const tier = $('tierSel').value;
-  // effort：对话态用 effortSel2（可见的那个），欢迎态用 effortSel。两处值互相同步。
-  const effort = (sid? $('effortSel2') : $('effortSel')).value;
+  // 两处控件共享同一份状态（curTier / curEffort / curModel），不再从 DOM 单个 select 读
+  const tier = curTier, effort = curEffort;
   const body = {content:v};
   if(tier !== 'auto') body.tier = tier;
   if(effort) body.effort = effort;
+  if(curModel && curModel !== 'auto') body.model = curModel;
   try{
     // research 档仍然走异步任务：实测 40~125 秒，异步路径有状态轮询、
     // 可取消、可重试，比挂一条几分钟的 HTTP 连接稳得多。
@@ -1073,9 +1218,13 @@ $('key').addEventListener('keydown', e=>{ if(e.key==='Enter') $('login').click()
 $('logoutBtn').onclick = (e)=>{ e.stopPropagation(); localStorage.removeItem(K); location.reload(); };
 $('send').onclick  = ()=>send();
 $('send2').onclick = ()=>send();
-// 推理强度：欢迎态 effortSel 与对话态 effortSel2 值互相同步，任一处改另一处跟着改
-$('effortSel').addEventListener('change', e=>{ $('effortSel2').value = e.target.value; });
-$('effortSel2').addEventListener('change', e=>{ $('effortSel').value = e.target.value; });
+// 模型选择浮层：两个入口按钮共用同一个浮层；点空白处 / Esc 关闭
+$('modelPick').onclick  = e=>{ e.stopPropagation(); togglePop(undefined, $('modelPick')); };
+$('modelPick2').onclick = e=>{ e.stopPropagation(); togglePop(undefined, $('modelPick2')); };
+document.addEventListener('click', e=>{
+  if(!e.target.closest('.modelpop') && !e.target.closest('.modelpick')) togglePop(false);
+});
+document.addEventListener('keydown', e=>{ if(e.key === 'Escape') togglePop(false); });
 $('input').addEventListener('keydown', e=>{
   if(e.key==='Enter' && !e.shiftKey && !e.isComposing){ e.preventDefault(); send(); }
 });

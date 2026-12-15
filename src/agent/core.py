@@ -118,9 +118,19 @@ BASE_SYSTEM_PROMPT = """你是「明辨」—— 一个智能体平台的执行�
 # 模型
 # ---------------------------------------------------------------------------
 _models: Dict[str, Any] = {}
+# 图缓存上限：10 个模型可选后 key 空间 = tier(5) × effort(4) × model(11) = 220，
+# 不设上限的话每换一个模型就永久多留一张图（含 checkpointer 绑定）。粗粒度 FIFO 淘汰即可。
+_GRAPH_CACHE_MAX = 24
 
 
-def build_model(tier: str = "auto", effort: str = "", provider: Any = None):
+def _norm_model_id(model_id: Any) -> str:
+    """"auto" 与空串同义（按档位走系统默认），必须归一化 —— 否则缓存键会分裂成两份。"""
+    mid = str(model_id or "").strip()
+    return "" if mid == "auto" else mid
+
+
+def build_model(tier: str = "auto", effort: str = "", provider: Any = None,
+                model_id: str = ""):
     """构造 OpenAI 兼容模型对象（按「档位 + 推理强度 + 供应商」缓存）。
 
     provider 为空 = 主链路（DeepSeek）；传入 providers.fallback() = 备用链路（百炼）。
@@ -138,7 +148,14 @@ def build_model(tier: str = "auto", effort: str = "", provider: Any = None):
     effort（推理强度）：low / high / max，透传给 DeepSeek 的 effort 参数。
     留空 = 走模型默认（high）。缓存键含 effort，因为不同强度是不同模型行为。
     """
-    _key = (tier, effort, provider.key() if provider is not None else "")
+    if not model_id and provider is None:
+        try:
+            from src import context as _ctx
+            model_id = _ctx.get_model() or ""
+        except Exception:  # noqa: BLE001 后台线程/测试可能没有上下文
+            model_id = ""
+    model_id = _norm_model_id(model_id)
+    _key = (tier, effort, provider.key() if provider is not None else "", model_id)
     if _key in _models:
         return _models[_key]
 
@@ -147,6 +164,13 @@ def build_model(tier: str = "auto", effort: str = "", provider: Any = None):
         model_name = provider.model_for(tier)
         base_url = provider.base_url
         api_key = provider.api_key
+    elif model_id:
+        # 用户在 UI 选的模型（model_catalog）：按供应商解析端点+密钥
+        from src.llm import model_catalog
+        _sel = model_catalog.resolve(model_id, tier)
+        model_name = _sel["model"]
+        base_url = _sel["base_url"]
+        api_key = _sel["api_key"]
     else:
         model_name = settings.llm_model
         if tier == "direct" and settings.llm_model_fast:
@@ -184,8 +208,10 @@ def build_model(tier: str = "auto", effort: str = "", provider: Any = None):
             kw["extra_body"] = {"effort": effort}
         # 熔断挂在 HTTP 层：粒度是**每一次模型调用**，而不是一整轮对话。
         # provider 传进去 → 主备各用各自的熔断器（互不污染记账）。
+        # base_url 传进熔断器 key：catalog 选的模型不走 provider 对象，
+        # 只按 model_name 建闸会让不同供应商的同名模型互相污染记账。
         sync_cli, async_cli = resilience.build_http_clients(
-            model_name, settings.llm_timeout, provider=provider)
+            model_name, settings.llm_timeout, provider=provider, base_url=base_url)
         if async_cli is not None:
             kw["http_client"] = sync_cli
             kw["http_async_client"] = async_cli
@@ -369,7 +395,8 @@ def _skills_dir() -> Optional[List[str]]:
     return None
 
 
-async def get_graph(tier: str, effort: str = "", provider: Any = None) -> Any:
+async def get_graph(tier: str, effort: str = "", provider: Any = None,
+                    model_id: str = "") -> Any:
     """
     按档位装配并缓存图。
 
@@ -390,7 +417,14 @@ async def get_graph(tier: str, effort: str = "", provider: Any = None) -> Any:
     必须分开建图。effort 只有 3 档（low/high/max）+ 空（默认），
     缓存量 = tier 数 × 4，完全可控。
     """
-    _key = (tier, effort, provider.key() if provider is not None else "")
+    if not model_id and provider is None:
+        try:
+            from src import context as _ctx
+            model_id = _ctx.get_model() or ""
+        except Exception:  # noqa: BLE001
+            model_id = ""
+    model_id = _norm_model_id(model_id)
+    _key = (tier, effort, provider.key() if provider is not None else "", model_id)
     if _key in _graphs:
         return _graphs[_key]
 
@@ -414,8 +448,11 @@ async def get_graph(tier: str, effort: str = "", provider: Any = None) -> Any:
     if registry.enabled():
         extra["subagents"] = subagents
 
+    # 超出上限时淘汰最早插入的一张图（顺序字典天然按插入序）
+    while len(_graphs) >= _GRAPH_CACHE_MAX:
+        _graphs.pop(next(iter(_graphs)))
     graph = create_deep_agent(
-        model=build_model(tier, effort, provider),
+        model=build_model(tier, effort, provider, model_id),
         system_prompt=system,
         tools=tools,
         middleware=build_middleware(),
@@ -597,6 +634,7 @@ async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
     # 空串 = 用户没选，走模型默认（high）。
     from src import context as _ctx
     _effort = _ctx.get_effort() or ""
+    _model = _ctx.get_model() or ""
 
     # 能力边界前置门控：越权写操作 / 外部事务（订票、发邮件、打印）在**进图之前**拒掉。
     # 为什么不在出口改：流式已经把错误内容吐给用户了，且模型已经烧掉一轮工具调用。
@@ -610,7 +648,7 @@ async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
         return
 
     # provider 非空 = 走备用供应商（由 executor 在主链路不可用时传入）
-    graph = await get_graph(tier, _effort, provider)
+    graph = await get_graph(tier, _effort, provider, _model)
 
     messages = []
     # P-1：长期记忆注入。放在 history 最前面，作为一条带标记的"上下文提示"，

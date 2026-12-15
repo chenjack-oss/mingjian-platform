@@ -48,7 +48,8 @@ async def _run_off_loop(coro_factory: Callable[[], Awaitable[_T]]) -> _T:
     return await asyncio.to_thread(_runner)
 
 
-def dedupe_key_for(user_id: str, session_id: str, tier: str, query: str) -> str:
+def dedupe_key_for(user_id: str, session_id: str, tier: str, query: str,
+                   model: str = "") -> str:
     """
     幂等键。
 
@@ -57,6 +58,8 @@ def dedupe_key_for(user_id: str, session_id: str, tier: str, query: str) -> str:
     不归一化的话，"用户狂点两下"就会真的跑两个 125 秒的调研任务。
     """
     raw = f"{user_id}|{session_id}|{tier}|{normalize_query(query)}"
+    if model:
+        raw += f"|{model}"     # 同题换模型不能被幂等吞掉
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
@@ -86,7 +89,7 @@ def _apply_stall(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def create(user: Dict[str, Any], session_id: str, query: str,
-                 tier: str) -> Tuple[Dict[str, Any], bool]:
+                 tier: str, model: str = "") -> Tuple[Dict[str, Any], bool]:
     """
     建任务 + 派发。返回 (任务行, 是否复用了已有任务)。
 
@@ -100,13 +103,13 @@ async def create(user: Dict[str, Any], session_id: str, query: str,
       - 正常：丢给 Celery，worker 进程里 asyncio.run(_arun(...))。
     """
     user_id = user["id"]
-    dkey = dedupe_key_for(user_id, session_id, tier, query)
+    dkey = dedupe_key_for(user_id, session_id, tier, query, model)
 
     existing = repo.find_reusable_task(user_id, dkey, settings.task_dedupe_window)
     if existing is not None:
         return _apply_stall(existing), True
 
-    row = repo.create_task(user_id, session_id, tier, query, dkey)
+    row = repo.create_task(user_id, session_id, tier, query, dkey, model=model)
 
     if settings.eager:
         from src.tasks.jobs import _arun
@@ -114,7 +117,7 @@ async def create(user: Dict[str, Any], session_id: str, query: str,
         try:
             # 见 _run_off_loop 的注释：125s 的长任务不能占死事件循环
             result = await _run_off_loop(
-                lambda: _arun(user_id, session_id, query, tier))
+                lambda: _arun(user_id, session_id, query, tier, model))
         except PlanInterrupted as pi:
             # S2：规划确认中断（eager 路径）。标 interrupted 而非 failure，
             # 等人工通过 POST /v1/tasks/{id}/resume 确认后续跑。
@@ -129,7 +132,7 @@ async def create(user: Dict[str, Any], session_id: str, query: str,
         return _apply_stall(repo.get_task(row["id"])), False
 
     from src.tasks.jobs import run_message
-    async_result = run_message.delay(row["id"], user_id, session_id, query, tier)
+    async_result = run_message.delay(row["id"], user_id, session_id, query, tier, model)
     repo.update_task(row["id"], celery_id=getattr(async_result, "id", "") or "")
     return _apply_stall(repo.get_task(row["id"])), False
 
@@ -208,7 +211,8 @@ async def retry(user_id: str, task_id: str) -> Tuple[bool, Dict[str, Any]]:
         from src.tasks.jobs import _arun
         try:
             result = await _run_off_loop(
-                lambda: _arun(user_id, row["session_id"], row["query"], row["tier"]))
+                lambda: _arun(user_id, row["session_id"], row["query"], row["tier"],
+                              row.get("model") or ""))
         except Exception as e:                  # noqa: BLE001
             repo.update_task(task_id, status="failure",
                              error=f"{type(e).__name__}: {e}")
@@ -217,7 +221,8 @@ async def retry(user_id: str, task_id: str) -> Tuple[bool, Dict[str, Any]]:
         return True, repo.get_task(task_id)
 
     from src.tasks.jobs import run_message
-    ar = run_message.delay(task_id, user_id, row["session_id"], row["query"], row["tier"])
+    ar = run_message.delay(task_id, user_id, row["session_id"], row["query"], row["tier"],
+                           row.get("model") or "")
     repo.update_task(task_id, celery_id=getattr(ar, "id", "") or "")
     return True, repo.get_task(task_id)
 
@@ -273,7 +278,8 @@ async def resume(user_id: str, task_id: str,
         from src.tasks.jobs import _arun
         try:
             result = await _run_off_loop(
-                lambda: _arun(user_id, row["session_id"], new_query, row["tier"]))
+                lambda: _arun(user_id, row["session_id"], new_query, row["tier"],
+                              row.get("model") or ""))
         except Exception as e:                  # noqa: BLE001
             repo.update_task(task_id, status="failure",
                              error=f"{type(e).__name__}: {e}")
@@ -282,7 +288,8 @@ async def resume(user_id: str, task_id: str,
         return True, repo.get_task(task_id)
 
     from src.tasks.jobs import run_message
-    ar = run_message.delay(task_id, user_id, row["session_id"], new_query, row["tier"])
+    ar = run_message.delay(task_id, user_id, row["session_id"], new_query, row["tier"],
+                           row.get("model") or "")
     repo.update_task(task_id, celery_id=getattr(ar, "id", "") or "")
     return True, repo.get_task(task_id)
 
@@ -293,6 +300,7 @@ def public(row: Dict[str, Any], with_result: bool = True) -> Dict[str, Any]:
         "id": row["id"],
         "session_id": row["session_id"],
         "tier": row["tier"],
+        "model": row.get("model") or "",
         "query": row["query"],
         "status": row["status"],
         "created_at": _iso(row.get("created_at")),

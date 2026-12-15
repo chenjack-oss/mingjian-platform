@@ -24,6 +24,8 @@ _thread_id_ctx: ContextVar[Optional[str]] = ContextVar("mj_thread_id", default=N
 # 推理强度（effort）：low / high / max，对应 DeepSeek 的 effort 参数。
 # 请求级（用户每次对话可选），默认 None = 走模型的默认 effort（high）。
 _effort_ctx: ContextVar[Optional[str]] = ContextVar("mj_effort", default=None)
+# 模型选择（请求级，对应 model_catalog 的 id）；空 = 按档位走系统默认
+_model_ctx: ContextVar[Optional[str]] = ContextVar("mj_model", default=None)
 
 _Saved = Tuple[ContextVar, object]
 
@@ -44,7 +46,7 @@ class RequestContext:
     """
 
     def __init__(self, user_id: str = "", session_id: str = "", thread_id: str = "",
-                 effort: str = ""):
+                 effort: str = "", model: str = ""):
         self._saved: List[_Saved] = []
         if user_id:
             self._saved.append((_user_id_ctx, _user_id_ctx.set(user_id)))
@@ -54,6 +56,8 @@ class RequestContext:
             self._saved.append((_thread_id_ctx, _thread_id_ctx.set(thread_id)))
         if effort:
             self._saved.append((_effort_ctx, _effort_ctx.set(effort)))
+        if model and model != "auto":
+            self._saved.append((_model_ctx, _model_ctx.set(model)))
 
     def reset(self) -> None:
         for var, token in reversed(self._saved):
@@ -71,8 +75,8 @@ class RequestContext:
 
 
 def bind(user_id: str = "", session_id: str = "", thread_id: str = "",
-         effort: str = "") -> RequestContext:
-    return RequestContext(user_id, session_id, thread_id, effort)
+         effort: str = "", model: str = "") -> RequestContext:
+    return RequestContext(user_id, session_id, thread_id, effort, model)
 
 
 def get_user_id() -> str:
@@ -90,6 +94,11 @@ def get_thread_id() -> str:
 def get_effort() -> str:
     """当前请求的推理强度。空串 = 未指定，走模型默认。"""
     return _effort_ctx.get() or ""
+
+
+def get_model() -> str:
+    """当前请求选择的模型 id（空串 = 走系统默认按档位选择）。"""
+    return _model_ctx.get() or ""
 
 
 def budget_key() -> str:

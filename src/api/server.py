@@ -32,6 +32,7 @@ from src.db import engine as dbeng
 from src.db import repo
 from src.identity import auth, keys
 from src.identity.namespace import make_thread_id, storage_dir
+from src.llm import model_catalog
 from src.routing.tiers import ALL_TIERS, AUTO, RESEARCH, TIER_META, resolve_tier
 from src.session import checkpointer, service, stream
 from src.tasks import dispatch as tasks
@@ -326,6 +327,28 @@ def _scan_skills() -> List[Dict[str, str]]:
     return out
 
 
+def _check_model(model: Optional[str]) -> str:
+    """模型 id 校验：空 / auto 视为默认（返回 ""），未知 id 直接 400。
+
+    为什么在这里拦而不是丢给 service：异步分支下 service 不会被调用，
+    非法模型会变成 worker 里的 500；入口拦成 400 才能让调用方看清是自己传错了。
+    """
+    mid = str(model or "").strip()
+    if mid in ("", "auto"):
+        return ""
+    if not model_catalog.valid_id(mid):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            f"未知模型: {mid}（GET /v1/models 查看可选列表）")
+    return mid
+
+
+@app.get("/v1/models")
+async def list_models(user: Dict = Depends(auth.current_user)):
+    """可选模型目录（只返回公开描述，不含任何密钥）。ready=False 表示该供应商未配置 Key。"""
+    return {"models": model_catalog.list_models(),
+            "default": model_catalog.DEFAULT_ID}
+
+
 @app.get("/v1/meta")
 async def meta(user: Dict = Depends(auth.current_user)):
     """
@@ -342,7 +365,9 @@ async def meta(user: Dict = Depends(auth.current_user)):
         "version": __version__,
         "phase": "P3",
         "model": {"main": settings.llm_model,
-                  "fast": settings.llm_model_fast or settings.llm_model},
+                  "fast": settings.llm_model_fast or settings.llm_model,
+                  "default": model_catalog.DEFAULT_ID,
+                  "options": model_catalog.list_models()},
         "skills": _scan_skills(),
         "features": {
             "web_search": search_available(),
@@ -417,6 +442,8 @@ class SendMessageIn(BaseModel):
     tier: Optional[str] = None      # 手动覆盖；不传则走自动
     # 推理强度（DeepSeek effort）：low / high / max。留空 = 模型默认（high）。
     effort: Optional[str] = None
+    # 模型选择（model_catalog id）；留空/auto = 按档位走系统默认
+    model: Optional[str] = None
     # 显式异步。字段名用 run_async（async 是 Python 关键字），
     # 但对外接受 "async" —— 前端/文档里写 async 更符合直觉。
     run_async: bool = Field(False, alias="async")
@@ -568,6 +595,7 @@ async def send_message(session_id: str, body: SendMessageIn,
     if effort and effort not in ("low", "high", "max"):
         raise HTTPException(status.HTTP_400_BAD_REQUEST,
                             "effort 必须是 low / high / max 之一")
+    model = _check_model(body.model)
 
     # 何时自动转异步：research 档实测 125 秒，远超网关与浏览器超时，同步必死。
     # 手动 async=true 则任何档都能转。
@@ -577,11 +605,11 @@ async def send_message(session_id: str, body: SendMessageIn,
         # 报 ValueError: 'coroutine' object is not iterable，接口 500。
         # （这个 bug 只在"发消息走异步"这条路径上出现 —— /v1/tasks 那条路径当时写了 await 所以没暴露，
         #   说明**每条分支都要有自己的测试**，靠一条路径通过不能推断另一条也对。）
-        return await _dispatch_async(user, session_id, body.content, tier)
+        return await _dispatch_async(user, session_id, body.content, tier, model)
 
     try:
         res = await service.send_message(user, session_id, body.content, body.tier,
-                                         effort)
+                                         effort, model)
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     res["thread_id"] = make_thread_id(user["id"], session_id)
@@ -625,6 +653,7 @@ async def stream_message(session_id: str, body: SendMessageIn,
     if effort and effort not in ("low", "high", "max"):
         raise HTTPException(status.HTTP_400_BAD_REQUEST,
                             "effort 必须是 low / high / max 之一")
+    model = _check_model(body.model)
 
     # 🔴 流式接口的 research 异步分流（与非流式 send_message 对齐）。
     # research 档实测 125s，且它的"慢"是方法论的慢（拆解→多步检索→交叉验证），
@@ -633,7 +662,7 @@ async def stream_message(session_id: str, body: SendMessageIn,
     want_async = body.run_async or (tier == RESEARCH and settings.async_auto_research)
     if want_async:
         import json as _json
-        resp = await _dispatch_async(user, session_id, body.content, tier)
+        resp = await _dispatch_async(user, session_id, body.content, tier, model)
         payload = _json.loads(resp.body.decode("utf-8"))
         async def _task_stream():
             yield ("event: task\n"
@@ -650,7 +679,7 @@ async def stream_message(session_id: str, body: SendMessageIn,
         try:
             async for ev in stream.send_message_stream(user, session_id,
                                                        body.content, body.tier,
-                                                       effort):
+                                                       effort, model):
                 ev["thread_id"] = make_thread_id(user["id"], session_id)
                 yield f"event: {ev.get('type', 'message')}\n" \
                       f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
@@ -699,9 +728,11 @@ class CreateTaskIn(BaseModel):
     session_id: str
     content: str = Field(..., min_length=1, max_length=20000)
     tier: Optional[str] = None
+    model: Optional[str] = None
 
 
-async def _dispatch_async(user: Dict, session_id: str, content: str, tier: str):
+async def _dispatch_async(user: Dict, session_id: str, content: str, tier: str,
+                          model: str = ""):
     """
     建任务并派发。
 
@@ -710,7 +741,7 @@ async def _dispatch_async(user: Dict, session_id: str, content: str, tier: str):
       - 200：eager 模式下任务已内联跑完，直接带结果返回（行为等价，只是没跨进程）
     两种都返回同一个 task 结构，客户端用 status 字段判断即可，不用区分模式。
     """
-    row, reused = await tasks.create(user, session_id, content, tier)
+    row, reused = await tasks.create(user, session_id, content, tier, model=model)
     payload = {
         "async": True,
         "reused": reused,          # True = 命中幂等键，复用了已有任务
@@ -740,7 +771,8 @@ async def create_task(body: CreateTaskIn, user: Dict = Depends(rate_limit),
         tier = resolve_tier(body.tier, sess.get("preferred_tier", AUTO)).tier
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
-    return await _dispatch_async(user, body.session_id, body.content, tier)
+    model = _check_model(body.model)
+    return await _dispatch_async(user, body.session_id, body.content, tier, model)
 
 
 @app.get("/v1/tasks")

@@ -51,7 +51,7 @@ def _cacheable(tier: str) -> bool:
 
 async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
                               requested_tier: Optional[str] = None,
-                              effort: str = ""
+                              effort: str = "", model: str = ""
                               ) -> AsyncIterator[Dict[str, Any]]:
     user_id = user["id"]
     sess = repo.get_session(user_id, session_id)
@@ -59,6 +59,7 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
 
     decision = resolve_tier(requested_tier, sess.get("preferred_tier", AUTO))
     tier = decision.tier
+    _model = _model_label(tier, model)
 
     repo.add_message(session_id, user_id, "user", query, tier=tier)
     search_before = search.usage(user_id)
@@ -66,18 +67,18 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
                                 settings.context_turns, settings.context_msg_chars)
 
     yield {"type": "start", "tier": tier, "decision": decision.to_dict(),
-           "model": _model_label(tier), "thread_id": thread_id}
+           "model": _model, "thread_id": thread_id}
 
     tr = tracing.start_trace(
         "mingjian.chat", user_id=user_id, session_id=session_id, input=query,
         metadata={"tier": tier, "decision_source": decision.source,
-                  "model": _model_label(tier), "async": False, "stream": True},
+                  "model": _model, "async": False, "stream": True},
     )
 
     ck = ""
     if _cacheable(tier):
         digest = "" if not needs_context(query) else history_digest(history)
-        ck = cache_key(tier, _model_label(tier), query, digest, user_id=user_id)
+        ck = cache_key(tier, _model, query, digest, user_id=user_id)
         hit = cache_get(ck)
         if isinstance(hit, dict) and hit.get("content"):
             content = hit["content"]
@@ -103,7 +104,7 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
 
     t0 = time.time()
     ctx = context.bind(user_id=user_id, session_id=session_id, thread_id=thread_id,
-                       effort=effort)
+                       effort=effort, model=model)
     sp = tr.span("agent.execute", input=query,
                  metadata={"tier": tier, "stream": True})
 
@@ -156,6 +157,7 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
 
     meta: Dict[str, Any] = {
         "decision": decision.to_dict(),
+        "model": _model,
         "elapsed_sec": elapsed,
         "tools_used": tools_used,
         "artifacts": artifacts,
@@ -202,7 +204,7 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
         title = (query or "").strip().replace("\n", " ")[:20] or "新对话"
         repo.update_session(user_id, session_id, title=title)
 
-    tr.span("llm.generate", as_type="generation", model=_model_label(tier),
+    tr.span("llm.generate", as_type="generation", model=_model,
             input=query).end(output=content,
                              usage_details=tracing.usage_details_from(usage),
                              metadata={"usage_raw": usage or None, "elapsed_sec": elapsed})

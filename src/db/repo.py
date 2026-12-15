@@ -408,11 +408,12 @@ INTERRUPTED = "interrupted"
 
 
 def create_task(user_id: str, session_id: str, tier: str, query: str,
-                dedupe_key: str = "") -> Dict[str, Any]:
+                dedupe_key: str = "", model: str = "") -> Dict[str, Any]:
     tid = keys.new_id("task")
     db.execute(tasks.insert().values(
         id=tid, user_id=user_id, session_id=session_id, celery_id="",
         status="pending", tier=tier, query=query, dedupe_key=dedupe_key,
+        model=model or None,
     ))
     return get_task(tid)
 

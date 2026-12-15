@@ -79,7 +79,8 @@ async def _run_with_heartbeat(task_id: str, coro,
         beater.cancel()
 
 
-async def _arun(user_id: str, session_id: str, query: str, tier: str) -> Dict[str, Any]:
+async def _arun(user_id: str, session_id: str, query: str, tier: str,
+                model: str = "") -> Dict[str, Any]:
     """
     worker 是独立进程，没有 FastAPI 的 startup 钩子，所以这里自己补两件事：
     建表（幂等）与初始化 checkpointer —— 漏了前者第一次跑会 no such table，
@@ -98,14 +99,14 @@ async def _arun(user_id: str, session_id: str, query: str, tier: str) -> Dict[st
         raise ValueError(f"用户不存在: {user_id}")
 
     from src.session import service
-    return await service.send_message(user, session_id, query, tier)
+    return await service.send_message(user, session_id, query, tier, model=model)
 
 
 @app.task(bind=True, name="mingjian.message", acks_late=True,
           soft_time_limit=settings.task_soft_time_limit,
           time_limit=settings.task_time_limit)
 def run_message(self, task_id: str, user_id: str, session_id: str,
-                query: str, tier: str) -> Dict[str, Any]:
+                query: str, tier: str, model: str = "") -> Dict[str, Any]:
     """
     执行一轮对话。参数全是 id 与字符串：**不传对象** ——
     Celery 的消息要走 JSON 序列化，传 dict/对象会出现"本地能跑、队列里跑不了"的怪问题。
@@ -115,7 +116,7 @@ def run_message(self, task_id: str, user_id: str, session_id: str,
     try:
         result = _get_loop().run_until_complete(
             _run_with_heartbeat(
-                task_id, _arun(user_id, session_id, query, tier)))
+                task_id, _arun(user_id, session_id, query, tier, model)))
     except PlanInterrupted as pi:
         # 规划确认中断：不是失败，任务还活着，等人工确认后从断点续跑。
         # 🔴 必须放在 except Exception 之前，否则被兜底吞成 failure（经典坑）。

@@ -38,8 +38,14 @@ def session_context(user_id: str, session_id: str) -> Dict[str, Any]:
             "user_id": user_id, "session_id": session_id}
 
 
-def _model_label(tier: str) -> str:
-    """缓存 key 里要带模型名：换模型后旧答案不该继续喂给用户。"""
+def _model_label(tier: str, model_id: str = "") -> str:
+    """缓存 key / trace / 记账用的模型标签：换模型后旧答案不该继续喂给用户。"""
+    if model_id:
+        try:
+            from src.llm import model_catalog
+            return model_catalog.label_for(model_id, tier)
+        except Exception:  # noqa: BLE001 未知 id 不应打断主链路（入口已校验）
+            pass
     if tier == DIRECT and settings.llm_model_fast:
         return settings.llm_model_fast
     return settings.llm_model
@@ -51,13 +57,14 @@ def _cacheable(tier: str) -> bool:
 
 async def send_message(user: Dict[str, Any], session_id: str, query: str,
                        requested_tier: Optional[str] = None,
-                       effort: str = "") -> Dict[str, Any]:
+                       effort: str = "", model: str = "") -> Dict[str, Any]:
     user_id = user["id"]
     sess = repo.get_session(user_id, session_id)     # 内含归属校验
     thread_id = make_thread_id(user_id, session_id)
 
     decision = resolve_tier(requested_tier, sess.get("preferred_tier", AUTO))
     tier = decision.tier
+    _model = _model_label(tier, model)
 
     # 先落用户消息：即使后面模型挂了，用户输入也不会丢
     repo.add_message(session_id, user_id, "user", query, tier=tier)
@@ -75,7 +82,7 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
     tr = tracing.start_trace(
         "mingjian.chat", user_id=user_id, session_id=session_id, input=query,
         metadata={"tier": tier, "decision_source": decision.source,
-                  "model": _model_label(tier), "async": False},
+                  "model": _model, "async": False},
     )
     # 路由决策子 span：把 requested/preferred → 最终 tier + 来源 + 原因完整留痕
     tr.span("routing.decision",
@@ -90,7 +97,7 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
         # 自包含的提问才敢不带上文（见 redis_client.needs_context 里的实测说明）；
         # 否则必须带上文摘要 —— 宁可不命中，也不能把上一轮的答案错喂出来。
         digest = "" if not needs_context(query) else history_digest(history)
-        ck = cache_key(tier, _model_label(tier), query, digest, user_id=user_id)
+        ck = cache_key(tier, _model, query, digest, user_id=user_id)
         hit = cache_get(ck)
         if isinstance(hit, dict) and hit.get("content"):
             out = _finish_cached(user_id, session_id, query, tier, decision, hit)
@@ -102,7 +109,7 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
     t0 = time.time()
     # 绑定上下文：工具层的预算键/文件目录/引用池全部由此派生
     ctx = context.bind(user_id=user_id, session_id=session_id, thread_id=thread_id,
-                       effort=effort)
+                       effort=effort, model=model)
     sp = tr.span("agent.execute", input=query,
                  metadata={"tier": tier, "tools_allowed": tier})
     try:
@@ -117,6 +124,7 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
     usage = result.get("usage") or {}
     meta.update({
         "decision": decision.to_dict(),
+        "model": _model,
         "elapsed_sec": elapsed,
         "tools_used": result.get("tools_used", []),
         "artifacts": result.get("artifacts", []),
@@ -159,7 +167,6 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
     # P-4：token 记账（成本核算的基础）。usage 来自 LangChain 的 usage_metadata，
     # 字段是 OpenAI 兼容的 input_tokens/output_tokens（也兼容 total_tokens 兜底）。
     # 只记客观 token 数，成本换算在 API 层按配置单价做 —— token 不会错，单价才可能配错。
-    _model = _model_label(tier)
     if usage:
         it = usage.get("input_tokens") or usage.get("prompt_tokens") or 0
         ot = usage.get("output_tokens") or usage.get("completion_tokens") or 0
@@ -179,7 +186,7 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
     # generation span：模型这一跳的耗时与 token。
     # usage 拿不到就留空 —— 假的成本数字比没有更危险。
     tr.span("llm.generate", as_type="generation",
-            model=_model_label(tier), input=query).end(
+            model=_model, input=query).end(
         output=content,
         usage_details=tracing.usage_details_from(usage),
         metadata={"usage_raw": usage or None, "elapsed_sec": elapsed},
