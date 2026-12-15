@@ -106,11 +106,14 @@ _COHERENCE_PROMPT = """多轮对话（依次）：
 
 
 def build_judge():
-    """独立构造 judge：temperature=0、不经熔断层（评测 judge 故障要暴露为 None，不能被降级掩盖）。"""
+    """独立构造 judge：temperature=0、不经熔断层、配置与业务模型解耦（MJ_JUDGE_*）。"""
     from langchain_openai import ChatOpenAI
-    return ChatOpenAI(model=settings.llm_model, base_url=settings.llm_base_url,
-                      api_key=settings.llm_api_key, temperature=0,
-                      timeout=settings.llm_timeout, max_retries=0)
+    return ChatOpenAI(model=settings.judge_model or settings.llm_model,
+                      base_url=settings.judge_base_url or settings.llm_base_url,
+                      api_key=settings.judge_api_key or settings.llm_api_key,
+                      temperature=0,
+                      timeout=settings.judge_timeout or settings.llm_timeout,
+                      max_retries=0)
 
 
 def _extract_json(text: str) -> Optional[Dict[str, Any]]:
@@ -398,7 +401,9 @@ async def main() -> int:
         "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
         "elapsed_min": round((time.time() - t0) / 60, 1),
         "summary": summary, "per_q": per_q,
-        "params": {"agent_model": settings.llm_model, "judge_model": settings.llm_model,
+        "params": {"agent_model": settings.llm_model,
+                   "judge_model": settings.judge_model or settings.llm_model,
+                   "judge_base_url": settings.judge_base_url or settings.llm_base_url,
                    "judge_temperature": 0, "tool_count": len(tools),
                    "mcp_session": settings.mcp_session, "eval_set": EVAL_SET.name,
                    "repeat": args.repeat},

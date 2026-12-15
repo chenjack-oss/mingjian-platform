@@ -115,6 +115,13 @@ class Settings:
     llm_fallback_api_key: str = ""
     # 备用链路的 direct 档快模型
     llm_fallback_model_fast: str = "qwen-flash"
+    # ---------- 评测 judge（可与业务模型独立配置，默认回落业务模型）----------
+    # 为什么不建议 judge 直接复用业务模型：同一模型评自己容易「自评偏差」（打高分），
+    # 评测结论就失去可信度。配另一家供应商的模型做 judge，才有独立裁判的意义。
+    judge_model: str = ""
+    judge_api_key: str = ""
+    judge_base_url: str = ""
+    judge_timeout: float = 60.0
     # 总开关：置 0 表示"宁可给兜底话术也不跨供应商"（合规/数据出境场景会用到）
     llm_fallback_enabled: bool = True
 
@@ -275,6 +282,10 @@ class Settings:
     def load(cls) -> "Settings":
         origins = _env("MJ_CORS_ORIGINS", "*")
         cors = [o.strip() for o in origins.split(",") if o.strip()]
+        llm_base = _env("MJ_LLM_BASE_URL",
+                        _env("OPENAI_BASE_URL", "https://api.deepseek.com"))
+        llm_key = _env("MJ_LLM_API_KEY", _env("OPENAI_API_KEY", ""))
+        llm_model_v = _env("MJ_LLM_MODEL", _env("LLM_QWEN_MAX", "deepseek-v4-pro"))
         return cls(
             host=_env("MJ_HOST", "0.0.0.0"),
             port=_env_int("MJ_PORT", 8000),
@@ -286,10 +297,9 @@ class Settings:
             allow_anonymous=_env_bool("MJ_ALLOW_ANONYMOUS", False),
             key_ttl_days=_env_int("MJ_KEY_TTL_DAYS", 180),
             key_grace_hours=_env_int("MJ_KEY_GRACE_HOURS", 24),
-            llm_base_url=_env("MJ_LLM_BASE_URL",
-                              _env("OPENAI_BASE_URL", "https://api.deepseek.com")),
-            llm_api_key=_env("MJ_LLM_API_KEY", _env("OPENAI_API_KEY", "")),
-            llm_model=_env("MJ_LLM_MODEL", _env("LLM_QWEN_MAX", "deepseek-v4-pro")),
+            llm_base_url=llm_base,
+            llm_api_key=llm_key,
+            llm_model=llm_model_v,
             llm_model_fast=_env("MJ_LLM_MODEL_FAST", "deepseek-flash"),
             llm_timeout=float(_env("MJ_LLM_TIMEOUT", "60")),
             llm_max_retries=_env_int("MJ_LLM_MAX_RETRIES", 2),
@@ -306,6 +316,10 @@ class Settings:
                                       _env("DASHSCOPE_API_KEY", "")),
             llm_fallback_model_fast=_env("MJ_LLM_FALLBACK_MODEL_FAST", "qwen-flash"),
             llm_fallback_enabled=_env_bool("MJ_LLM_FALLBACK_ENABLED", True),
+            judge_model=_env("MJ_JUDGE_MODEL", llm_model_v),
+            judge_api_key=_env("MJ_JUDGE_API_KEY", llm_key),
+            judge_base_url=_env("MJ_JUDGE_BASE_URL", llm_base),
+            judge_timeout=float(_env("MJ_JUDGE_TIMEOUT", "60")),
             context_turns=_env_int("MJ_CONTEXT_TURNS", 8),
             context_msg_chars=_env_int("MJ_CONTEXT_MSG_CHARS", 1200),
             quota_searches_per_day=_env_int("MJ_QUOTA_SEARCHES_PER_DAY", 50),

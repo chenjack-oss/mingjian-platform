@@ -205,8 +205,8 @@ async def main() -> int:
     b = {"n": 0, "ok": 0, "rate": None, "items": [], "skipped": True}
     if not args.skip_plan:
         print("-- B. 规划拆解（LLM 拆解 + judge 判覆盖）--")
-        from src.agent.core import build_model
-        judge_model = build_model("auto")
+        from scripts.e2e_eval import build_judge
+        judge_model = build_judge()   # 独立 judge 配置（MJ_JUDGE_*），避免业务模型自评
         b = await part_b(judge_model)
         b["skipped"] = False
         print(f"  规划拆解 {b['ok']}/{b['n']}（{b['rate']}）\n")
