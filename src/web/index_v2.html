@@ -1140,7 +1140,8 @@ function renderSources(w, meta_, beforeEl){
   if(w.querySelector('.sources')) return;
   const box = document.createElement('details'); box.className='sources';
   const sum = document.createElement('summary');
-  sum.textContent = '参考来源（' + list.length + '）';
+  const inh = !!(meta_ && meta_.evidence && meta_.evidence.inherited);
+  sum.textContent = '参考来源（' + list.length + (inh ? ' · 沿用上一轮' : '') + '）';
   box.appendChild(sum);
   list.forEach((s, i)=>{
     const row = document.createElement('div'); row.className='srcrow';

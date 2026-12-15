@@ -4,4 +4,5 @@
 - 完成项：P1 重新生成 / 编辑重问（后端 regenerate_of/edit_of + 前端按钮 + 异步路径兼容 + 7 条单测）。
 - 验证：全量 270 passed、8 脚本自检通过；Edge 浏览器实测重新生成/编辑/刷新历史通过。
 - 文档已更新：README 可信化迭代表与测试数、QA_SMALL_ISSUES、UX_REAL_USAGE_AUDIT。
+- CI run 49649087813 success；已部署线上（api/worker 重建），线上临时用户验证通过并已彻底清理（psql 删除 + 临时文件移除）。
 - 下一项：P2 历史 meta.artifacts 旧 path 清洗 / 同名产物覆盖 / 调研任务结果交付 / 预检索短追问回归（另有新发现：本轮提问在上下文中重复，待修）。

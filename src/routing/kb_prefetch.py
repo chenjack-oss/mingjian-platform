@@ -111,8 +111,11 @@ def to_sources(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
-def format_block(items: List[Dict[str, Any]]) -> str:
-    """拼成注入上下文的原文片段块（带硬性引用要求）。"""
+def format_block(items: List[Dict[str, Any]], note: str = "") -> str:
+    """拼成注入上下文的原文片段块（带硬性引用要求）。
+
+    note 用于多轮追问命中时的补充说明（例如「已合并上一轮问题一起检索」）。
+    """
     lines = [
         "【知识库预检索结果】以下片段由系统自动从企业知识库检索得到，已通过相关性阈值。",
         "回答硬性要求：",
@@ -120,8 +123,10 @@ def format_block(items: List[Dict[str, Any]]) -> str:
         "2. 每个关键结论后用「（来源：文件名）」标注出处；",
         "3. 片段不足以回答时，如实说明「知识库未覆盖」，不要猜测；",
         "4. 不要重复调用知识库检索工具（kb-analyst / kb_lookup / kb_search），证据已经给全。",
-        "",
     ]
+    if note:
+        lines.append(note)
+    lines.append("")
     for i, it in enumerate(items, 1):
         src = str(it.get("source") or "未知来源")
         snippet = str(it.get("content") or it.get("snippet") or "")[:_SNIPPET_CHARS]
@@ -129,15 +134,70 @@ def format_block(items: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-async def prefetch(query: str, tier: str) -> Optional[Dict[str, Any]]:
-    """预检索入口。命中返回 {items, sources, block}；未命中/失败返回 None。
+# ---------------------------------------------------------------------------
+# 多轮追问识别 + 证据继承
+# ---------------------------------------------------------------------------
+# 追问信号：短句 + 回指/序号/承接词。必须同时满足「短」和「有回指词」，
+# 否则像「那家公司的财报」这种独立新问题会被误判。
+_FOLLOWUP_CUES = ("那", "这", "它", "其", "上述", "上面", "前面", "刚才",
+                  "第", "呢", "继续", "还有", "同样", "前者", "后者",
+                  "展开", "详细说", "再说", "然后")
+_FOLLOWUP_MAX_CHARS = 24
 
-    失败静默降级：预检索是增强，不是必需；知识库挂了不能拖垮普通问答。
-    """
-    if tier not in PREFETCH_TIERS:
-        return None
-    if not settings.kb_prefetch or not query:
-        return None
+
+def is_followup(query: str) -> bool:
+    """判断本轮提问是否是短追问（如「那第二条呢」「它有什么要求」）。"""
+    q = (query or "").strip()
+    if not q or len(q) > _FOLLOWUP_MAX_CHARS:
+        return False
+    return any(cue in q for cue in _FOLLOWUP_CUES)
+
+
+def _inherited_sources(prev_sources: Any) -> List[Dict[str, Any]]:
+    """把上一轮的 sources 规范成可展示、可注入的继承证据（最多 5 条）。"""
+    out: List[Dict[str, Any]] = []
+    for s in prev_sources or []:
+        if not isinstance(s, dict):
+            continue
+        snippet = str(s.get("snippet") or s.get("content") or "")
+        if not snippet:
+            continue
+        item = {
+            "source": str(s.get("source") or ""),
+            "title": str(s.get("title") or ""),
+            "snippet": snippet[:300],
+            "score": s.get("score"),
+            "dense_score": s.get("dense_score"),
+            "inherited": True,
+        }
+        out.append(item)
+        if len(out) >= _MAX_ITEMS:
+            break
+    return out
+
+
+def _format_inherited_block(sources: List[Dict[str, Any]], prev_question: str) -> str:
+    """上一轮证据沿用时的注入块：明确告知证据来自上一轮，避免模型当作新检索。"""
+    lines = [
+        "【上一轮知识库证据（本轮追问沿用）】",
+        "说明：本轮追问未重新命中知识库，以下为上一轮问题已命中的证据片段。",
+        "回答硬性要求：",
+        "1. 只能依据下列片段与上一轮回答作答，禁止用片段之外的常识或记忆补写；",
+        "2. 每个关键结论后用「（来源：文件名）」标注出处；",
+        "3. 片段不足以回答时，如实说明「知识库未覆盖」，不要猜测；",
+        "4. 不要重复调用知识库检索工具（kb-analyst / kb_lookup / kb_search）。",
+    ]
+    if prev_question:
+        lines.append(f"上一轮问题：{prev_question[:100]}")
+    lines.append("")
+    for i, s in enumerate(sources, 1):
+        src = str(s.get("source") or s.get("title") or "未知来源")
+        lines.append(f"[{i}] 来源：{src}\n{s.get('snippet', '')}\n")
+    return "\n".join(lines)
+
+
+async def _lookup_items(query: str) -> Optional[Dict[str, Any]]:
+    """调一次 kb_lookup 并过滤阈值；失败/未命中返回 None（不抛异常）。"""
     try:
         res = await _lookup(query)
     except Exception as e:  # noqa: BLE001
@@ -147,25 +207,95 @@ async def prefetch(query: str, tier: str) -> Optional[Dict[str, Any]]:
         return None
     items = select_items(res.get("items"), settings.kb_prefetch_min_score)
     if not items:
-        # 检索返回了结果但全部低于阈值：不注入，避免无关片段污染回答
-        logger.info("[kb_prefetch] 命中片段均低于阈值 %.2f，跳过注入", settings.kb_prefetch_min_score)
         return None
+    return {"items": items, "elapsed_ms": int(res.get("elapsed_ms") or 0)}
 
-    sources = to_sources(items)
-    try:
-        from src.capabilities import evidence_probe
-        evidence_probe.set_evidence({
-            "channel": "kb_prefetch",
-            "answer_level": "",
-            "confidence": None,
-            "citations": len(sources),
-            "iterations": 0,
-            "route": "kb_lookup",
-            "elapsed_ms": int(res.get("elapsed_ms") or 0),
-            "sources": sources,
-        })
-    except Exception:  # noqa: BLE001 探针失败不影响回答
-        pass
-    logger.info("[kb_prefetch] tier=%s 注入 %d 条片段，top_dense=%.3f",
-                tier, len(items), items[0].get("dense_score") or 0.0)
-    return {"items": items, "sources": sources, "block": format_block(items)}
+
+async def prefetch(query: str, tier: str,
+                   previous: Optional[Dict[str, Any]] = None
+                   ) -> Optional[Dict[str, Any]]:
+    """预检索入口。命中返回 {items, sources, block}；未命中/失败返回 None。
+
+    多轮追问（previous 带上一轮 question/sources）：
+      1. 原问题短且含回指词时，先把「上一轮问题 + 本轮追问」合并再检索一次
+         （短追问单独检索 dense 分数通常低于阈值）；
+      2. 合并检索仍未命中、且上一轮有 sources → 沿用上一轮证据注入（inherited），
+         避免追问轮 0 来源、模型只能对着被截断的历史硬答。
+
+    失败静默降级：预检索是增强，不是必需；知识库挂了不能拖垮普通问答。
+    """
+    if tier not in PREFETCH_TIERS:
+        return None
+    if not settings.kb_prefetch or not query:
+        return None
+    prev = previous if isinstance(previous, dict) else {}
+    prev_question = str(prev.get("question") or "").strip()
+    prev_sources = prev.get("sources") or []
+    followup = is_followup(query)
+
+    # ① 追问优先合并上一轮问题检索（只有存在上一轮提问时才合并）
+    hit: Optional[Dict[str, Any]] = None
+    mode = "direct"
+    if followup and prev_question:
+        merged = f"{prev_question[:100]} {query}".strip()
+        hit = await _lookup_items(merged)
+        if hit:
+            mode = "followup"
+    # ② 未命中（或非追问）时用原问题检索
+    if hit is None:
+        hit = await _lookup_items(query)
+
+    if hit is not None:
+        items = hit["items"]
+        sources = to_sources(items)
+        note = ""
+        if mode == "followup":
+            note = f"（本轮为追问：已合并上一轮问题「{prev_question[:60]}」一起检索，命中 {len(items)} 条片段。）"
+        try:
+            from src.capabilities import evidence_probe
+            evidence_probe.set_evidence({
+                "channel": "kb_prefetch",
+                "answer_level": "",
+                "confidence": None,
+                "citations": len(sources),
+                "iterations": 0,
+                "route": "kb_lookup",
+                "elapsed_ms": hit["elapsed_ms"],
+                "sources": sources,
+                **({"followup": True} if mode == "followup" else {}),
+            })
+        except Exception:  # noqa: BLE001 探针失败不影响回答
+            pass
+        logger.info("[kb_prefetch] tier=%s mode=%s 注入 %d 条片段，top_dense=%.3f",
+                    tier, mode, len(items), items[0].get("dense_score") or 0.0)
+        return {"items": items, "sources": sources,
+                "block": format_block(items, note=note),
+                **({"followup": True} if mode == "followup" else {})}
+
+    # ③ 追问 + 上一轮有证据 → 沿用上一轮证据
+    if followup and prev_sources:
+        inherited = _inherited_sources(prev_sources)
+        if inherited:
+            try:
+                from src.capabilities import evidence_probe
+                evidence_probe.set_evidence({
+                    "channel": "kb_inherited",
+                    "answer_level": "",
+                    "confidence": None,
+                    "citations": len(inherited),
+                    "iterations": 0,
+                    "route": "prev_turn",
+                    "elapsed_ms": 0,
+                    "inherited": True,
+                    "sources": inherited,
+                })
+            except Exception:  # noqa: BLE001 探针失败不影响回答
+                pass
+            logger.info("[kb_prefetch] tier=%s 追问未命中，沿用上一轮 %d 条证据",
+                        tier, len(inherited))
+            return {"items": [], "sources": inherited, "inherited": True,
+                    "block": _format_inherited_block(inherited, prev_question)}
+
+    # 检索返回了结果但全部低于阈值：不注入，避免无关片段污染回答
+    logger.info("[kb_prefetch] 命中片段均低于阈值 %.2f，跳过注入", settings.kb_prefetch_min_score)
+    return None

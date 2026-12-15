@@ -338,6 +338,11 @@ def apply_quality_gates(tier: str, tools_used: List[str], content: str,
                 "route": probe.get("route", ""),
                 "elapsed_ms": probe.get("elapsed_ms", 0),
             }
+            # 多轮证据继承 / 追问合并检索标记：前端据此显示「沿用上一轮」等提示
+            if probe.get("inherited"):
+                ev["inherited"] = True
+            if probe.get("followup"):
+                ev["followup"] = True
             srcs = probe.get("sources") or []
             if srcs:
                 ev["sources"] = srcs

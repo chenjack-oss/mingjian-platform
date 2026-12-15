@@ -122,6 +122,10 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
     search_before = search.usage(user_id)
     history = repo.recent_turns(user_id, session_id,
                                 settings.context_turns, settings.context_msg_chars)
+    # 去掉末尾本轮 user 提问：run_agent 末尾会再追加一次（含预检索/引导语），
+    # 不去掉模型会看到同一个问题两遍（详见 core.dedup_history）。
+    if history and history[-1].get("role") == "user":
+        history = history[:-1]
 
     yield {"type": "start", "tier": tier, "decision": decision.to_dict(),
            "model": _model, "thread_id": thread_id,

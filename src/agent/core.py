@@ -594,6 +594,29 @@ TIER_GUIDANCE_PREFETCH = {
 }
 
 
+def dedup_history(history: List[Dict[str, str]], query: str) -> List[Dict[str, str]]:
+    """去掉 history 末尾与「本轮提问」重复的 user 消息。
+
+    为什么需要：service/stream 先落库 user 消息、再取 recent_turns，历史末尾
+    天然已包含本轮提问；run_agent 末尾还会把本轮提问（含预检索/引导语）作为最后
+    一条 HumanMessage 追加 —— 不去重模型会看到同一个问题两遍（浪费 token，
+    逐字重复的提问还容易诱发模型复读/重复作答）。截断过的历史同样要认：
+    recent_turns 的超长截断格式是 ``前 msg_chars 字 + " …（已截断）"``。
+    """
+    out = list(history or [])
+    q = (query or "").strip()
+    if not q:
+        return out
+    while out and out[-1].get("role") == "user":
+        content = (out[-1].get("content") or "").strip()
+        truncated = content.endswith("（已截断）") and content.startswith(q[:200])
+        if content == q or truncated:
+            out.pop()
+        else:
+            break
+    return out
+
+
 def compose_input(query: str, tier: str, prefetch: Optional[Dict[str, Any]] = None) -> str:
     if prefetch and prefetch.get("block"):
         g = TIER_GUIDANCE_PREFETCH.get(tier) or TIER_GUIDANCE.get(tier)
@@ -732,6 +755,7 @@ async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
     # 用 ContextVar 拿 user_id —— run_agent 本身不接收 user_id 参数，
     # 避免改 executor/service 的调用链；请求边界已在 bind() 时 set 好。
     # 记忆是"增强"不是"必需"：读取失败、为空都静默跳过，绝不阻塞主链路。
+    _uid = ""
     try:
         from src import context as _ctx
         from src.agent import memory as _mem
@@ -750,7 +774,7 @@ async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
                 messages.append(HumanMessage(content=_block))
     except Exception:   # noqa: BLE001 记忆注入失败不致命
         pass
-    for h in history or []:
+    for h in dedup_history(history, query):
         if h.get("role") == "user":
             messages.append(HumanMessage(content=h.get("content", "")))
         else:
@@ -758,11 +782,23 @@ async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
             messages.append(AIMessage(content=h.get("content", "")))
     # KB-first：auto/rag 档进图前确定性预检索一次（命中才注入，未命中走原流程）。
     # 放在能力门控、记忆、历史之后，只影响本轮提问的组装，不改动图结构。
+    # 多轮追问：带上一轮的 question / sources，短追问合并上一轮问题检索，
+    # 仍未命中时沿用上一轮证据（见 kb_prefetch.prefetch）。
     _pf = None
     if tier in ("auto", "rag"):
+        _previous: Optional[Dict[str, Any]] = None
+        if _uid:
+            try:
+                from src import context as _ctx
+                from src.db import repo as _repo
+                _sid = _ctx.get_session_id() or ""
+                if _sid:
+                    _previous = _repo.previous_turn(_uid, _sid)
+            except Exception as e:  # noqa: BLE001 上一轮上下文读取失败不影响主链路
+                logger.debug(f"[agent] 读取上一轮证据失败（按无上下文处理）: {type(e).__name__}: {e}")
         try:
             from src.routing import kb_prefetch as _kb_pf
-            _pf = await _kb_pf.prefetch(query, tier)
+            _pf = await _kb_pf.prefetch(query, tier, previous=_previous)
         except Exception as e:  # noqa: BLE001 预检索失败不能拖垮主链路
             logger.warning(f"[agent] 知识库预检索异常（降级原流程）: {type(e).__name__}: {e}")
     messages.append(HumanMessage(content=compose_input(query, tier, prefetch=_pf)))

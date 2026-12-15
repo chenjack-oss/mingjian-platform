@@ -89,6 +89,11 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
 
     history = repo.recent_turns(user_id, session_id,
                                 settings.context_turns, settings.context_msg_chars)
+    # 上面先落了本轮 user 消息，recent_turns 末尾已包含它；执行核末尾还会把
+    # 本轮提问（含预检索/引导语）作为最后一条消息追加 —— 这里去掉末尾本轮提问，
+    # 避免模型看到同一个问题两遍（历史摘要/缓存 key 也只反映上一轮之前的上下文）。
+    if history and history[-1].get("role") == "user":
+        history = history[:-1]
 
     # ---- 开一条 trace（没配 Langfuse 时返回 no-op 句柄，下面照常调用）----
     tr = tracing.start_trace(

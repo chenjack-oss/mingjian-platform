@@ -318,6 +318,42 @@ def recent_turns(user_id: str, session_id: str, turns: int,
     return out[-(turns * 2):]
 
 
+def previous_turn(user_id: str, session_id: str) -> Dict[str, Any]:
+    """取上一轮问答摘要：最近一条 assistant 消息的 meta.sources 及它之前的 user 提问。
+
+    用于**多轮证据继承**：用户追问「那第二条呢」时，本轮预检索可能命中不了，
+    需要沿用上一轮已经检索到的知识库证据（来源卡片 + 片段），而不是让模型凭空答。
+    只返回必要字段（不返回整段回答正文，正文已经在 recent_turns 的历史里）。
+    """
+    try:
+        rows = list_messages(user_id, session_id, limit=20)
+    except Exception:  # noqa: BLE001 会话不存在/库异常时按"没有上一轮"处理
+        return {}
+    last_asst_idx = -1
+    for i in range(len(rows) - 1, -1, -1):
+        if rows[i].get("role") == "assistant":
+            last_asst_idx = i
+            break
+    if last_asst_idx < 0:
+        return {}
+    meta = rows[last_asst_idx].get("meta") or {}
+    if isinstance(meta, str):
+        import json
+        try:
+            meta = json.loads(meta)
+        except Exception:  # noqa: BLE001
+            meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    sources = meta.get("sources") or (meta.get("evidence") or {}).get("sources") or []
+    question = ""
+    for j in range(last_asst_idx - 1, -1, -1):
+        if rows[j].get("role") == "user":
+            question = rows[j].get("content") or ""
+            break
+    return {"question": question, "sources": list(sources or [])}
+
+
 # ---------------------------------------------------------------------------
 # 文件
 # ---------------------------------------------------------------------------

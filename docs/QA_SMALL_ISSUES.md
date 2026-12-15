@@ -4,6 +4,15 @@
 
 ## 已修复
 
+### 2026-12-16 · 第七轮：多轮证据继承 + 预检索短追问 + 上下文去重（已修）
+- **预检索短追问**：短追问（「那第二条呢」「它有什么要求」，≤24 字且含回指/承接词）单独检索 dense 分数低。
+  → `kb_prefetch.is_followup` 识别追问；`prefetch(query, tier, previous=...)` 先把「上一轮问题 + 本轮追问」合并再检索（命中标 `evidence.followup`）。
+- **多轮证据继承**：合并检索与原问题都未过阈值、且上一轮 assistant 消息有 `meta.sources` 时，沿用上一轮证据注入（`inherited`，探针 `channel=kb_inherited`、`route=prev_turn`、`citations=N`）；`kb_retrieved()` 认继承证据（不误标 `rag_no_retrieval`）；`apply_quality_gates` 把 `evidence.inherited` 写进 meta；前端来源卡片显示「参考来源（N · 沿用上一轮）」。
+- **上一轮上下文来源**：`repo.previous_turn` 取最近一条 assistant 消息的 `meta.sources` 与其前 user 提问（不返回整段正文）；`core.run_agent` 预检索时传入。
+- **本轮提问在上下文重复**：`service/stream` 先落 user 消息再 `recent_turns`，末尾已含本轮提问，`run_agent` 末尾又追加一次。→ `service/stream` 取完 history 去掉末尾 role=user；`core.dedup_history` 兜底（同时认 `…（已截断）` 格式，不改入参）。
+- 测试：`tests/test_multiturn_evidence.py` 7 条 → 全量 **277 passed** + 8 脚本自检。
+- 实测（本地 uvicorn + 真实模型 + Edge headless）：turn1「知识库里电池充电有哪些注意事项？」7.6s、5 条来源；turn2「那第二条呢」2.4s、`evidence.followup=true`、5 条来源、回答正确指第二条；turn3「那第三条呢」走继承 `channel=kb_inherited`，来源卡片显示「参考来源（5 · 沿用上一轮）」，浏览器全流程无 console error。
+
 ### 2026-12-16 · 第六轮：重新生成 / 编辑重问（已修）
 - **后端**：`POST /v1/sessions/{sid}/messages`（及 `/stream`）的请求体新增 `regenerate_of` / `edit_of`（对应用户消息 id）：
   - 重新生成：复用原 user 消息（不再 `add_message`，避免重复提问），删除该消息之后的旧回答与后续轮次，绕过语义缓存读（否则直接回放旧答案）；
@@ -83,11 +92,11 @@
 - [ ] P3 **auto 模式简单问题快路径**：`direct` 档的快模型/零工具约束不会自动应用，简单问题延迟偏高（可把 complexity.judge 的 simple 信号用于自动快路径）。
 - [ ] P1 **回答过程可观测性**：目前只有工具名+计时，缺「检索到几条/模型轮次/耗时分解」的轻量阶段摘要（企业用户要知道答案从哪来、慢在哪）。
 - [ ] P1 **知识库证据质量**：来源卡片只展示 title/snippet/score，缺少「命中片段高亮 + 文档可追溯」；kb_lookup 返回 score 需确认归一化口径，避免 0.42/1.0 混排。
-- [ ] P1 **多轮上下文中的证据继承**：追问（「那第二条呢」）时证据探针只记本轮工具调用，需明确是否沿用上一轮 sources。
+- [x] P1 **多轮上下文中的证据继承**：已修（第七轮，追问合并检索 + 沿用上一轮 sources，`evidence.inherited`/`kb_inherited`）。
 - [ ] P2 **调研任务进度与结果交付**：research 异步任务目前只有状态轮询，前端缺进度条、失败原因、结果 md 产物一键下载。
 - [ ] P2 **模型选择与档位联动**：非 DeepSeek 模型隐藏推理强度已做，但模型切换后默认 effort 是否应回落（low）未校验。
 - [ ] P2 **.env.example / 部署文档补 LOCAL_INDEX_DIR 与百炼变量说明**：已补 `.env.example`，`docs/` 部署文档需同步。
-- [ ] P1 **预检索阈值与多语言/短追问**：短追问（「那第二条呢」）dense 分数低不会预检索，需决定是否沿用上一轮证据；阈值 0.60 需在更多问句上回归。
+- [x] P1 **预检索阈值与多语言/短追问**：短追问已支持合并上一轮问题检索 + 继承上一轮证据（第七轮）；阈值 0.60 回归已覆盖电池/无关问题/追问场景，更多问句可继续补。
 - [ ] P2 **预检索命中但仍调 kb-analyst 的浪费**：实测已按引导语不调，但需监控 `tools_used` 里是否出现 kb_prefetch + task 同时存在的浪费（可作为后续指标）。
 - [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。
-- [ ] P2 **本轮提问在上下文里重复**：`service`/`stream` 先 `add_message(user)` 再 `recent_turns`（已含本轮 user 消息），`core.run_agent` 末尾又追加一次 `query`，模型看到的问题出现两遍；需确认后改为 history 排除最后一条或去重（改动前先补测试）。
+- [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。
