@@ -156,3 +156,4 @@
 - ✅ 第七轮：多轮证据继承 + 预检索短追问 + 上下文去重——追问「那第二条呢」合并上一轮问题检索（实测 2.4s / 5 条来源 / evidence.followup）；追问未命中时沿用上一轮 sources（实测 turn3「那第三条呢」channel=kb_inherited、2.18s、来源卡片显示「沿用上一轮」）；本轮提问不再在上下文重复出现；单测 7 条，全量 277 passed。
 - ✅ 第八轮：回答过程轻量可观测性——`meta.timing`（总耗时/首字延迟/预检索耗时）+ `meta.run_stats`（模型轮次/工具次数/来源条数/字符数），前端标签展示；本地实测 KB 问题 5.344s（预检索 656ms、首字 2.699s、模型 1 轮、来源 5 条），订单查询 2.7s（模型 2 轮、工具 query_order）；新增 5 条单测，全量 282 passed。
 - ✅ 第九轮：同名产物版本化（`report.md`→`report_v2.md`，旧版保留可下载）+ 产物探针（只返回本轮真正写出的文件，避免旧版串轮）+ 历史 `meta.artifacts[].path` 清洗脚本；本地实测两轮同名生成 artifacts 分别为 `[report.md]` / `[report_v2.md]`、下载均 200；新增 5 条单测，全量 287 passed。
+- ✅ 第十轮：调研异步任务交付体验——进度条 + 心跳标签 + 成功结果「下载报告 (.md)」一键下载 + 失败原因转义展示（修 XSS）；Edge 浏览器 mock task API 实测 running/success/failure 三态通过、无 console error；新增 3 条契约单测，全量 290 passed。

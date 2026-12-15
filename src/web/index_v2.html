@@ -233,6 +233,13 @@
   .fb-btn:hover{border-color:var(--brand);color:var(--brand)}
   .fb-done{font-size:12px;color:var(--muted)}
   .meta .tag{background:var(--hover);border-radius:5px;padding:0 6px}
+  /* 异步任务不确定进度条（不编造百分比：LLM 任务时长不可预知，只表示"仍在推进"） */
+  .taskbar{height:4px;border-radius:3px;background:var(--hover);overflow:hidden;
+           margin-top:6px;max-width:320px}
+  .taskbar > i{display:block;height:100%;width:35%;border-radius:3px;background:var(--brand);
+               animation:taskmove 1.2s ease-in-out infinite}
+  @keyframes taskmove{0%{transform:translateX(-100%)}100%{transform:translateX(320%)}}
+  .taskerr{white-space:pre-wrap;word-break:break-word}
   .meta .bad{background:var(--warn-soft);color:var(--warn)}
   /* 任务态下的操作按钮（取消 / 重试）：沿用 tag 的尺寸，但要能点、要有 hover 反馈 */
   .meta .act{cursor:pointer;border:1px solid var(--line);background:#fff;
@@ -1428,6 +1435,22 @@ function statusText(st, sec){
   }
 }
 
+/* 服务端时间可能是 naive UTC（无时区标记），浏览器会误当本地时间导致心跳差 8 小时 */
+function parseServerTime(s){
+  if(!s) return null;
+  let x = String(s);
+  if(!/[zZ]|[+-]\d\d:?\d\d$/.test(x)) x += 'Z';
+  const t = Date.parse(x);
+  return isNaN(t) ? null : t;
+}
+function downloadText(name, text){
+  const blob = new Blob([text || ''], {type:'text/markdown;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click();
+  setTimeout(()=>{ a.remove(); URL.revokeObjectURL(url); }, 500);
+}
 async function trackTask(task, userW, userText){
   const tid = task.id, t0 = Date.now();
   let cur = task.status;
@@ -1436,10 +1459,12 @@ async function trackTask(task, userW, userText){
   const w = document.createElement('div'); w.className='msg';
   const who = document.createElement('div'); who.className='who'; who.textContent='明辨 · 任务';
   const b = document.createElement('div'); b.className='bubble';
+  const bar = document.createElement('div'); bar.className='taskbar';
+  bar.innerHTML = '<i></i>';
   const m = document.createElement('div'); m.className='meta';
-  w.appendChild(who); w.appendChild(b); w.appendChild(m);
+  w.appendChild(who); w.appendChild(b); w.appendChild(bar); w.appendChild(m);
   b.textContent = statusText(cur, 0);
-  m.innerHTML = '<span class="tag">'+task.tier+'</span><span class="tag">'+tid+'</span>';
+  m.innerHTML = '<span class="tag">'+esc(task.tier)+'</span><span class="tag">'+esc(tid)+'</span>';
   const acts = document.createElement('div'); acts.className='meta';
   w.appendChild(acts);
   $('log').appendChild(w); $('log').scrollTop = $('log').scrollHeight;
@@ -1453,17 +1478,31 @@ async function trackTask(task, userW, userText){
   };
   acts.appendChild(stopBtn);
 
+  let lastTask = null;
   while(true){
     await sleep(2000);
     const r = await api('/v1/tasks/'+tid);
-    if(!r.ok){ b.textContent='查询任务状态失败（HTTP '+r.status+'）'; return; }
+    if(!r.ok){
+      bar.remove();
+      b.textContent='查询任务状态失败（HTTP '+r.status+'）';
+      return;
+    }
     const d = (await r.json()).task;
+    lastTask = d;
     cur = d.status;
     b.textContent = statusText(cur, (Date.now()-t0)/1000);
-    $('log').scrollTop = $('log').scrollHeight;
+    // 心跳：后端 worker 每 task_heartbeat_sec 写一次 updated_at，真实反映"还活着"
+    const hb = parseServerTime(d.updated_at);
+    if(cur === 'running' || cur === 'pending'){
+      const beatAge = hb ? Math.max(0, Math.round((Date.now()-hb)/1000)) : null;
+      m.innerHTML = '<span class="tag">'+esc(task.tier)+'</span><span class="tag">'+esc(tid)+'</span>'
+        + (beatAge != null ? '<span class="tag" title="worker 最近一次心跳距今">心跳 '+beatAge+'s 前</span>' : '');
+    }
+    const stick = nearBottom();
+    scrollIfStick(stick);
     if(['success','failure','revoked','stalled','interrupted'].indexOf(cur) >= 0) break;
   }
-
+  bar.remove();
   acts.innerHTML='';
 
   // P-3：interrupted = 规划完成、等人工确认。渲染规划清单 + 确认/修改交互，
@@ -1537,6 +1576,15 @@ async function trackTask(task, userW, userText){
     b.innerHTML = renderMarkdown(res.content || '（任务成功但没有返回内容）');
     renderArtifacts(w, res.artifacts || (res.meta && res.meta.artifacts) || [], acts);
     renderSources(w, res.meta || {}, acts);
+    // 结果一键下载为 .md（即使本轮没调 write_document 落盘，也能把报告带走）
+    const dl = document.createElement('button');
+    dl.className='act'; dl.type='button'; dl.textContent='下载报告 (.md)';
+    dl.onclick = ()=>{
+      const stamp = new Date().toISOString().slice(0,10).replace(/-/g,'');
+      const safeTid = String(tid).replace(/[^A-Za-z0-9_-]/g, '');
+      downloadText('调研报告_' + (safeTid || stamp) + '.md', res.content || '');
+    };
+    acts.appendChild(dl);
     if(res.meta){
       const mt = res.meta;
       m.innerHTML = '<span class="tag">'+res.tier+'</span>'
@@ -1555,9 +1603,14 @@ async function trackTask(task, userW, userText){
   // 只能靠应用层重试。按钮不是装饰，是那个兜底。
   const d = (await (await api('/v1/tasks/'+tid)).json()).task;
   if(d.error){
+    // 失败/取消/中断说明：文本用 textContent 写入（错误里可能带回显的用户输入/HTML）
+    const label = cur === 'revoked' ? '取消说明' : (cur === 'stalled' ? '中断说明' : '失败原因');
     const e = document.createElement('div'); e.className='meta';
-    e.innerHTML = '<span class="tag bad">'+d.error+'</span>';
-    w.appendChild(e);
+    e.innerHTML = '<span class="tag bad">'+label+'</span>';
+    const det = document.createElement('div'); det.className='meta taskerr';
+    det.style.color = 'var(--muted)';
+    det.textContent = d.error;
+    w.appendChild(e); w.appendChild(det);
   }
   if(cur === 'stalled'){
     // 崩溃恢复：stalled 优先给「从断点继续」（真续跑，从 checkpoint 接着跑），

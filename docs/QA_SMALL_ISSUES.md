@@ -4,6 +4,14 @@
 
 ## 已修复
 
+### 2026-12-16 · 第十轮：调研异步任务交付体验（已修）
+- **进度反馈**：`trackTask` 占位卡新增不确定进度条（`.taskbar`，不编造百分比）+ 真实心跳标签「心跳 Ns 前」（取任务 `updated_at`，`parseServerTime` 给 naive UTC 补 Z）；进入终态移除进度条。
+- **结果交付**：异步任务成功卡片新增「下载报告 (.md)」按钮（Blob 下载，文件名 `调研报告_<taskid>.md`），即使本轮未调用 `write_document` 也能把 Markdown 报告带走；原有产物卡片/来源卡片保留。
+- **失败原因**：失败/取消/中断分别用「失败原因/取消说明/中断说明」标签 + `textContent` 展示原文，修复错误文本直接 `innerHTML` 拼接的 XSS 风险；重试/从断点继续/规划确认入口保留。
+- 测试：新增 `tests/test_task_delivery_ui.py` 3 条契约测试，全量 **290 passed** + 8 脚本自检。
+- 实测（本地 uvicorn + Edge headless，mock task API 驱动真实 `trackTask` 轮询逻辑，保证可复现）：running 阶段进度条与心跳标签均出现；success 渲染 `bubble md`、标签 `模型 2 轮 / 首字 2.1s / 来源 2 条 / 工具 1 次`、下载 `调研报告_t_fake.md`（24B，内容完整）；failure 注入 `<img src=x onerror=...>` 未执行（`xss=false/img=false`）、展示失败原因与重试按钮；无 console error。
+- 备注：本地 `.env` 设 `MJ_ASYNC_AUTO_RESEARCH=0`，真实 research 自动转异步需线上（=1）；本地真实 research 请求 90s 内未返回，故 UI 用 mock 任务状态做确定性验证，线上已单独验证静态资源与任务接口可用。
+
 ### 2026-12-16 · 第九轮：同名产物版本化 + 产物探针 + 历史 artifacts path 清洗（已修）
 - **同名覆盖**：`write_document("report.md")` 第二次直接覆盖旧文件。→ 目标存在时自动追加 `_v2`/`_v3` 后缀（`requested_filename`/`versioned`/`overwritten`），旧版保留可下载；工具结果移除服务器绝对 `path`。
 - **版本化副作用（产物串轮）**：旧文件仍在 10 分钟 mtime 窗口内，第二轮 `_collect_artifacts` 会把新旧两版一起返回。→ 新增 `src/capabilities/artifact_probe.py`（ContextVar 可变 list，请求边界 `begin()`，`write_document` 登记最终文件名），`_collect_artifacts` 优先按探针只返回本轮产物；探针未启用回退目录扫描。
@@ -110,7 +118,7 @@
 - [x] P1 **回答过程可观测性**：已修（第八轮，`meta.timing`/`meta.run_stats` + 前端标签：模型轮次/首字/预检索/来源条数）。
 - [ ] P1 **知识库证据质量**：来源卡片只展示 title/snippet/score，缺少「命中片段高亮 + 文档可追溯」；kb_lookup 返回 score 需确认归一化口径，避免 0.42/1.0 混排。
 - [x] P1 **多轮上下文中的证据继承**：已修（第七轮，追问合并检索 + 沿用上一轮 sources，`evidence.inherited`/`kb_inherited`）。
-- [ ] P2 **调研任务进度与结果交付**：research 异步任务目前只有状态轮询，前端缺进度条、失败原因、结果 md 产物一键下载。
+- [x] P2 **调研任务进度与结果交付**：已修（第十轮，进度条 + 心跳标签 + 失败原因转义展示 + 报告 md 一键下载）。
 - [ ] P2 **模型选择与档位联动**：非 DeepSeek 模型隐藏推理强度已做，但模型切换后默认 effort 是否应回落（low）未校验。
 - [ ] P2 **.env.example / 部署文档补 LOCAL_INDEX_DIR 与百炼变量说明**：已补 `.env.example`，`docs/` 部署文档需同步。
 - [x] P1 **预检索阈值与多语言/短追问**：短追问已支持合并上一轮问题检索 + 继承上一轮证据（第七轮）；阈值 0.60 回归已覆盖电池/无关问题/追问场景，更多问句可继续补。
