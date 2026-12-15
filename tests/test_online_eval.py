@@ -57,3 +57,18 @@ def test_summarize_metrics(_db):
     assert res["by_tier"] == {"direct": 2, "rag": 1}
     assert res["avg_elapsed_sec"] == pytest.approx(3.0)
     assert res["p95_elapsed_sec"] is not None
+
+
+def test_online_eval_cli_entrypoint(_db):
+    """脚本以子进程方式直接跑也必须能找到 src（修复过 No module named src）。"""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    _seed()
+    root = Path(__file__).resolve().parents[1]
+    r = subprocess.run([sys.executable, str(root / "scripts" / "online_eval.py"), "--limit", "2"],
+                       cwd=str(root), capture_output=True, text=True, env=dict(os.environ), timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert "online_eval_samples" in r.stdout

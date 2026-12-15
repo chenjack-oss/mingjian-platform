@@ -16,6 +16,11 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+# 支持 `python scripts/online_eval.py` 直接运行（sys.path[0] 是 scripts/ 而不是项目根）
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 
 def _meta_of(row: Dict[str, Any]) -> Dict[str, Any]:
     m = row.get("meta") or {}
