@@ -16,13 +16,74 @@ server、或者一个 server 里混装多种能力时，按前缀选不会失效
 """
 from __future__ import annotations
 
+import inspect
 from typing import Any, Dict, List, Optional
+
+from langchain_core.tools import StructuredTool
 
 from .contracts import ENVELOPE_INSTRUCTION
 
+from src.capabilities import evidence_probe
 from src.observe.logging_setup import get_logger
 
 logger = get_logger(__name__)
+
+
+def _record_evidence(tool_name: str, res: Any) -> None:
+    """把 kb 工具返回的来源/置信度写进 ContextVar 探针（供 executor/stream 写 meta）。"""
+    if not isinstance(res, dict) or res.get("error"):
+        return
+    srcs: List[Dict[str, Any]] = []
+    for it in (res.get("items") or []):
+        if isinstance(it, dict):
+            srcs.append({
+                "source": str(it.get("source") or ""),
+                "title": str(it.get("title") or ""),
+                "snippet": str(it.get("content") or it.get("snippet") or "")[:300],
+                "score": it.get("score"),
+            })
+    if not srcs:
+        for c in (res.get("citations") or []):
+            if isinstance(c, dict):
+                srcs.append({
+                    "source": str(c.get("source") or c.get("title") or ""),
+                    "title": str(c.get("title") or ""),
+                    "snippet": str(c.get("snippet") or c.get("content") or "")[:300],
+                    "score": c.get("score"),
+                })
+    evidence_probe.set_evidence({
+        "channel": tool_name,
+        "answer_level": str(res.get("answer_level") or ""),
+        "confidence": res.get("confidence"),
+        "citations": len(srcs),
+        "iterations": int(res.get("iterations") or 0),
+        "route": str(res.get("route") or ""),
+        "elapsed_ms": int(res.get("elapsed_ms") or 0),
+        "sources": srcs[:6],
+    })
+
+
+def _with_evidence_probe(t: Any) -> Any:
+    """包一层：保留 name/description/args_schema，执行后记录证据探针。"""
+    original = getattr(t, "coroutine", None) or getattr(t, "func", None)
+    if original is None:
+        return t
+    name = getattr(t, "name", "kb") or "kb"
+    desc = getattr(t, "description", "") or ""
+    schema = getattr(t, "args_schema", None)
+    if inspect.iscoroutinefunction(original):
+        async def _w(*a, _orig=original, _name=name, **kw):
+            res = await _orig(*a, **kw)
+            _record_evidence(_name, res)
+            return res
+        return StructuredTool.from_function(coroutine=_w, name=name,
+                                            description=desc, args_schema=schema)
+    def _ws(*a, _orig=original, _name=name, **kw):
+        res = _orig(*a, **kw)
+        _record_evidence(_name, res)
+        return res
+    return StructuredTool.from_function(func=_ws, name=name,
+                                        description=desc, args_schema=schema)
 
 NAME = "kb-analyst"
 TOOL_PREFIX = "kb_"
@@ -95,5 +156,5 @@ async def build() -> Optional[Dict[str, Any]]:
         "name": NAME,
         "description": DESCRIPTION,
         "system_prompt": SYSTEM_PROMPT,
-        "tools": tools,
+        "tools": [_with_evidence_probe(t) for t in tools],
     }

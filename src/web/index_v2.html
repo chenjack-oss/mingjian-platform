@@ -206,6 +206,17 @@
   .artifact svg{width:14px;height:14px;stroke:var(--muted);flex:0 0 14px}
   .artifact .aname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:320px}
   .artifact .fsize{color:var(--muted);font-size:11.5px;flex:0 0 auto}
+  /* 知识库来源卡片 */
+  .sources{margin-top:8px;border:1px solid var(--line);border-radius:10px;background:#fff;
+           overflow:hidden;max-width:100%;font-size:12.5px}
+  .sources summary{cursor:pointer;padding:7px 10px;color:var(--muted);font-size:12px;
+                   background:#fafbfc;user-select:none}
+  .sources summary:hover{color:var(--text)}
+  .sources .srcrow{padding:8px 10px;border-top:1px solid var(--line)}
+  .sources .srchead{font-weight:500;color:var(--text);line-height:1.5}
+  .sources .srcsub{color:var(--muted);font-size:11.5px;margin-top:1px}
+  .sources .srcsnippet{color:var(--muted);font-size:12px;margin-top:4px;line-height:1.55;
+                       white-space:pre-wrap;word-break:break-word}
   /* 会话内上传文件条 */
   .filebar{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
   .filechip{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 8px;
@@ -258,6 +269,20 @@
   .card.login button{width:100%;padding:9px;border-radius:8px;background:var(--brand);
                      color:#fff;font-size:14px}
   .hint{font-size:12px;color:var(--muted);margin-top:10px;line-height:1.6}
+
+  /* 窄屏 / 手机：侧栏变抽屉，主区占满 */
+  @media (max-width: 820px){
+    .side{position:fixed;left:0;top:0;bottom:0;z-index:45;box-shadow:4px 0 20px rgba(0,0,0,.12)}
+    .side.hide{margin-left:-240px}
+    .main{width:100%}
+    .hero{padding:0 12px}
+    .hero h1{font-size:22px;margin-bottom:18px}
+    .top{padding:10px 12px 8px 46px}
+    .log{padding:12px}
+    .msg{max-width:100%}
+    .bubble{max-width:96%}
+    .page{padding:20px 16px}
+  }
 </style>
 </head>
 <body>
@@ -378,6 +403,7 @@
           <button type="button" data-q="知识库里关于路由器登录的默认账号密码是什么？">问知识库</button>
           <button type="button" data-q="总结我上传的文件，列出三个要点">总结上传文件</button>
           <button type="button" data-q="把 RAG 的核心概念整理成一份 md 文件发给我">生成 md 文件</button>
+          <button type="button" data-q="帮我做一份关于企业 RAG 落地的深度调研报告">深度调研</button>
         </div>
       </div>
 
@@ -673,6 +699,7 @@ async function boot(){
   $('uname').textContent = me.user.name || me.user.id;
   $('mask').style.display='none';
   $('app').style.display='flex';
+  if(window.innerWidth <= 820){ $('side').classList.add('hide'); $('unfold').style.display='block'; }
   try{
     tiers = (await (await api('/v1/tiers')).json()).tiers;
     meta  = await (await api('/v1/meta')).json();
@@ -813,15 +840,16 @@ function paint(role, content, tier, meta_, messageId){
   w.appendChild(b);
   if(role==='assistant' && meta_ && meta_.artifacts && meta_.artifacts.length)
     renderArtifacts(w, meta_.artifacts);
+  if(role==='assistant' && meta_) renderSources(w, meta_);
   if(meta_ && meta_.decision){
     const m=document.createElement('div'); m.className='meta';
     const src = meta_.decision.source;
     m.innerHTML = '<span class="tag">'+tierLabel(tier)+'</span>'
-      + '<span class="tag">'+(src==='manual'?'手动指定':src==='session'?'会话偏好':'模型判断')+'</span>'
+      + '<span class="tag">'+srcLabel(src)+'</span>'
       + '<span class="tag">'+(meta_.elapsed_sec||0)+'s</span>'
       + (meta_.search_used? '<span class="tag">检索 '+meta_.search_used+' 次</span>':'')
       + (meta_.tools_used&&meta_.tools_used.length? '<span class="tag">工具: '+meta_.tools_used.join(' / ')+'</span>':'')
-      + (meta_.degradation? '<span class="tag bad">降级: '+meta_.degradation+'</span>':'');
+      + (meta_.degradation? '<span class="tag bad" title="'+esc(meta_.degradation)+'">降级: '+esc(degradationLabel(meta_.degradation))+'</span>':'');
     w.appendChild(m);
   }
   if(role==='assistant' && messageId) addFeedbackUI(w, messageId, content);
@@ -869,6 +897,24 @@ function addFeedbackUI(w, messageId, content){
 function tierLabel(t){
   const x = (tiers||[]).find(y=>y.id===t);
   return x? x.label : (t||'');
+}
+function degradationLabel(code){
+  const m = {
+    llm_unavailable: '模型服务暂不可用',
+    llm_fallback_vendor: '已切换备用模型',
+    rag_no_evidence: '知识库证据不足',
+    rag_no_retrieval: '未触发知识库检索',
+    citation_unverified: '部分引用无法溯源',
+    client_aborted: '已中断',
+    agent_error: '生成失败',
+  };
+  return m[code] || code;
+}
+function srcLabel(src){
+  return src==='manual' ? '手动指定'
+       : src==='session' ? '会话偏好'
+       : src==='intent' ? '自动识别'
+       : '模型判断';
 }
 // 转义 HTML，防止子任务清单 / 用户输入里的 < > & 破坏 DOM 或注入
 function esc(s){
@@ -1015,6 +1061,33 @@ function renderArtifacts(w, list, beforeEl){
   else w.appendChild(box);
 }
 
+function renderSources(w, meta_, beforeEl){
+  const list = (meta_ && (meta_.sources || (meta_.evidence && meta_.evidence.sources))) || [];
+  if(!w || !list.length) return;
+  if(w.querySelector('.sources')) return;
+  const box = document.createElement('details'); box.className='sources';
+  const sum = document.createElement('summary');
+  sum.textContent = '参考来源（' + list.length + '）';
+  box.appendChild(sum);
+  list.forEach((s, i)=>{
+    const row = document.createElement('div'); row.className='srcrow';
+    const head = document.createElement('div'); head.className='srchead';
+    head.textContent = (i+1) + '. ' + (s.title || s.source || '未命名来源');
+    row.appendChild(head);
+    if(s.source && s.title && s.title !== s.source){
+      const sub = document.createElement('div'); sub.className='srcsub';
+      sub.textContent = s.source; row.appendChild(sub);
+    }
+    if(s.snippet){
+      const sn = document.createElement('div'); sn.className='srcsnippet';
+      sn.textContent = s.snippet; row.appendChild(sn);
+    }
+    box.appendChild(row);
+  });
+  if(beforeEl && beforeEl.parentNode === w) w.insertBefore(box, beforeEl);
+  else w.appendChild(box);
+}
+
 /* ---------- 流式输出（打字机）----------
    后端 POST /v1/sessions/{id}/messages/stream 返回 SSE：
        event: start / token / tool / done / error
@@ -1050,7 +1123,7 @@ function paintStream(tier){
 async function streamSend(s, body, tier, signal){
   const h = paintStream(tier);
   const t0 = Date.now();
-  let full = '', done = null, stage = '', streamErr = '';
+  let full = '', done = null, stage = '', streamErr = '', taskEvt = null;
   const update = ()=> statusLine(h, t0, stage || '思考中');
   update();
   const timer = setInterval(update, 500);   // 即使服务端还没推事件，本地计时也在走
@@ -1102,6 +1175,8 @@ async function streamSend(s, body, tier, signal){
           if(d.elapsed != null) statusLine(h, Date.now() - d.elapsed*1000, stage || '处理中');
         }else if(ev==='done'){
           done = d;
+        }else if(ev==='task'){
+          taskEvt = d;
         }else if(ev==='error'){
           streamErr = d.error || '生成出错';
           if(!full) h.st.innerHTML = '<span class="tag bad">'+esc(streamErr)+'</span>';
@@ -1122,6 +1197,12 @@ async function streamSend(s, body, tier, signal){
   }finally{
     clearInterval(timer);
   }
+  if(taskEvt && taskEvt.task){
+    // 服务端把长任务（深度调研）转异步了：移除流式占位，交给轮询 UI（有进度/取消/重试）
+    try{ h.w.remove(); }catch(e){}
+    await trackTask(taskEvt.task);
+    return;
+  }
   if(!done){
     if(!full) h.b.textContent = streamErr ? ('生成失败：'+streamErr) : '流未正常结束';
     if(!streamErr) h.st.innerHTML = '<span class="tag bad">流未正常结束</span>';
@@ -1133,15 +1214,16 @@ async function streamSend(s, body, tier, signal){
   if(finalText){ h.b.classList.add('md'); h.b.innerHTML = renderMarkdown(finalText); }
   const meta_ = done.meta || {};
   renderArtifacts(h.w, done.artifacts || meta_.artifacts || [], h.st);
+  renderSources(h.w, meta_, h.st);
   const src = meta_.decision && meta_.decision.source;
   h.st.innerHTML =
       '<span class="tag">'+tierLabel(done.tier||tier)+'</span>'
-    + '<span class="tag">'+(src==='manual'?'手动指定':src==='session'?'会话偏好':'模型判断')+'</span>'
+    + '<span class="tag">'+srcLabel(src)+'</span>'
     + '<span class="tag">'+((Date.now()-t0)/1000).toFixed(1)+'s</span>'
     + (meta_.search_used? '<span class="tag">检索 '+meta_.search_used+' 次</span>':'')
     + ((done.tools_used&&done.tools_used.length)? '<span class="tag">工具: '+done.tools_used.join(' / ')+'</span>':'')
     + (meta_.cached? '<span class="tag">缓存命中</span>':'')
-    + (meta_.degradation? '<span class="tag bad">降级: '+meta_.degradation+'</span>':'');
+    + (meta_.degradation? '<span class="tag bad" title="'+esc(meta_.degradation)+'">降级: '+esc(degradationLabel(meta_.degradation))+'</span>':'');
   if(streamErr) addRetryUI(h.w, body.content);
   addFeedbackUI(h.w, done.message_id, finalText);
 }
@@ -1339,6 +1421,7 @@ async function trackTask(task){
     const res = d.result || {};
     b.textContent = res.content || '（任务成功但没有返回内容）';
     renderArtifacts(w, res.artifacts || (res.meta && res.meta.artifacts) || [], acts);
+    renderSources(w, res.meta || {}, acts);
     if(res.meta){
       const mt = res.meta;
       m.innerHTML = '<span class="tag">'+res.tier+'</span>'

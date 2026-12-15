@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Dict, Optional
 
@@ -52,8 +53,17 @@ class TierDecision:
                 "label": TIER_META.get(self.tier, {}).get("label", self.tier)}
 
 
+# 用户直接说「做一份深度调研」时的强意图词（只匹配明确要调研/报告的说法，
+# 避免把普通「分析一下」误送进 40~120s 的调研异步任务）。
+_RESEARCH_INTENT = re.compile(
+    r"(深度调研|调研报告|研究报告|行业调研|竞品调研|市场调研|全面调研|"
+    r"(做|写|出).{0,6}(调研|研究报告))"
+)
+
+
 def resolve_tier(requested: Optional[str] = None,
-                 session_preferred: str = AUTO) -> TierDecision:
+                 session_preferred: str = AUTO,
+                 query: str = "") -> TierDecision:
     """
     档位决策：**手动 > 会话偏好 > 默认 auto**
 
@@ -71,5 +81,9 @@ def resolve_tier(requested: Optional[str] = None,
         sp = session_preferred.strip().lower()
         if sp in ALL_TIERS:
             return TierDecision(sp, "session", "沿用本会话的档位偏好")
+
+    # 档位从 UI 收进「高级」后，用自然语言触发完整深度调研（规划 + 4 子智能体 + 异步任务）
+    if query and _RESEARCH_INTENT.search(query):
+        return TierDecision(RESEARCH, "intent", "识别为深度调研需求（自动路由）")
 
     return TierDecision(AUTO, "default", "默认：由模型自己决定是否检索/写文档")

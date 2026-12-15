@@ -100,6 +100,11 @@ async def execute(query: str, history: List[Dict[str, str]], tier: str,
     tools_used: List[str] = []
     artifacts: List[Dict[str, Any]] = []
     error = ""
+    try:
+        from src.capabilities import evidence_probe
+        evidence_probe.begin()
+    except Exception:  # noqa: BLE001
+        pass
 
     # P-2 下半场：编排前置层。只在 research 档触发 —— 深度调研是唯一需要
     # "显式规划拆解"的档位，direct/auto/rag/tool 都不该被强制规划
@@ -293,11 +298,21 @@ def apply_quality_gates(tier: str, tools_used: List[str], content: str,
     # 工具是被模型在 ReAct 循环里调用的，平台拿不到它的返回值，
     # 所以走 ContextVar 探针（协程隔离，多用户并发不串台）把结果带回请求边界。
     try:
-        from src.capabilities import agentic_rag
-        probe = agentic_rag.last_probe()
+        probe = None
+        # 新探针（kb_lookup / kb_search / agentic_rag_query 统一包装层）优先
+        from src.capabilities import evidence_probe
+        probe = evidence_probe.last()
         if probe:
+            evidence_probe.reset()
+        # 兼容旧的 HTTP 通道探针，并保证无论用哪个都要清掉，避免串到下一轮
+        from src.capabilities import agentic_rag
+        legacy = agentic_rag.last_probe()
+        if legacy:
             agentic_rag.reset_probe()
-            meta["evidence"] = {
+        if not probe and legacy:
+            probe = legacy
+        if probe:
+            ev = {
                 "channel": probe.get("channel", ""),
                 "answer_level": probe.get("answer_level", ""),
                 "confidence": probe.get("confidence"),
@@ -306,6 +321,11 @@ def apply_quality_gates(tier: str, tools_used: List[str], content: str,
                 "route": probe.get("route", ""),
                 "elapsed_ms": probe.get("elapsed_ms", 0),
             }
+            srcs = probe.get("sources") or []
+            if srcs:
+                ev["sources"] = srcs
+                meta["sources"] = srcs
+            meta["evidence"] = ev
             # 拒答或零证据：这轮检索实质失败，如实写进 degradation
             # （不改写模型的话，只标注事实 —— 跟 rag_no_retrieval 同一条纪律）
             if probe.get("answer_level") == "refuse" or not probe.get("citations"):

@@ -43,12 +43,23 @@
 - **降噪**：档位/推理强度默认收起，进右下角「高级」按钮；默认 auto + 均衡，模型选择保留。
 - 浏览器实测：Markdown 表格/加粗渲染正确、复制按钮存在、会话重命名/搜索/删除、示例填入、高级展开/收起均通过，无 console error。
 
+### 2026-12-16 · 第三轮：来源卡片 + 调研自动路由 + 线上索引（已修）
+- **线上知识库无证据（doc_count=0）**：api 容器内 MCP 子进程加载 agentic-rag `.env` 得到宿主机路径 `/home/ubuntu/agentic_rag/.index/local_norefine`（容器内不存在）。→ 服务器 `.env` 与仓库 `docker-compose.yml`（api/worker/rag）统一 `LOCAL_INDEX_DIR=/opt/agentic-rag/.index/local_norefine`；修复后 `doc_count=5734`、`kb_lookup("电池安全")` 命中。
+- **来源卡片**：新增 `src/capabilities/evidence_probe.py`（ContextVar 存**可变 dict**——LangGraph/deepagents 子任务拿到 contextvars 快照，`set()` 新值不回流父任务，可变对象引用可共享）；`kb_analyst` 包装检索工具记录 source/title/snippet/score；`executor.execute`/`stream.send_message_stream` 请求边界 `begin()`；`apply_quality_gates` 合并探针写 `meta.sources`+`meta.evidence`，无证据标 `rag_no_evidence`；前端底部折叠「参考来源（N）」卡片。实测 `sources=6`、`evidence.channel=kb_lookup`。
+- **深度调研自然语言自动路由**：`tiers._RESEARCH_INTENT` 命中「深度调研/调研报告/研究报告/行业调研/竞品调研/市场调研/全面调研」→ `TierDecision(RESEARCH, source="intent")`；server/service/stream 透传 query；前端 `srcLabel` 显示「自动识别」，识别 SSE `task` 事件自动转异步任务轮询。
+- **降级文案中文化 + 窄屏响应式**：`degradationLabel`（llm_unavailable→模型服务暂不可用 等）；`@media (max-width:820px)` 侧栏抽屉、启动窄屏默认收起侧栏。
+- **请求边界补漏**：`evidence_probe.begin()` 放在流式与非流式执行入口，避免串请求残留。
+- 测试：`tests/test_evidence_and_routing.py`（3）→ 全量 **254 passed** + 8 脚本自检。
+
 ## 待办（按优先级）
-- [ ] P1 **auto 档 vs research 档**：深度调研的 orchestrator 规划、4 个子智能体、异步任务只在 `research` 档触发；当前档位已收进「高级」，建议给「深度调研」一个自然语言触发/自动识别入口。
 - [ ] P1 **重新生成 / 编辑重问**：目前只有复制与失败重试；重新生成需后端支持（避免重复落用户消息）。
-- [ ] P1 **来源卡片**：知识库回答目前引用只在正文文字里；`meta.evidence/citation_check` 未在 kb_lookup 子智能体路径产出结构化证据，需把子智能体 evidence 契约接回主 meta 并在前端渲染来源卡片。
-- [ ] P1 **生产知识库数据核对**：线上问电池安全返回无证据（本地有华为手册索引），需确认服务器 `/opt/agentic-rag` 的索引数据/文档集是否完整（数据问题非代码）。
 - [ ] P2 **历史数据清洗**：旧消息 `meta.artifacts` 里仍带 `path` 字段（新代码已不返回）；可选一次性清洗。
 - [ ] P2 **同名产物覆盖**：`write_document("report.md")` 直接覆盖旧文件；考虑自动加版本后缀或返回 overwritten 标记。
 - [ ] P2 **管理后台 / 知识库文档管理**：建用户、发 Key、角色、配额、模型配置、知识库文档上传/删除仍只有 API/外部服务；响应式（窄屏/手机）缺失。
 - [ ] P3 **auto 模式简单问题快路径**：`direct` 档的快模型/零工具约束不会自动应用，简单问题延迟偏高（可把 complexity.judge 的 simple 信号用于自动快路径）。
+- [ ] P1 **回答过程可观测性**：目前只有工具名+计时，缺「检索到几条/模型轮次/耗时分解」的轻量阶段摘要（企业用户要知道答案从哪来、慢在哪）。
+- [ ] P1 **知识库证据质量**：来源卡片只展示 title/snippet/score，缺少「命中片段高亮 + 文档可追溯」；kb_lookup 返回 score 需确认归一化口径，避免 0.42/1.0 混排。
+- [ ] P1 **多轮上下文中的证据继承**：追问（「那第二条呢」）时证据探针只记本轮工具调用，需明确是否沿用上一轮 sources。
+- [ ] P2 **调研任务进度与结果交付**：research 异步任务目前只有状态轮询，前端缺进度条、失败原因、结果 md 产物一键下载。
+- [ ] P2 **模型选择与档位联动**：非 DeepSeek 模型隐藏推理强度已做，但模型切换后默认 effort 是否应回落（low）未校验。
+- [ ] P2 **.env.example / 部署文档补 LOCAL_INDEX_DIR 与百炼变量说明**：已补 `.env.example`，`docs/` 部署文档需同步。

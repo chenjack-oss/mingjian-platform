@@ -585,7 +585,7 @@ async def send_message(session_id: str, body: SendMessageIn,
         raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该会话")
 
     try:
-        tier = resolve_tier(body.tier, sess.get("preferred_tier", AUTO)).tier
+        tier = resolve_tier(body.tier, sess.get("preferred_tier", AUTO), query=body.content).tier
     except ValueError as e:
         # 档位名非法要在这一层就拦成 400：以前是丢给 service 去抛，
         # 但异步分支下 service 根本不会被调用，非法档位会变成 500。
@@ -645,7 +645,7 @@ async def stream_message(session_id: str, body: SendMessageIn,
         raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该会话")
 
     try:
-        tier = resolve_tier(body.tier, sess.get("preferred_tier", AUTO)).tier
+        tier = resolve_tier(body.tier, sess.get("preferred_tier", AUTO), query=body.content).tier
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
 
@@ -768,7 +768,7 @@ async def create_task(body: CreateTaskIn, user: Dict = Depends(rate_limit),
     except repo.Forbidden:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该会话")
     try:
-        tier = resolve_tier(body.tier, sess.get("preferred_tier", AUTO)).tier
+        tier = resolve_tier(body.tier, sess.get("preferred_tier", AUTO), query=body.content).tier
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     model = _check_model(body.model)

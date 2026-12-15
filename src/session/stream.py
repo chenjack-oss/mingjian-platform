@@ -108,7 +108,7 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
     sess = repo.get_session(user_id, session_id)
     thread_id = make_thread_id(user_id, session_id)
 
-    decision = resolve_tier(requested_tier, sess.get("preferred_tier", AUTO))
+    decision = resolve_tier(requested_tier, sess.get("preferred_tier", AUTO), query=query)
     tier = decision.tier
     _model = _model_label(tier, model)
 
@@ -164,6 +164,11 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
     tools_used: List[str] = []
     artifacts: List[Dict[str, Any]] = []
     error = ""
+    try:
+        from src.capabilities import evidence_probe
+        evidence_probe.begin()
+    except Exception:  # noqa: BLE001
+        pass
 
     try:
         # 未接入档（如知识库没挂上）在这里就返回，不会去调模型编造

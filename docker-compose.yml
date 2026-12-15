@@ -80,6 +80,10 @@ services:
       # install 后 docker commit 出来的，不是 Dockerfile build 出来的。
       MJ_MCP_RAG_CMD: /usr/local/bin/python|-m|mcp_rag_server
       MJ_MCP_RAG_CWD: /opt/agentic-rag
+      # 🔴 必须显式指定容器内索引路径：agentic-rag 的 .env 里写的是宿主机路径
+      # (/home/ubuntu/agentic_rag/...)，MCP 子进程读 .env 会指向容器内不存在的目录
+      # → doc_count=0、kb_lookup/kb_search 全返回无证据（线上知识库曾因此假死）。
+      LOCAL_INDEX_DIR: /opt/agentic-rag/.index/local_norefine
       # 权重路径：子进程继承父进程 env，config.py 里 os.getenv("BGE_M3_PATH") 直接读到
       BGE_M3_PATH: /opt/models/bge-m3
       # 4 核机器不能让嵌入线程吃满所有核，否则会同机上的 Yuxi 抢 CPU
@@ -163,6 +167,8 @@ services:
       MJ_REDIS_URL: redis://redis:6379/0
       MJ_STORAGE_ROOT: /app/.data/files
       MJ_BUSINESS_DB: /app/.data/business/business.db
+      # worker 里跑异步任务时也可能通过 MCP 调知识库，同样要容器内索引路径
+      LOCAL_INDEX_DIR: /opt/agentic-rag/.index/local_norefine
       # 记忆向量化（2026-11-03）：BGE-M3 独立加载，不依赖 rag 容器
       # （记忆是明辨自己的核心能力，不该绑在「知识库服务」的可用性上）
       BGE_M3_PATH: /opt/models/bge-m3
@@ -221,6 +227,7 @@ services:
       LLM_FALLBACK_MODEL: ${MJ_LLM_FALLBACK_MODEL:-qwen-max}
       BGE_M3_PATH: /opt/models/bge-m3
       OMP_NUM_THREADS: "2"
+      LOCAL_INDEX_DIR: /opt/agentic-rag/.index/local_norefine
       # 关闭观测：镜像里没装 langfuse（可选依赖），总开关关掉最省心
       USE_LANGFUSE: "false"
     volumes:

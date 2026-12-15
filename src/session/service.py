@@ -62,7 +62,7 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
     sess = repo.get_session(user_id, session_id)     # 内含归属校验
     thread_id = make_thread_id(user_id, session_id)
 
-    decision = resolve_tier(requested_tier, sess.get("preferred_tier", AUTO))
+    decision = resolve_tier(requested_tier, sess.get("preferred_tier", AUTO), query=query)
     tier = decision.tier
     _model = _model_label(tier, model)
 
