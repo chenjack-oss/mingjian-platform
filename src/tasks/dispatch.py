@@ -89,7 +89,9 @@ def _apply_stall(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def create(user: Dict[str, Any], session_id: str, query: str,
-                 tier: str, model: str = "") -> Tuple[Dict[str, Any], bool]:
+                 tier: str, model: str = "",
+                 force_new: bool = False,
+                 reuse_user_message: bool = False) -> Tuple[Dict[str, Any], bool]:
     """
     建任务 + 派发。返回 (任务行, 是否复用了已有任务)。
 
@@ -105,9 +107,12 @@ async def create(user: Dict[str, Any], session_id: str, query: str,
     user_id = user["id"]
     dkey = dedupe_key_for(user_id, session_id, tier, query, model)
 
-    existing = repo.find_reusable_task(user_id, dkey, settings.task_dedupe_window)
-    if existing is not None:
-        return _apply_stall(existing), True
+    # 重新生成/编辑重问必须真的重跑：如果沿用幂等复用，会拿到旧任务的结果
+    # （它的 message_id 甚至已经被删掉了），按钮就白点了。
+    if not force_new:
+        existing = repo.find_reusable_task(user_id, dkey, settings.task_dedupe_window)
+        if existing is not None:
+            return _apply_stall(existing), True
 
     row = repo.create_task(user_id, session_id, tier, query, dkey, model=model)
 
@@ -117,7 +122,8 @@ async def create(user: Dict[str, Any], session_id: str, query: str,
         try:
             # 见 _run_off_loop 的注释：125s 的长任务不能占死事件循环
             result = await _run_off_loop(
-                lambda: _arun(user_id, session_id, query, tier, model))
+                lambda: _arun(user_id, session_id, query, tier, model,
+                              reuse_user_message=reuse_user_message))
         except PlanInterrupted as pi:
             # S2：规划确认中断（eager 路径）。标 interrupted 而非 failure，
             # 等人工通过 POST /v1/tasks/{id}/resume 确认后续跑。
@@ -132,7 +138,8 @@ async def create(user: Dict[str, Any], session_id: str, query: str,
         return _apply_stall(repo.get_task(row["id"])), False
 
     from src.tasks.jobs import run_message
-    async_result = run_message.delay(row["id"], user_id, session_id, query, tier, model)
+    async_result = run_message.delay(row["id"], user_id, session_id, query, tier, model,
+                                     reuse_user_message)
     repo.update_task(row["id"], celery_id=getattr(async_result, "id", "") or "")
     return _apply_stall(repo.get_task(row["id"])), False
 

@@ -446,7 +446,8 @@ class UpdateSessionIn(BaseModel):
 
 
 class SendMessageIn(BaseModel):
-    content: str = Field(..., min_length=1, max_length=20000)
+    # 普通发送必填；重新生成时可省略（沿用已存储的 user 消息正文）
+    content: Optional[str] = Field(None, max_length=20000)
     tier: Optional[str] = None      # 手动覆盖；不传则走自动
     # 推理强度（DeepSeek effort）：low / high / max。留空 = 模型默认（high）。
     effort: Optional[str] = None
@@ -455,8 +456,87 @@ class SendMessageIn(BaseModel):
     # 显式异步。字段名用 run_async（async 是 Python 关键字），
     # 但对外接受 "async" —— 前端/文档里写 async 更符合直觉。
     run_async: bool = Field(False, alias="async")
+    # 重新生成：对指定 user 消息重新作答（不重复落 user 消息，旧回答被替换）
+    regenerate_of: Optional[int] = None
+    # 编辑重问：把指定 user 消息改为 content 后重新作答（旧回答及后续轮次被截断）
+    edit_of: Optional[int] = None
 
     model_config = {"populate_by_name": True}
+
+
+def _prepare_message_request(user: Dict, session_id: str, body: SendMessageIn):
+    """校验会话归属 → 解析实际提问（普通/重新生成/编辑重问）→ 校验档位模型 → 落库变更。
+
+    顺序很重要：档位/effort/model 校验必须在删除旧消息之前完成，
+    否则一个非法档位名会把用户的历史回答删掉再返回 400。
+    返回 (sess, tier, query, effort, model, replay_message_id)。
+    replay_message_id 为 None 表示普通发送；否则表示复用该 user 消息（不重复落库）。
+    """
+    try:
+        sess = repo.get_session(user["id"], session_id)
+    except repo.NotFound:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
+    except repo.Forbidden:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该会话")
+
+    if body.regenerate_of is not None and body.edit_of is not None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            "regenerate_of 与 edit_of 不能同时指定")
+
+    replay_id: Optional[int] = None
+    edit_content: Optional[str] = None
+    if body.regenerate_of is not None or body.edit_of is not None:
+        is_edit = body.edit_of is not None
+        replay_id = int(body.edit_of if is_edit else body.regenerate_of)
+        try:
+            msg = repo.get_message(user["id"], replay_id)
+        except repo.NotFound:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "消息不存在")
+        except repo.Forbidden:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "无权操作该消息")
+        if msg["session_id"] != session_id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "消息不存在")
+        if msg["role"] != "user":
+            raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                                "只能对用户消息重新生成或编辑重问")
+        if is_edit:
+            query = (body.content or "").strip()
+            if not query:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                                    "编辑重问需要提供新的 content")
+            edit_content = query
+        else:
+            query = (msg.get("content") or "").strip()
+            if not query:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, "原消息内容为空，无法重新生成")
+    else:
+        query = (body.content or "").strip()
+        if not query:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "content 不能为空")
+
+    try:
+        tier = resolve_tier(body.tier, sess.get("preferred_tier", AUTO), query=query).tier
+    except ValueError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+
+    effort = body.effort or ""
+    if effort and effort not in ("low", "high", "max"):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            "effort 必须是 low / high / max 之一")
+    model = _check_model(body.model)
+
+    # 校验全部通过后才做破坏性变更（编辑正文 + 截断旧回答/后续轮次）
+    if replay_id is not None:
+        try:
+            if edit_content is not None:
+                repo.update_message_content(user["id"], replay_id, edit_content)
+            repo.delete_messages_after(user["id"], session_id, replay_id)
+        except (repo.NotFound, repo.Forbidden) as e:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "消息不存在") from e
+        except ValueError as e:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
+
+    return sess, tier, query, effort, model, replay_id
 
 
 class FeedbackIn(BaseModel):
@@ -585,25 +665,8 @@ async def remove_session(session_id: str, user: Dict = Depends(auth.current_user
 async def send_message(session_id: str, body: SendMessageIn,
                        user: Dict = Depends(rate_limit),
                        _quota: Dict = Depends(check_quota)):
-    try:
-        sess = repo.get_session(user["id"], session_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该会话")
-
-    try:
-        tier = resolve_tier(body.tier, sess.get("preferred_tier", AUTO), query=body.content).tier
-    except ValueError as e:
-        # 档位名非法要在这一层就拦成 400：以前是丢给 service 去抛，
-        # 但异步分支下 service 根本不会被调用，非法档位会变成 500。
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
-
-    effort = body.effort or ""
-    if effort and effort not in ("low", "high", "max"):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                            "effort 必须是 low / high / max 之一")
-    model = _check_model(body.model)
+    sess, tier, query, effort, model, replay_id = _prepare_message_request(
+        user, session_id, body)
 
     # 何时自动转异步：research 档实测 125 秒，远超网关与浏览器超时，同步必死。
     # 手动 async=true 则任何档都能转。
@@ -613,11 +676,20 @@ async def send_message(session_id: str, body: SendMessageIn,
         # 报 ValueError: 'coroutine' object is not iterable，接口 500。
         # （这个 bug 只在"发消息走异步"这条路径上出现 —— /v1/tasks 那条路径当时写了 await 所以没暴露，
         #   说明**每条分支都要有自己的测试**，靠一条路径通过不能推断另一条也对。）
-        return await _dispatch_async(user, session_id, body.content, tier, model)
+        if replay_id is not None:
+            return await _dispatch_async(user, session_id, query, tier, model,
+                                         reuse_user_message=True, force_new=True)
+        return await _dispatch_async(user, session_id, query, tier, model)
 
     try:
-        res = await service.send_message(user, session_id, body.content, body.tier,
-                                         effort, model)
+        if replay_id is not None:
+            res = await service.send_message(user, session_id, query, body.tier,
+                                             effort, model,
+                                             reuse_user_message=True,
+                                             user_message_id=replay_id)
+        else:
+            res = await service.send_message(user, session_id, query, body.tier,
+                                             effort, model)
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     res["thread_id"] = make_thread_id(user["id"], session_id)
@@ -645,23 +717,8 @@ async def stream_message(session_id: str, body: SendMessageIn,
                                  打字机直接退化成"等半天然后整段出现"
         Cache-Control: no-cache
     """
-    try:
-        sess = repo.get_session(user["id"], session_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该会话")
-
-    try:
-        tier = resolve_tier(body.tier, sess.get("preferred_tier", AUTO), query=body.content).tier
-    except ValueError as e:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
-
-    effort = body.effort or ""
-    if effort and effort not in ("low", "high", "max"):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                            "effort 必须是 low / high / max 之一")
-    model = _check_model(body.model)
+    sess, tier, query, effort, model, replay_id = _prepare_message_request(
+        user, session_id, body)
 
     # 🔴 流式接口的 research 异步分流（与非流式 send_message 对齐）。
     # research 档实测 125s，且它的"慢"是方法论的慢（拆解→多步检索→交叉验证），
@@ -670,7 +727,11 @@ async def stream_message(session_id: str, body: SendMessageIn,
     want_async = body.run_async or (tier == RESEARCH and settings.async_auto_research)
     if want_async:
         import json as _json
-        resp = await _dispatch_async(user, session_id, body.content, tier, model)
+        if replay_id is not None:
+            resp = await _dispatch_async(user, session_id, query, tier, model,
+                                         reuse_user_message=True, force_new=True)
+        else:
+            resp = await _dispatch_async(user, session_id, query, tier, model)
         payload = _json.loads(resp.body.decode("utf-8"))
         async def _task_stream():
             yield ("event: task\n"
@@ -685,9 +746,14 @@ async def stream_message(session_id: str, body: SendMessageIn,
     async def _gen():
         import json
         try:
-            async for ev in stream.send_message_stream(user, session_id,
-                                                       body.content, body.tier,
-                                                       effort, model):
+            if replay_id is not None:
+                agen = stream.send_message_stream(
+                    user, session_id, query, body.tier, effort, model,
+                    reuse_user_message=True, user_message_id=replay_id)
+            else:
+                agen = stream.send_message_stream(
+                    user, session_id, query, body.tier, effort, model)
+            async for ev in agen:
                 ev["thread_id"] = make_thread_id(user["id"], session_id)
                 yield f"event: {ev.get('type', 'message')}\n" \
                       f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
@@ -740,7 +806,9 @@ class CreateTaskIn(BaseModel):
 
 
 async def _dispatch_async(user: Dict, session_id: str, content: str, tier: str,
-                          model: str = ""):
+                          model: str = "",
+                          reuse_user_message: bool = False,
+                          force_new: bool = False):
     """
     建任务并派发。
 
@@ -749,7 +817,9 @@ async def _dispatch_async(user: Dict, session_id: str, content: str, tier: str,
       - 200：eager 模式下任务已内联跑完，直接带结果返回（行为等价，只是没跨进程）
     两种都返回同一个 task 结构，客户端用 status 字段判断即可，不用区分模式。
     """
-    row, reused = await tasks.create(user, session_id, content, tier, model=model)
+    row, reused = await tasks.create(user, session_id, content, tier, model=model,
+                                     force_new=force_new,
+                                     reuse_user_message=reuse_user_message)
     payload = {
         "async": True,
         "reused": reused,          # True = 命中幂等键，复用了已有任务

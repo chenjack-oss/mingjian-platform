@@ -57,7 +57,16 @@ def _cacheable(tier: str) -> bool:
 
 async def send_message(user: Dict[str, Any], session_id: str, query: str,
                        requested_tier: Optional[str] = None,
-                       effort: str = "", model: str = "") -> Dict[str, Any]:
+                       effort: str = "", model: str = "",
+                       reuse_user_message: bool = False,
+                       user_message_id: Optional[int] = None) -> Dict[str, Any]:
+    """发送一轮消息。
+
+    reuse_user_message=True 用于「重新生成 / 编辑重问」：user 消息已经存在
+    （重新生成）或已由调用方更新为编辑后的内容，这里绝不能再 add 一条，
+    否则会话里会出现两条重复提问；历史仍取 recent_turns（含该条 user 消息），
+    与普通发送的上下文口径保持一致。
+    """
     user_id = user["id"]
     sess = repo.get_session(user_id, session_id)     # 内含归属校验
     thread_id = make_thread_id(user_id, session_id)
@@ -67,7 +76,10 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
     _model = _model_label(tier, model)
 
     # 先落用户消息：即使后面模型挂了，用户输入也不会丢
-    repo.add_message(session_id, user_id, "user", query, tier=tier)
+    if reuse_user_message:
+        user_msg_id = int(user_message_id or 0)
+    else:
+        user_msg_id = repo.add_message(session_id, user_id, "user", query, tier=tier)
 
     # 检索用量的"起读数"：本轮结束时用 终值-起读数 得出真实消耗。
     # 不能等 ctx.reset() 之后再读 —— 那时 context.budget_key() 已是 None，
@@ -92,15 +104,18 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
         output={"tier": tier, "reason": decision.reason})
 
     # ---- 缓存读 ----
+    # 重新生成/编辑重问要绕过缓存读：用户点「重新生成」就是想拿个新答案，
+    # 直接命中旧缓存等于按钮白点（写缓存仍允许，更新为新答案）。
     ck = ""
-    if _cacheable(tier):
+    if _cacheable(tier) and not reuse_user_message:
         # 自包含的提问才敢不带上文（见 redis_client.needs_context 里的实测说明）；
         # 否则必须带上文摘要 —— 宁可不命中，也不能把上一轮的答案错喂出来。
         digest = "" if not needs_context(query) else history_digest(history)
         ck = cache_key(tier, _model, query, digest, user_id=user_id)
         hit = cache_get(ck)
         if isinstance(hit, dict) and hit.get("content"):
-            out = _finish_cached(user_id, session_id, query, tier, decision, hit)
+            out = _finish_cached(user_id, session_id, query, tier, decision, hit,
+                                 user_message_id=user_msg_id)
             tr.span("cache.hit", metadata={"key": ck}).end(output="命中")
             tracing.end_trace(tr, output=out["content"],
                               metadata={"cached": True, "tier": tier, "elapsed_sec": 0.0})
@@ -217,6 +232,7 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
     return {
         "session_id": session_id,
         "message_id": msg_id,
+        "user_message_id": user_msg_id,
         "tier": tier,
         "decision": decision.to_dict(),
         "content": content,
@@ -229,7 +245,8 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
 
 
 def _finish_cached(user_id: str, session_id: str, query: str, tier: str,
-                   decision, hit: Dict[str, Any]) -> Dict[str, Any]:
+                   decision, hit: Dict[str, Any],
+                   user_message_id: int = 0) -> Dict[str, Any]:
     """
     缓存命中路径。
 
@@ -260,6 +277,7 @@ def _finish_cached(user_id: str, session_id: str, query: str, tier: str,
         "elapsed_sec": 0.0,
         "thread_id": make_thread_id(user_id, session_id),
         "cached": True,
+        "user_message_id": user_message_id,
     }
 
 

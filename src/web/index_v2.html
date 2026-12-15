@@ -553,7 +553,7 @@ function nearBottom(){
 function scrollIfStick(stick){
   if(stick) $('log').scrollTop = $('log').scrollHeight;
 }
-function addRetryUI(w, query){
+function addRetryUI(w, query, replay){
   if(!w || w.querySelector('.fb-retry')) return;
   const row = document.createElement('div'); row.className='fb';
   const btn = document.createElement('button');
@@ -562,7 +562,7 @@ function addRetryUI(w, query){
     if(sending) return;
     try{ w.remove(); }catch(e){}
     enterChatView();
-    send(query);
+    send(query, replay || undefined);
   };
   row.appendChild(btn); w.appendChild(row);
 }
@@ -827,6 +827,9 @@ function activeInput(){
 function paint(role, content, tier, meta_, messageId){
   const w = document.createElement('div');
   w.className = 'msg' + (role==='user'?' me':(role==='system'?' sys':''));
+  if(messageId) w.dataset.mid = String(messageId);
+  if(role==='user') w.dataset.content = content || '';
+  if(role==='assistant' && tier) w.dataset.tier = tier;
   if(role!=='system'){
     const who = document.createElement('div'); who.className='who';
     who.textContent = role==='user' ? '我' : ('明辨' + (tier? ' · '+tierLabel(tier) : ''));
@@ -850,9 +853,61 @@ function paint(role, content, tier, meta_, messageId){
       + (meta_.degradation? '<span class="tag bad" title="'+esc(meta_.degradation)+'">降级: '+esc(degradationLabel(meta_.degradation))+'</span>':'');
     w.appendChild(m);
   }
-  if(role==='assistant' && messageId) addFeedbackUI(w, messageId, content);
   $('log').appendChild(w);
+  if(role==='user' && messageId) attachUserActions(w, messageId, content);
+  if(role==='assistant' && messageId) addFeedbackUI(w, messageId, content);
   $('log').scrollTop = $('log').scrollHeight;
+  return w;
+}
+/* 用户消息操作：编辑重问（后端用 edit_of 更新该条 user 消息并截断后续轮次） */
+function attachUserActions(w, messageId, content){
+  if(!w || !messageId || w.querySelector('.fb')) return;
+  const box = document.createElement('div'); box.className='fb';
+  const ed = document.createElement('button');
+  ed.className='fb-btn'; ed.type='button'; ed.textContent='编辑';
+  ed.onclick = ()=>{
+    if(sending || w.querySelector('.editbox')) return;
+    const b = w.querySelector('.bubble'); if(!b) return;
+    const cur = w.dataset.content || content || '';
+    b.style.display = 'none';
+    const wrap = document.createElement('div'); wrap.className = 'editbox';
+    const ta = document.createElement('textarea');
+    ta.value = cur;
+    ta.style.cssText = 'width:100%;min-height:72px;border:1px solid var(--line);border-radius:8px;'
+      + 'padding:8px;font:inherit;resize:vertical;background:#fff;color:var(--text)';
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:8px;margin-top:6px';
+    const save = document.createElement('button');
+    save.className='fb-btn fb-retry'; save.type='button'; save.textContent='保存并重问';
+    const cancel = document.createElement('button');
+    cancel.className='fb-btn'; cancel.type='button'; cancel.textContent='取消';
+    cancel.onclick = ()=>{ wrap.remove(); b.style.display=''; };
+    save.onclick = ()=>{
+      if(sending) return;
+      const nv = ta.value.trim();
+      if(!nv){ ta.focus(); return; }
+      // 后端会删除该 user 消息之后的全部消息，前端同步清掉后续气泡
+      let n = w.nextElementSibling;
+      while(n){ const nx = n.nextElementSibling; n.remove(); n = nx; }
+      w.dataset.content = nv;
+      b.textContent = nv; b.style.display = '';
+      wrap.remove();
+      send(nv, {mid: messageId, edit: true});
+    };
+    row.appendChild(save); row.appendChild(cancel);
+    wrap.appendChild(ta); wrap.appendChild(row);
+    w.appendChild(wrap);
+    ta.focus();
+  };
+  box.appendChild(ed);
+  w.appendChild(box);
+}
+/* 流式首事件才拿到 user 消息 id：补写到对应 user 气泡，供编辑/重新生成定位 */
+function setUserMessage(w, mid, content, tier){
+  if(!w || !mid) return;
+  w.dataset.mid = String(mid);
+  if(content !== undefined) w.dataset.content = content || '';
+  attachUserActions(w, String(mid), content || w.dataset.content || '');
 }
 /* 在线反馈：对 assistant 消息点 👍/👎 → POST /v1/messages/{id}/feedback（幂等 upsert） */
 function addFeedbackUI(w, messageId, content){
@@ -871,6 +926,11 @@ function addFeedbackUI(w, messageId, content){
     }catch(e){ cp.textContent='复制失败'; setTimeout(()=>cp.textContent='复制', 1200); }
   };
   box.appendChild(cp);
+  // 重新生成：对该回答对应的上一条 user 消息重跑（不重复落用户消息）
+  const rg = document.createElement('button');
+  rg.className='fb-btn'; rg.type='button'; rg.textContent='重新生成';
+  rg.onclick = ()=>regenerateFrom(w);
+  box.appendChild(rg);
   const mk = (rating, label) => {
     const btn = document.createElement('button');
     btn.className='fb-btn'; btn.type='button'; btn.textContent=label;
@@ -891,6 +951,21 @@ function addFeedbackUI(w, messageId, content){
   box.appendChild(mk(1,'👍 有用'));
   box.appendChild(mk(-1,'👎 没用'));
   w.appendChild(box);
+}
+/* 重新生成：复用上一条 user 消息，清掉旧回答及其后的轮次后重跑 */
+function regenerateFrom(w){
+  if(sending || !w) return;
+  const prev = w.previousElementSibling;
+  if(!prev || !prev.classList.contains('me')) return;
+  const mid = prev.dataset.mid;
+  if(!mid) return;
+  if(w.nextElementSibling && !confirm('重新生成会删除该问题之后的对话，继续？')) return;
+  const q = prev.dataset.content || '';
+  if(!q) return;
+  const keepTier = w.dataset.tier || '';
+  let n = prev.nextElementSibling;
+  while(n){ const nx = n.nextElementSibling; n.remove(); n = nx; }
+  send(q, {mid: mid, edit: false, tier: keepTier});
 }
 function tierLabel(t){
   const x = (tiers||[]).find(y=>y.id===t);
@@ -1118,8 +1193,12 @@ function paintStream(tier){
   return {w, b, st};
 }
 
-async function streamSend(s, body, tier, signal){
+async function streamSend(s, body, tier, signal, userW){
   const h = paintStream(tier);
+  const prevUser = userW || ((h.w.previousElementSibling && h.w.previousElementSibling.classList.contains('me'))
+                             ? h.w.previousElementSibling : null);
+  const replay = body.edit_of ? {mid: body.edit_of, edit: true, tier: tier}
+               : (body.regenerate_of ? {mid: body.regenerate_of, edit: false, tier: tier} : null);
   const t0 = Date.now();
   let full = '', done = null, stage = '', streamErr = '', taskEvt = null;
   const update = ()=> statusLine(h, t0, stage || '思考中');
@@ -1143,7 +1222,7 @@ async function streamSend(s, body, tier, signal){
         try{ const d = await r.json(); msg = d.detail || msg; }catch(e){}
         h.b.textContent = '请求失败：'+msg;
         h.st.innerHTML = '<span class="tag bad">'+r.status+'</span>';
-        addRetryUI(h.w, body.content);
+        addRetryUI(h.w, body.content, replay);
       }
       return;
     }
@@ -1161,7 +1240,9 @@ async function streamSend(s, body, tier, signal){
         if(ln.startsWith('event: ')){ ev = ln.slice(7); continue; }
         if(!ln.startsWith('data: ') || !ev) continue;
         let d; try{ d = JSON.parse(ln.slice(6)); }catch(e){ ev=null; continue; }
-        if(ev==='token'){
+        if(ev==='start'){
+          if(d.user_message_id) setUserMessage(prevUser, d.user_message_id, body.content, d.tier);
+        }else if(ev==='token'){
           const stick = nearBottom();
           full += d.text || '';
           h.b.textContent = full;
@@ -1190,7 +1271,7 @@ async function streamSend(s, body, tier, signal){
     }
     h.b.textContent = full || ('网络错误：'+e);
     h.st.innerHTML = '<span class="tag bad">连接中断</span>';
-    addRetryUI(h.w, body.content);
+    addRetryUI(h.w, body.content, replay);
     return;
   }finally{
     clearInterval(timer);
@@ -1198,13 +1279,13 @@ async function streamSend(s, body, tier, signal){
   if(taskEvt && taskEvt.task){
     // 服务端把长任务（深度调研）转异步了：移除流式占位，交给轮询 UI（有进度/取消/重试）
     try{ h.w.remove(); }catch(e){}
-    await trackTask(taskEvt.task);
+    await trackTask(taskEvt.task, prevUser, body.content);
     return;
   }
   if(!done){
     if(!full) h.b.textContent = streamErr ? ('生成失败：'+streamErr) : '流未正常结束';
     if(!streamErr) h.st.innerHTML = '<span class="tag bad">流未正常结束</span>';
-    addRetryUI(h.w, body.content);
+    addRetryUI(h.w, body.content, replay);
     return;
   }
   if(!full) h.b.textContent = done.content || '';
@@ -1222,7 +1303,9 @@ async function streamSend(s, body, tier, signal){
     + ((done.tools_used&&done.tools_used.length)? '<span class="tag">工具: '+done.tools_used.join(' / ')+'</span>':'')
     + (meta_.cached? '<span class="tag">缓存命中</span>':'')
     + (meta_.degradation? '<span class="tag bad" title="'+esc(meta_.degradation)+'">降级: '+esc(degradationLabel(meta_.degradation))+'</span>':'');
-  if(streamErr) addRetryUI(h.w, body.content);
+  if(done.user_message_id) setUserMessage(prevUser, done.user_message_id, body.content, done.tier);
+  if(done.tier) h.w.dataset.tier = done.tier;
+  if(streamErr) addRetryUI(h.w, body.content, replay);
   addFeedbackUI(h.w, done.message_id, finalText);
 }
 
@@ -1237,31 +1320,43 @@ async function ensureSession(){
   return sid;
 }
 
-async function send(text){
+async function send(text, replay){
   if(sending) return;                       // 防重入：回答中按 Enter 不会再发一条
   const input = activeInput();
   const v = (text!==undefined? text : input.value).trim();
   if(!v) return;
-  input.value='';
+  if(!replay) input.value='';
   sending = true;
-  canStop = curTier !== 'research';   // 流式才可停止；research 走异步任务有独立取消
+  const tier = (replay && replay.tier) ? replay.tier : curTier;
+  canStop = tier !== 'research';   // 流式才可停止；research 走异步任务有独立取消
   setBusy(true);
   enterChatView();
-  if(!sid) $('title').textContent = v.slice(0,20) || '新对话';
-  paint('user', v, '', null);
+  let userW = null;
+  if(!replay){
+    if(!sid) $('title').textContent = v.slice(0,20) || '新对话';
+    userW = paint('user', v, '', null);
+  }else{
+    // 重新生成/编辑重问复用已有 user 气泡（编辑时已就地更新文本）
+    const us = $('log').querySelectorAll('.msg.me');
+    userW = us.length ? us[us.length-1] : null;
+  }
   curAbort = new AbortController();
   try{
     const s = await ensureSession();
     if(!s){ paint('assistant','会话创建失败，请重试','',null); return; }
-    const tier = curTier, effort = curEffort;
+    const effort = curEffort;
     const body = {content:v};
+    if(replay){
+      if(replay.edit) body.edit_of = Number(replay.mid);
+      else body.regenerate_of = Number(replay.mid);
+    }
     if(tier !== 'auto') body.tier = tier;
     if(effort) body.effort = effort;
     if(curModel && curModel !== 'auto') body.model = curModel;
     try{
       if(tier !== 'research'){
         canStop = true;
-        await streamSend(s, body, tier, curAbort.signal);
+        await streamSend(s, body, tier, curAbort.signal, userW);
       }else{
         const r = await api('/v1/sessions/'+s+'/messages',
                             {method:'POST', body:JSON.stringify(body), signal:curAbort.signal});
@@ -1275,14 +1370,16 @@ async function send(text){
             paint('assistant','请求失败：'+(d.detail||r.status),'',null);
           }
         }else if(d.task && d.result){
+          if(userW && d.result.user_message_id) setUserMessage(userW, d.result.user_message_id, v, d.result.tier);
           paint('assistant', d.result.content, d.result.tier, d.result.meta, d.result.message_id);
         }else if(d.task){
-          await trackTask(d.task);
+          await trackTask(d.task, userW, v);
         }else{
+          if(userW && d.user_message_id) setUserMessage(userW, d.user_message_id, v, d.tier);
           paint('assistant', d.content, d.tier, d.meta, d.message_id);
         }
       }
-      $('title').textContent = v.slice(0,20) || '新对话';
+      if(!replay) $('title').textContent = v.slice(0,20) || '新对话';
       refreshList();
     }catch(e){
       if(e && e.name === 'AbortError') paint('system','已停止请求','',null);
@@ -1315,7 +1412,7 @@ function statusText(st, sec){
   }
 }
 
-async function trackTask(task){
+async function trackTask(task, userW, userText){
   const tid = task.id, t0 = Date.now();
   let cur = task.status;
 
@@ -1417,6 +1514,7 @@ async function trackTask(task){
   if(cur === 'success'){
     const d = (await (await api('/v1/tasks/'+tid)).json()).task;
     const res = d.result || {};
+    if(userW && res.user_message_id) setUserMessage(userW, res.user_message_id, userText, res.tier);
     // 调研报告/任务结果是 Markdown（标题、列表、链接），必须走安全渲染，
     // 否则用户看到的是一堆 # 和 ** 原文（与普通消息的阅读体验不一致）。
     b.className = 'bubble md';

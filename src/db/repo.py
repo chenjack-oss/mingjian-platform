@@ -216,6 +216,37 @@ def list_messages(user_id: str, session_id: str, limit: int = 200) -> List[Dict[
     return rows[-limit:] if limit else rows
 
 
+def update_message_content(user_id: str, message_id: int, content: str) -> Dict[str, Any]:
+    """编辑重问：只允许改本人某条 user 消息的正文（assistant 消息不可改写）。"""
+    msg = get_message(user_id, message_id)
+    if msg["role"] != "user":
+        raise ValueError("只能编辑用户消息")
+    db.execute(messages.update().where(messages.c.id == message_id)
+               .values(content=content or ""))
+    return get_message(user_id, message_id)
+
+
+def delete_messages_after(user_id: str, session_id: str, message_id: int) -> int:
+    """删除会话里 id 大于 message_id 的消息（重新生成 / 编辑重问前清掉旧回答及后续轮次）。
+
+    返回删除的消息条数。连带清理这些消息上的 feedback：Postgres 有外键约束，
+    不先删子表会直接报 FK violation；SQLite 也不该留孤儿反馈。
+    """
+    msg = get_message(user_id, message_id)
+    if msg["session_id"] != session_id:
+        raise NotFound(f"消息不存在: {message_id}")
+    rows = db.fetch_all(
+        messages.select().where(messages.c.session_id == session_id,
+                               messages.c.id > message_id))
+    ids = [r["id"] for r in rows]
+    if not ids:
+        return 0
+    db.execute(feedback.delete().where(feedback.c.message_id.in_(ids)))
+    db.execute(messages.delete().where(messages.c.session_id == session_id,
+                                       messages.c.id > message_id))
+    return len(ids)
+
+
 # ---------------------------------------------------------------------------
 # 反馈（在线闭环 P0）：用户对 assistant 消息的 +1/-1 评价
 # ---------------------------------------------------------------------------

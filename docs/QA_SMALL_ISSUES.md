@@ -4,6 +4,18 @@
 
 ## 已修复
 
+### 2026-12-16 · 第六轮：重新生成 / 编辑重问（已修）
+- **后端**：`POST /v1/sessions/{sid}/messages`（及 `/stream`）的请求体新增 `regenerate_of` / `edit_of`（对应用户消息 id）：
+  - 重新生成：复用原 user 消息（不再 `add_message`，避免重复提问），删除该消息之后的旧回答与后续轮次，绕过语义缓存读（否则直接回放旧答案）；
+  - 编辑重问：先 `update_message_content` 更新原 user 消息正文，再截断后续消息；
+  - 校验顺序：档位/effort/model 校验全部通过后才做破坏性删除（非法参数不会误删历史）；
+  - `repo.delete_messages_after` 连带删除这些消息上的 feedback（Postgres 有外键约束，不先删子表会 FK violation）；
+  - 响应/流事件补 `user_message_id`（start/done），供前端绑定用户气泡；
+  - 异步任务路径（research eager/Celery）透传 `reuse_user_message` 且 `force_new=True` 跳过幂等复用（否则会拿到旧任务结果/已删除的 message_id）。
+- **前端**：用户消息加「编辑」（就地 textarea → 保存并重问，清掉后续气泡）；助手消息操作区加「重新生成」（清掉旧回答及后续轮次，按原档位重跑）；失败重试保留当前 replay 模式；`paint` 记录 `data-mid/data-content/data-tier`。
+- 测试：`tests/test_replay_messages.py` 7 条（repo 清理 feedback / 重生成不重复 / 编辑截断 / 非法参数不删历史 / ACL 与角色校验 / 流式 user_message_id / 异步透传）→ 全量 **270 passed** + 8 脚本自检。
+- 浏览器实测（Edge headless + flash）：首次提问 1 问 1 答且用户气泡带「编辑」、助手带「重新生成」；点重新生成后仍 1 问 1 答；编辑为「2+2 等于几」后原气泡文本更新、回答「2+2等于4」、消息数仍 2；刷新后历史持久化且按钮仍在；无 console error。
+
 ### 2026-12-16 · auto 模式要 md 文件却只回 Markdown 文本（已修，含 4 个叠加根因）
 1. **提示词与工具描述缺触发词**：`BASE_SYSTEM_PROMPT` / `TIER_GUIDANCE["auto"]` / `write_document` docstring 只写「写报告/整理成文档」，没把「给我 md 文件 / 导出 md / 下载」列为强制调用，模型会在聊天里贴 Markdown 交差。
    → 补「文件交付（硬性）」规则，并明确区分「md 文件」与「md 格式回答」；写完只回文件名+摘要。
@@ -65,7 +77,6 @@
 - 浏览器实测：知识库页显示「已接入 · 文档条数 5734 · local · local_norefine · 维度 1024 · 重排开 · 路由开 · MCP ✅」；个人空间显示真实账户与默认设置；任务结果渲染 `md` 类、无裸 `**`、带反馈按钮；无 console error。新增 `tests/test_kb_status.py` 3 条，全量 **263 passed**。
 
 ## 待办（按优先级）
-- [ ] P1 **重新生成 / 编辑重问**：目前只有复制与失败重试；重新生成需后端支持（避免重复落用户消息）。
 - [ ] P2 **历史数据清洗**：旧消息 `meta.artifacts` 里仍带 `path` 字段（新代码已不返回）；可选一次性清洗。
 - [ ] P2 **同名产物覆盖**：`write_document("report.md")` 直接覆盖旧文件；考虑自动加版本后缀或返回 overwritten 标记。
 - [ ] P2 **管理后台 / 知识库文档管理**：建用户、发 Key、角色、配额、模型配置、知识库文档上传/删除仍只有 API/外部服务；响应式（窄屏/手机）缺失。
@@ -79,3 +90,4 @@
 - [ ] P1 **预检索阈值与多语言/短追问**：短追问（「那第二条呢」）dense 分数低不会预检索，需决定是否沿用上一轮证据；阈值 0.60 需在更多问句上回归。
 - [ ] P2 **预检索命中但仍调 kb-analyst 的浪费**：实测已按引导语不调，但需监控 `tools_used` 里是否出现 kb_prefetch + task 同时存在的浪费（可作为后续指标）。
 - [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。
+- [ ] P2 **本轮提问在上下文里重复**：`service`/`stream` 先 `add_message(user)` 再 `recent_turns`（已含本轮 user 消息），`core.run_agent` 末尾又追加一次 `query`，模型看到的问题出现两遍；需确认后改为 history 排除最后一条或去重（改动前先补测试）。

@@ -102,7 +102,9 @@ async def _agent_events_with_progress(query: str, history: List[Dict[str, str]],
 
 async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
                               requested_tier: Optional[str] = None,
-                              effort: str = "", model: str = ""
+                              effort: str = "", model: str = "",
+                              reuse_user_message: bool = False,
+                              user_message_id: Optional[int] = None
                               ) -> AsyncIterator[Dict[str, Any]]:
     user_id = user["id"]
     sess = repo.get_session(user_id, session_id)
@@ -112,13 +114,18 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
     tier = decision.tier
     _model = _model_label(tier, model)
 
-    repo.add_message(session_id, user_id, "user", query, tier=tier)
+    # 重新生成 / 编辑重问：user 消息已存在，不能再落一条重复提问
+    if reuse_user_message:
+        user_msg_id = int(user_message_id or 0)
+    else:
+        user_msg_id = repo.add_message(session_id, user_id, "user", query, tier=tier)
     search_before = search.usage(user_id)
     history = repo.recent_turns(user_id, session_id,
                                 settings.context_turns, settings.context_msg_chars)
 
     yield {"type": "start", "tier": tier, "decision": decision.to_dict(),
-           "model": _model, "thread_id": thread_id}
+           "model": _model, "thread_id": thread_id,
+           "user_message_id": user_msg_id}
 
     tr = tracing.start_trace(
         "mingjian.chat", user_id=user_id, session_id=session_id, input=query,
@@ -126,8 +133,9 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
                   "model": _model, "async": False, "stream": True},
     )
 
+    # 重新生成/编辑重问绕过缓存读（要拿新答案，不能直接回放旧缓存）
     ck = ""
-    if _cacheable(tier):
+    if _cacheable(tier) and not reuse_user_message:
         digest = "" if not needs_context(query) else history_digest(history)
         ck = cache_key(tier, _model, query, digest, user_id=user_id)
         hit = cache_get(ck)
@@ -147,7 +155,8 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
             tracing.end_trace(tr, output=content,
                               metadata={"cached": True, "tier": tier, "elapsed_sec": 0.0})
             yield {"type": "done", "content": content, "cached": True,
-                   "message_id": msg_id, "tier": tier,
+                   "message_id": msg_id, "user_message_id": user_msg_id,
+                   "tier": tier,
                    "tools_used": hit.get("tools_used", []),
                    "artifacts": hit.get("artifacts", []), "meta": meta,
                    "elapsed_sec": 0.0}
@@ -184,6 +193,7 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
                                       tier=tier, meta=meta)
             repo.touch_session(session_id)
             yield {"type": "done", "content": content, "message_id": msg_id,
+                   "user_message_id": user_msg_id,
                    "tier": tier, "tools_used": [], "artifacts": [], "meta": meta,
                    "elapsed_sec": 0.0}
             return
@@ -309,6 +319,7 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
                                 "tools_used": tools_used, "stream": True},
                       usage_details=tracing.usage_details_from(usage))
 
-    yield {"type": "done", "content": content, "message_id": msg_id, "tier": tier,
+    yield {"type": "done", "content": content, "message_id": msg_id,
+           "user_message_id": user_msg_id, "tier": tier,
            "tools_used": tools_used, "artifacts": artifacts, "meta": meta,
            "elapsed_sec": elapsed, "thread_id": thread_id, "cached": False}
