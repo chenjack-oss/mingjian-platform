@@ -45,8 +45,17 @@ BASE_SYSTEM_PROMPT = """你是「明辨」—— 一个智能体平台的执行�
 ## 默认行为：直接回答
 
 - **能凭已有知识答的，就直接答**，不要调用任何工具。
-- **不要主动产出文档**。只有用户明确要文件（"写一份报告""整理成文档""出个文件"）时才写。
+- **不要主动产出文档**。只有用户明确要文件时才写（见下方「文件交付」）。
 - 简洁优先。不要为了显得全面而拉长篇幅。
+
+## 文件交付（硬性）
+
+用户明确要文件时，**必须调用 `write_document` 把内容落盘**，否则不算交付：
+
+- 触发说法：「给我 md 文件 / 导出 md / 下载 / 保存成文件 / 整理成文档 / 写一份报告 / 生成文档 / 存到文件」等；
+- 调用时 `filename` 以 `.md` 结尾，`title` 写标题，`content` 写完整正文；
+- **只在聊天里贴一段 Markdown 不算交付文件**；写完后回复文件名 + 3~5 行摘要即可，不要把全文再贴一遍；
+- 区分两种说法：用户说「用 Markdown / md 格式回答」= 只是排版要求，直接在回复里输出 Markdown，**不要**建文件；只有明确提到「文件 / 导出 / 下载 / 保存 / 生成文档 / 整理成文档 / 写报告」才调工具。
 
 ## 什么时候才用工具
 
@@ -57,6 +66,7 @@ BASE_SYSTEM_PROMPT = """你是「明辨」—— 一个智能体平台的执行�
 | 问订单 / 库存 / 客户 / 物流 / 发票等业务数据 | 业务系统工具（query_order、query_stock 等） |
 | 问产品手册 / 设备配置 / 内部文档等企业知识 | 用 task 工具派发给 kb-analyst 子智能体 |
 | 用户明确要一份带引用的文档 | 联网检索 + 写文档 |
+| 用户要 md 文件 / 导出 / 下载 / 整理成文档 | 调用 write_document 落盘并告诉用户文件名 |
 
 ## 业务数据红线（硬性）
 
@@ -118,6 +128,32 @@ BASE_SYSTEM_PROMPT = """你是「明辨」—— 一个智能体平台的执行�
 # 模型
 # ---------------------------------------------------------------------------
 _models: Dict[str, Any] = {}
+
+# deepagents 0.7 的 FilesystemMiddleware 默认会给模型挂一套内置虚拟文件工具
+# （ls/read_file/write_file/edit_file/delete/glob/grep/execute）。它们写入的是
+# deepagents 的 StateBackend 虚拟工作区，**不会落到用户会话目录**，但模型会以为
+# 自己已经“生成文件”了 —— 实测用户要 md 文件时模型调 write_file 后回复“已生成”，
+# 磁盘上却什么都没有。这里用官方 HarnessProfile 把这些内置工具从模型可见工具中
+# 排除，文件读写一律走我们自己的 list_my_files / read_uploaded_file / write_document。
+_DEEPAGENT_BUILTIN_FS_TOOLS = frozenset({
+    "ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute",
+})
+
+
+def _install_harness_profile() -> None:
+    try:
+        from deepagents import HarnessProfile, register_harness_profile
+        # 我们的模型都由 ChatOpenAI 构造，deepagents 识别到的 provider 是 openai
+        register_harness_profile(
+            "openai",
+            HarnessProfile(excluded_tools=_DEEPAGENT_BUILTIN_FS_TOOLS),
+        )
+    except Exception as e:  # noqa: BLE001 注册失败不影响主链路（最坏回到旧行为）
+        logger.warning(f"[agent] 注册 harness profile 失败（内置文件工具未隐藏）: "
+                       f"{type(e).__name__}: {e}")
+
+
+_install_harness_profile()
 # 图缓存上限：10 个模型可选后 key 空间 = tier(5) × effort(4) × model(11) = 220，
 # 不设上限的话每换一个模型就永久多留一张图（含 checkpointer 绑定）。粗粒度 FIFO 淘汰即可。
 _GRAPH_CACHE_MAX = 24
@@ -477,7 +513,8 @@ async def get_graph(tier: str, effort: str = "", provider: Any = None,
 # 档位引导语（不是分类结果，只是给模型的先验）
 # ---------------------------------------------------------------------------
 TIER_GUIDANCE = {
-    "tool": "（当前档位：用工具。优先读取已上传的文件或数据，不要凭记忆猜。）",
+    "tool": ("（当前档位：用工具。优先读取已上传的文件或数据，不要凭记忆猜。"
+             "用户明确要文件（md 文件 / 导出 / 下载 / 整理成文档）时必须调用 write_document 落盘。）"),
     # 🔴 这一段必须与 tools_for_tier 的实际工具表保持一致。
     # P6 把 kb_* 三个工具下放给 kb-analyst 子智能体后，主智能体手里已经没有它们了；
     # 而这里的旧文案还在命令模型"调用 kb_search / kb_lookup"—— 模型找不到工具，
@@ -503,7 +540,10 @@ TIER_GUIDANCE = {
         "（当前档位：自动。能凭已有知识答的就直接答，不要为了显得全面去调工具。\n"
         "但涉及产品手册、设备配置、内部文档等企业知识时：**知识库工具不在你手里**，"
         "必须用 task 工具派发给 kb-analyst 子智能体，"
-        "禁止凭记忆编造文档名或出处。）"
+        "禁止凭记忆编造文档名或出处。\n"
+        "用户明确要文件（md 文件 / 导出 / 下载 / 整理成文档 / 生成文档）时："
+        "必须调用 write_document 落盘，并在回复里给出文件名与摘要，不能只在聊天里贴 Markdown；"
+        "用户只是要 md 格式的回答时直接在回复里输出。）"
     ),
     # research 档把技能里的硬性红线**直接抄进提示词**。
     # 原因：技能全文依赖模型主动加载，实测它会偷懒不读，

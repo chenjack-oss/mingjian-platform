@@ -923,6 +923,32 @@ async def download_file(file_id: str, user: Dict = Depends(auth.current_user)):
     return FileResponse(p, filename=rec["filename"])
 
 
+@app.get("/v1/sessions/{session_id}/artifacts/{filename}")
+async def download_artifact(session_id: str, filename: str,
+                            user: Dict = Depends(auth.current_user)):
+    """下载 write_document 生成的 Markdown 产物。
+
+    与 /v1/files/{file_id}/download 的区别：产物不经过 files 表（没有 file_id），
+    按「会话归属 + 规范化文件名」定位 —— 必须同时挡住路径穿越与上传文件冒名：
+    上传文件落盘名是 f_<hex>_xxx，若允许按这个名字下载，等于绕过 files 表归属记录。
+    """
+    try:
+        repo.get_session(user["id"], session_id)
+    except repo.NotFound:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
+    except repo.Forbidden:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
+    from src.capabilities.files import _safe_filename, is_uploaded_name
+    name = _safe_filename(filename)
+    if name != filename or not name.endswith(".md") or is_uploaded_name(name):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "产物不存在")
+    directory = Path(storage_dir(settings.storage_root, user["id"], session_id)).resolve()
+    p = (directory / name).resolve()
+    if p.parent != directory or not p.is_file():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "产物不存在")
+    return FileResponse(p, filename=name, media_type="text/markdown; charset=utf-8")
+
+
 @app.delete("/v1/files/{file_id}")
 async def remove_file(file_id: str, user: Dict = Depends(auth.current_user)):
     try:

@@ -29,6 +29,14 @@ from src.config import settings
 from src.identity.namespace import storage_dir
 
 _SAFE_NAME = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff._-]+")
+# 上传文件落盘名 = f_<16位hex>_<原文件名>（见 api/server.py upload_file）。
+# 产物扫描/下载接口必须用它把「用户上传的 .md」排除掉，否则会被当成系统生成的文档。
+_UPLOAD_NAME_RE = re.compile(r"^f_[0-9a-f]{16}_")
+
+
+def is_uploaded_name(name: str) -> bool:
+    """判断一个落盘文件名是不是用户上传的文件（而非 write_document 产物）。"""
+    return bool(_UPLOAD_NAME_RE.match(name or ""))
 
 
 def _safe_filename(name: str) -> str:
@@ -72,12 +80,19 @@ def read_uploaded_file(filename: str) -> str:
 @tool
 def write_document(filename: str, title: str, content: str) -> Dict[str, Any]:
     """
-    把内容写成 Markdown 文档并落盘。**只在确实需要交付文件时才调用它**。
+    把内容写成 Markdown 文件并落盘，返回给用户下载。
+
+    **什么时候必须调用**：用户明确要文件时 —— 「给我 md 文件」「导出 md」
+    「下载 / 保存成文件」「整理成文档」「写一份报告」「生成文档」等。
+    只在回复里贴一段 Markdown **不算交付文件**，必须调用本工具落盘。
+    如果用户只是说「用 Markdown / md 格式回答」，那是排版要求，
+    直接在回复里输出 Markdown，不要调用本工具。
 
     落盘前会自动做引用溯源校验，并在文末追加「引用溯源校验」章节。
-    返回 coverage（可溯源比例）与 unverified（未能溯源的链接）。
+    返回 filename / chars / coverage 等；回复时告诉用户文件名并给摘要即可，
+    不要把全文再贴一遍。
 
-    :param filename: 文件名，例如 调研报告.md
+    :param filename: 文件名，例如 调研报告.md（缺 .md 后缀会自动补上）
     :param title:   文档标题
     :param content: 正文（Markdown）
     """
@@ -90,9 +105,12 @@ def write_document(filename: str, title: str, content: str) -> Dict[str, Any]:
     # 无条件追加，不是笔误：total == 0 恰恰是最危险的盲区 —— 模型用「来源名 + 日期」
     # 代替完整 URL 时，看着有引用但点不开，等同不可溯源。build_audit_section 对
     # 0 条会输出专门的盲区提示，所以这里不能写成 `if total > 0`。
-    body += citation_guard.build_audit_section(result)
-
-    full = f"# {title}\n\n{body}"
+    audit = citation_guard.build_audit_section(result)
+    if body.lstrip().startswith("# "):
+        # 模型写正文时已经带了 H1 —— 再拼一个 "# title" 会出现双标题（实测踩到）
+        full = body + audit
+    else:
+        full = f"# {title}\n\n{body}" + audit
     p = _session_dir() / name
     p.write_text(full, encoding="utf-8")
 

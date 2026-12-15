@@ -341,12 +341,19 @@ def apply_quality_gates(tier: str, tools_used: List[str], content: str,
 
 
 def _collect_artifacts() -> List[Dict[str, Any]]:
-    """列出当前用户/会话目录下最近产出的 .md 文档。"""
+    """列出当前用户/会话目录下最近产出的 .md 文档。
+
+    - 排除用户上传的文件（f_<hex>_xxx）：上传目录与产物目录是同一个，
+      不过滤会把用户刚上传的 .md 当成“系统生成的文档”返回；
+    - **不返回服务器绝对路径**：path 会进 API 响应、消息 meta 与 trace，
+      属于内部路径泄露；下载统一走 GET /v1/sessions/{sid}/artifacts/{name}。
+    """
     try:
         import time
         from pathlib import Path
 
         from src import context
+        from src.capabilities.files import is_uploaded_name
         from src.config import settings
         from src.identity.namespace import storage_dir
 
@@ -357,9 +364,14 @@ def _collect_artifacts() -> List[Dict[str, Any]]:
             return []
         now = time.time()
         out = []
-        for p in d.iterdir():
-            if p.is_file() and p.suffix == ".md" and (now - p.stat().st_mtime) < 600:
-                out.append({"name": p.name, "size": p.stat().st_size, "path": str(p)})
+        for p in sorted(d.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+            if not p.is_file() or p.suffix != ".md":
+                continue
+            if is_uploaded_name(p.name):
+                continue
+            if (now - p.stat().st_mtime) >= 600:
+                continue
+            out.append({"name": p.name, "size": p.stat().st_size})
         return out
     except Exception:
         return []

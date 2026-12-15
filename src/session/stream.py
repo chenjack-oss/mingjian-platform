@@ -111,6 +111,7 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
     content = ""
     usage: Dict[str, int] = {}
     tools_used: List[str] = []
+    artifacts: List[Dict[str, Any]] = []
     error = ""
 
     try:
@@ -148,12 +149,15 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
                 # 执行核只保留最后一条 AI 消息，这里以它为准
                 content = ev.get("content", "") or content
                 usage = ev.get("usage") or {}
+        # 🔴 必须在 ctx.reset() 之前收集：_collect_artifacts 靠 ContextVar 里的
+        #    user_id/session_id 定位目录，reset 之后会落到 anonymous/default 目录 → 恒为空。
+        #    流式通道之前就因为这个顺序 bug 永远返回 artifacts=[]。
+        artifacts = executor._collect_artifacts()
     finally:
         ctx.reset()
 
     elapsed = round(time.time() - t0, 3)
     search_used = search.usage(user_id) - search_before
-    artifacts = executor._collect_artifacts()
 
     meta: Dict[str, Any] = {
         "decision": decision.to_dict(),

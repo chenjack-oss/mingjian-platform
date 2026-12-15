@@ -156,6 +156,15 @@
   .msg.sys .bubble{background:var(--ok-soft);color:var(--ok);font-size:12.5px}
   .meta{font-size:12px;color:var(--muted);margin-top:4px;display:flex;gap:8px;flex-wrap:wrap}
   .fb{display:flex;gap:6px;margin-top:6px;align-items:center}
+  /* 产物（write_document 生成的 .md 文件） */
+  .artifacts{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  .artifact{display:inline-flex;align-items:center;gap:6px;max-width:100%;
+            padding:5px 9px;border:1px solid var(--line);border-radius:8px;
+            background:#fff;font-size:12.5px;color:var(--text);cursor:pointer}
+  .artifact:hover{background:var(--hover);border-color:#d7dae0}
+  .artifact svg{width:14px;height:14px;stroke:var(--muted);flex:0 0 14px}
+  .artifact .aname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:320px}
+  .artifact .fsize{color:var(--muted);font-size:11.5px;flex:0 0 auto}
   .fb-btn{border:1px solid var(--line);background:transparent;color:var(--muted);
           font-size:12px;border-radius:999px;padding:2px 10px;cursor:pointer}
   .fb-btn:hover{border-color:var(--brand);color:var(--brand)}
@@ -640,6 +649,8 @@ function paint(role, content, tier, meta_, messageId){
   }
   const b = document.createElement('div'); b.className='bubble'; b.textContent=content;
   w.appendChild(b);
+  if(role==='assistant' && meta_ && meta_.artifacts && meta_.artifacts.length)
+    renderArtifacts(w, meta_.artifacts);
   if(meta_ && meta_.decision){
     const m=document.createElement('div'); m.className='meta';
     const src = meta_.decision.source;
@@ -689,6 +700,53 @@ function esc(s){
   return String(s==null?'':s)
     .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
     .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+
+/* ---------- 产物下载（write_document 生成的 .md）---------- */
+function fmtSize(n){
+  n = Number(n||0);
+  if(n < 1024) return n+'B';
+  if(n < 1048576) return (n/1024).toFixed(1)+'KB';
+  return (n/1048576).toFixed(1)+'MB';
+}
+async function downloadArtifact(sessionId, name){
+  if(!sessionId) return;
+  try{
+    const r = await fetch(BASE + '/v1/sessions/' + encodeURIComponent(sessionId)
+      + '/artifacts/' + encodeURIComponent(name), {headers:{'X-API-Key': key}});
+    if(!r.ok){
+      let msg = String(r.status);
+      try{ msg = (await r.json()).detail || msg; }catch(e){}
+      alert('下载失败：'+msg); return;
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url), 1500);
+  }catch(e){ alert('下载出错：'+e); }
+}
+function renderArtifacts(w, list, beforeEl){
+  if(!w || !list || !list.length) return;
+  const box = document.createElement('div'); box.className='artifacts';
+  list.forEach(a=>{
+    const name = a && (a.name || a.filename);
+    if(!name) return;
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.className = 'artifact';
+    btn.title = '点击下载 ' + name;
+    btn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round">'
+      + '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>'
+      + '<span class="aname">'+esc(name)+'</span>'
+      + (a.size ? '<span class="fsize">'+fmtSize(a.size)+'</span>' : '');
+    // 用全局 sid：历史消息渲染时 openSession 已把 sid 设成该会话
+    btn.onclick = ()=>downloadArtifact(sid, name);
+    box.appendChild(btn);
+  });
+  if(!box.children.length) return;
+  if(beforeEl && beforeEl.parentNode === w) w.insertBefore(box, beforeEl);
+  else w.appendChild(box);
 }
 
 /* ---------- 流式输出（打字机）----------
@@ -779,6 +837,7 @@ async function streamSend(s, body, tier){
   if(!done){ h.st.innerHTML = '<span class="tag bad">流未正常结束</span>'; return; }
   if(!full) h.b.textContent = done.content || '';
   const meta_ = done.meta || {};
+  renderArtifacts(h.w, done.artifacts || meta_.artifacts || [], h.st);
   const src = meta_.decision && meta_.decision.source;
   h.st.innerHTML =
       '<span class="tag">'+tierLabel(done.tier||tier)+'</span>'
@@ -988,6 +1047,7 @@ async function trackTask(task){
     const d = (await (await api('/v1/tasks/'+tid)).json()).task;
     const res = d.result || {};
     b.textContent = res.content || '（任务成功但没有返回内容）';
+    renderArtifacts(w, res.artifacts || (res.meta && res.meta.artifacts) || [], acts);
     if(res.meta){
       const mt = res.meta;
       m.innerHTML = '<span class="tag">'+res.tier+'</span>'

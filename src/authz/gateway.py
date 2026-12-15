@@ -152,6 +152,41 @@ def _current_user() -> Optional[Dict[str, Any]]:
         return None
 
 
+def _make_guarded_async(name: str, original: Any):
+    """构造单个 async 工具的鉴权包装。
+
+    🔴 必须是工厂函数（或默认参数绑定），不能在 for 循环里直接 def ——
+    否则所有闭包共享同一份 name/original 变量，最后创建的那个工具会覆盖前面所有工具：
+    调用 write_document 实际执行了列表里最后一个工具的函数。
+    """
+    async def _guarded_async(**kw):
+        u = _current_user()
+        ok, reason = check_tool_permission(name, kw, u)
+        from src.authz import audit as _audit
+        _audit.record(u, "tool_call", "tool", name, ok, reason)
+        _m.record_tool_call(name, ok)
+        if not ok:
+            logger.info(f"[gateway] 拒绝 tool={name} user={(u or {}).get('id')}: {reason}")
+            return {"denied": True, "error": reason}
+        return await original(**kw)
+    return _guarded_async
+
+
+def _make_guarded_sync(name: str, original: Any):
+    """构造单个 sync 工具的鉴权包装（晚绑定理由同上）。"""
+    def _guarded_sync(**kw):
+        u = _current_user()
+        ok, reason = check_tool_permission(name, kw, u)
+        from src.authz import audit as _audit
+        _audit.record(u, "tool_call", "tool", name, ok, reason)
+        _m.record_tool_call(name, ok)
+        if not ok:
+            logger.info(f"[gateway] 拒绝 tool={name} user={(u or {}).get('id')}: {reason}")
+            return {"denied": True, "error": reason}
+        return original(**kw)
+    return _guarded_sync
+
+
 def wrap_tools_with_authz(tools: List[Any]) -> List[Any]:
     """给工具列表包一层网关鉴权（不改 name/description/args_schema）。
 
@@ -173,35 +208,13 @@ def wrap_tools_with_authz(tools: List[Any]) -> List[Any]:
             continue
 
         if _is_coroutine(original):
-            async def _guarded_async(**kw):
-                u = _current_user()
-                ok, reason = check_tool_permission(name, kw, u)
-                from src.authz import audit as _audit
-                _audit.record(u, "tool_call", "tool", name, ok, reason)
-                _m.record_tool_call(name, ok)
-                if not ok:
-                    logger.info(f"[gateway] 拒绝 tool={name} user={(u or {}).get('id')}: {reason}")
-                    return {"denied": True, "error": reason}
-                return await original(**kw)
-
             nt = StructuredTool.from_function(
-                coroutine=_guarded_async, name=name,
+                coroutine=_make_guarded_async(name, original), name=name,
                 description=getattr(t, "description", "") or "",
                 args_schema=getattr(t, "args_schema", None))
         else:
-            def _guarded_sync(**kw):
-                u = _current_user()
-                ok, reason = check_tool_permission(name, kw, u)
-                from src.authz import audit as _audit
-                _audit.record(u, "tool_call", "tool", name, ok, reason)
-                _m.record_tool_call(name, ok)
-                if not ok:
-                    logger.info(f"[gateway] 拒绝 tool={name} user={(u or {}).get('id')}: {reason}")
-                    return {"denied": True, "error": reason}
-                return original(**kw)
-
             nt = StructuredTool.from_function(
-                func=_guarded_sync, name=name,
+                func=_make_guarded_sync(name, original), name=name,
                 description=getattr(t, "description", "") or "",
                 args_schema=getattr(t, "args_schema", None))
 
