@@ -636,7 +636,9 @@ def recursion_limit() -> int:
 
 async def _stream_graph(graph: Any, stream_input: Any,
                         config: Dict[str, Any],
-                        initial_text: str = ""
+                        initial_text: str = "",
+                        start_ts: Optional[float] = None,
+                        base_stats: Optional[Dict[str, Any]] = None,
                         ) -> AsyncIterator[Dict[str, Any]]:
     """把图的 astream 事件流转成平台事件协议（token/tool/error/done）。
 
@@ -648,7 +650,15 @@ async def _stream_graph(graph: Any, stream_input: Any,
     :param initial_text: 续跑前已经生成过的文本。只在本次没有产出任何新 AI 文本时兜底，
         不参与拼接（拼接会和本次重新生成的内容重复）。首跑传空串即可。
     """
+    import time as _time
     from langchain_core.messages import AIMessageChunk
+
+    # 轻量运行摘要（可观测性）：首字延迟 / 模型轮次 / 工具调用次数。
+    # 不依赖外部 trace 系统，直接随 done 事件回流到 meta，前端可展示。
+    _t_enter = start_ts if start_ts is not None else _time.time()
+    _ttft_ms: Optional[int] = None
+    _msg_ids: set = set()
+    _tool_calls = 0
 
     final_text = ""
     # 只保留**最后一条** AI 消息的文本。
@@ -671,6 +681,8 @@ async def _stream_graph(graph: Any, stream_input: Any,
 
             if isinstance(msg, AIMessageChunk):
                 mid = getattr(msg, "id", None)
+                if mid:
+                    _msg_ids.add(mid)
                 if mid and mid != last_msg_id:
                     last_msg_id = mid
                     final_text = ""
@@ -681,6 +693,8 @@ async def _stream_graph(graph: Any, stream_input: Any,
                         p.get("text", "") for p in text
                         if isinstance(p, dict) and p.get("type") == "text")
                 if text:
+                    if _ttft_ms is None:
+                        _ttft_ms = max(0, int((_time.time() - _t_enter) * 1000))
                     final_text += text
                     yield {"type": "token", "text": text}
 
@@ -702,6 +716,7 @@ async def _stream_graph(graph: Any, stream_input: Any,
                     if key in seen_tool_calls:
                         continue
                     seen_tool_calls.add(key)
+                    _tool_calls += 1
                     logger.info("[agent] tool_call name=%s node=%s", name, node)
                     yield {"type": "tool", "name": name,
                            "args": tc.get("args", {}), "node": node}
@@ -713,7 +728,14 @@ async def _stream_graph(graph: Any, stream_input: Any,
     content = final_text or initial_text
     if not content:
         content = "（模型未返回内容）"
-    yield {"type": "done", "content": content, "usage": usage_seen}
+    stats: Dict[str, Any] = dict(base_stats or {})
+    stats.update({
+        "model_rounds": len(_msg_ids) if _msg_ids else (1 if final_text else 0),
+        "tool_calls": _tool_calls,
+        "ttft_ms": _ttft_ms if _ttft_ms is not None else 0,
+    })
+    yield {"type": "done", "content": content, "usage": usage_seen,
+           "stats": stats}
 
 
 async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
@@ -726,7 +748,11 @@ async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
     旧项目的调研要 165~186s 且全程只在节点边界推事件，中间几十秒完全黑屏。
     有了 token 级事件，用户"感知延迟"会大幅下降（P3 再把它接到前端）。
     """
+    import time as _time
     from langchain_core.messages import HumanMessage
+
+    _t_agent = _time.time()
+    _prefetch_ms = 0
 
     # effort（推理强度）从 ContextVar 读取 —— run_agent 不接收 effort 参数，
     # 避免改 executor/service 的调用链；请求边界已在 bind() 时 set 好。
@@ -743,7 +769,9 @@ async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
     _refusal = _gate.preflight(query)
     if _refusal:
         yield {"type": "token", "text": _refusal}
-        yield {"type": "done", "content": _refusal, "usage": {}}
+        yield {"type": "done", "content": _refusal, "usage": {},
+               "stats": {"model_rounds": 0, "tool_calls": 0, "ttft_ms": 0,
+                         "prefetch_ms": 0}}
         return
 
     # provider 非空 = 走备用供应商（由 executor 在主链路不可用时传入）
@@ -796,11 +824,13 @@ async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
                     _previous = _repo.previous_turn(_uid, _sid)
             except Exception as e:  # noqa: BLE001 上一轮上下文读取失败不影响主链路
                 logger.debug(f"[agent] 读取上一轮证据失败（按无上下文处理）: {type(e).__name__}: {e}")
+        _pt = _time.time()
         try:
             from src.routing import kb_prefetch as _kb_pf
             _pf = await _kb_pf.prefetch(query, tier, previous=_previous)
         except Exception as e:  # noqa: BLE001 预检索失败不能拖垮主链路
             logger.warning(f"[agent] 知识库预检索异常（降级原流程）: {type(e).__name__}: {e}")
+        _prefetch_ms = max(0, int((_time.time() - _pt) * 1000))
     messages.append(HumanMessage(content=compose_input(query, tier, prefetch=_pf)))
 
     config = {
@@ -810,5 +840,7 @@ async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
 
     # 首跑：塞完整 messages（记忆 + 历史 + 档位引导语 + 本轮提问）。
     # 事件解析统一走 _stream_graph（与续跑共用同一条路径，P-4 正式集成）。
-    async for ev in _stream_graph(graph, {"messages": messages}, config):
+    async for ev in _stream_graph(graph, {"messages": messages}, config,
+                                  start_ts=_t_agent,
+                                  base_stats={"prefetch_ms": _prefetch_ms}):
         yield ev

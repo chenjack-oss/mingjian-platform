@@ -848,6 +848,7 @@ function paint(role, content, tier, meta_, messageId){
     m.innerHTML = '<span class="tag">'+tierLabel(tier)+'</span>'
       + '<span class="tag">'+srcLabel(src)+'</span>'
       + '<span class="tag">'+(meta_.elapsed_sec||0)+'s</span>'
+      + obsTags(meta_)
       + (meta_.search_used? '<span class="tag">检索 '+meta_.search_used+' 次</span>':'')
       + (meta_.tools_used&&meta_.tools_used.length? '<span class="tag">工具: '+meta_.tools_used.join(' / ')+'</span>':'')
       + (meta_.degradation? '<span class="tag bad" title="'+esc(meta_.degradation)+'">降级: '+esc(degradationLabel(meta_.degradation))+'</span>':'');
@@ -982,6 +983,19 @@ function degradationLabel(code){
     agent_error: '生成失败',
   };
   return m[code] || code;
+}
+/* 轻量运行摘要：首字延迟 / 预检索耗时 / 模型轮次 / 来源条数（企业用户要知道慢在哪、从哪来） */
+function obsTags(meta_){
+  const m = meta_ || {};
+  const t = m.timing || {}, s = m.run_stats || {};
+  let h = '';
+  if(s.model_rounds) h += '<span class="tag" title="本轮模型调用轮次">模型 '+s.model_rounds+' 轮</span>';
+  if(t.first_token_ms) h += '<span class="tag" title="首字延迟">首字 '+(t.first_token_ms/1000).toFixed(1)+'s</span>';
+  if(t.prefetch_ms) h += '<span class="tag" title="知识库预检索耗时">预检索 '+(t.prefetch_ms/1000).toFixed(1)+'s</span>';
+  if(s.sources) h += '<span class="tag" title="参考来源条数">来源 '+s.sources+' 条</span>';
+  if(s.tool_calls && !(m.tools_used && m.tools_used.length))
+    h += '<span class="tag" title="工具调用次数">工具 '+s.tool_calls+' 次</span>';
+  return h;
 }
 function srcLabel(src){
   return src==='manual' ? '手动指定'
@@ -1299,7 +1313,8 @@ async function streamSend(s, body, tier, signal, userW){
   h.st.innerHTML =
       '<span class="tag">'+tierLabel(done.tier||tier)+'</span>'
     + '<span class="tag">'+srcLabel(src)+'</span>'
-    + '<span class="tag">'+((Date.now()-t0)/1000).toFixed(1)+'s</span>'
+    + '<span class="tag">'+((meta_.elapsed_sec!=null? meta_.elapsed_sec : (Date.now()-t0)/1000)).toFixed(1)+'s</span>'
+    + obsTags(meta_)
     + (meta_.search_used? '<span class="tag">检索 '+meta_.search_used+' 次</span>':'')
     + ((done.tools_used&&done.tools_used.length)? '<span class="tag">工具: '+done.tools_used.join(' / ')+'</span>':'')
     + (meta_.cached? '<span class="tag">缓存命中</span>':'')
@@ -1526,6 +1541,7 @@ async function trackTask(task, userW, userText){
       const mt = res.meta;
       m.innerHTML = '<span class="tag">'+res.tier+'</span>'
         + '<span class="tag">'+(mt.elapsed_sec||0)+'s</span>'
+        + obsTags(mt)
         + (mt.search_used? '<span class="tag">检索 '+mt.search_used+' 次</span>':'')
         + (mt.tools_used&&mt.tools_used.length? '<span class="tag">工具: '+mt.tools_used.join(' / ')+'</span>':'')
         + (mt.degradation? '<span class="tag bad" title="'+esc(mt.degradation)+'">降级: '+esc(degradationLabel(mt.degradation))+'</span>':'');

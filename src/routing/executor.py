@@ -10,7 +10,7 @@ rag 档在知识库接入（P4）之前会直接返回降级说明，不会去�
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from src.agent import core
 from src.config import settings
@@ -32,6 +32,48 @@ NOT_WIRED = {
         "或【深度调研】档走完整方法论。"
     ),
 }
+
+
+def _to_int(v: Any) -> int:
+    try:
+        return max(0, int(float(v or 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def attach_run_summary(meta: Dict[str, Any], elapsed_sec: float,
+                       tools_used: List[str], content: str,
+                       stats: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """把轻量运行摘要（耗时分解 / 模型轮次 / 工具次数 / 来源条数）写进 meta。
+
+    企业用户需要知道「答案从哪来、慢在哪」：只有总耗时看不到瓶颈，
+    拆成首字延迟 + 预检索耗时 + 模型轮次后，前端一行 tag 就能解释清楚。
+    纯函数（就地修改并返回 meta），两条通道（executor / stream）共用同一口径。
+    """
+    st = stats if isinstance(stats, dict) else {}
+    try:
+        total_ms = max(0, int(float(elapsed_sec or 0) * 1000))
+    except (TypeError, ValueError):
+        total_ms = 0
+    meta["timing"] = {
+        "total_ms": total_ms,
+        "prefetch_ms": _to_int(st.get("prefetch_ms")),
+        "first_token_ms": _to_int(st.get("ttft_ms")),
+    }
+    meta["run_stats"] = {
+        "model_rounds": _to_int(st.get("model_rounds")),
+        "tool_calls": max(len(tools_used or []), _to_int(st.get("tool_calls"))),
+        "sources": len(meta.get("sources") or []),
+        "chars": len(content or ""),
+    }
+    return meta
+
+
+def _done_stats(events: List[Dict[str, Any]]) -> Dict[str, Any]:
+    for ev in reversed(events or []):
+        if ev.get("type") == "done":
+            return ev.get("stats") or {}
+    return {}
 
 
 def _last_done(events: List[Dict[str, Any]]) -> tuple:
@@ -96,6 +138,8 @@ async def execute(query: str, history: List[Dict[str, str]], tier: str,
                      "label": TIER_META.get(tier, {}).get("label", tier)},
         }
 
+    import time as _time
+    _t_exec = _time.time()
     events: List[Dict[str, Any]] = []
     tools_used: List[str] = []
     artifacts: List[Dict[str, Any]] = []
@@ -185,18 +229,24 @@ async def execute(query: str, history: List[Dict[str, str]], tier: str,
                     evs2, tools2, err2 = await _drain(fb)
                     if not err2:
                         fb_content, _fb_usage = _last_done(evs2)
+                        _fb_stats = _done_stats(evs2)
+                        _fb_meta = {
+                            "ok": True,
+                            "degradation": "llm_fallback_vendor",
+                            "label": "已切换到备用供应商（主模型不可用）",
+                            "vendor": fb.name, "model": fb.model,
+                            "base_url": fb.base_url,
+                            "primary_error": error, "retryable": False,
+                        }
+                        _fb_content2 = (fb_content or "") + resilience.FALLBACK_NOTE_VENDOR
+                        attach_run_summary(_fb_meta, _time.time() - _t_exec,
+                                           tools2, _fb_content2, _fb_stats)
                         return {
-                            "content": (fb_content or "") + resilience.FALLBACK_NOTE_VENDOR,
+                            "content": _fb_content2,
                             "events": evs2, "tools_used": tools2,
                             "artifacts": _collect_artifacts(),
-                            "meta": {
-                                "ok": True,
-                                "degradation": "llm_fallback_vendor",
-                                "label": "已切换到备用供应商（主模型不可用）",
-                                "vendor": fb.name, "model": fb.model,
-                                "base_url": fb.base_url,
-                                "primary_error": error, "retryable": False,
-                            },
+                            "stats": _fb_stats,
+                            "meta": _fb_meta,
                         }
                     # 备用也失败：两条错误信息都要留下，排障时才知道不是"没切"
                     error = (f"{error} ｜ 备用链路（{fb.name}/{fb.model}）"
@@ -234,10 +284,12 @@ async def execute(query: str, history: List[Dict[str, str]], tier: str,
 
     content = ""
     usage: Dict[str, int] = {}
+    stats: Dict[str, Any] = {}
     for ev in reversed(events):
         if ev.get("type") == "done":
             content = ev.get("content", "")
             usage = ev.get("usage") or {}
+            stats = ev.get("stats") or {}
             break
 
     # 御史台式的兜底：rag 档本该把活派给 kb-analyst，一次 task 都没发
@@ -270,6 +322,7 @@ async def execute(query: str, history: List[Dict[str, str]], tier: str,
     # 三道质量闸门抽成公共函数，供 executor 与 stream 两个通道共用
     # （避免复制粘贴导致两条通道行为漂移 —— 曾排查发现流式通道缺失这些闸门）。
     apply_quality_gates(tier, tools_used, content, meta)
+    attach_run_summary(meta, _time.time() - _t_exec, tools_used, content, stats)
 
     return {
         "content": content,
@@ -277,6 +330,7 @@ async def execute(query: str, history: List[Dict[str, str]], tier: str,
         "tools_used": tools_used,
         "artifacts": artifacts,
         "usage": usage,
+        "stats": stats,
         "meta": meta,
     }
 

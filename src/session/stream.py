@@ -176,6 +176,7 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
     usage: Dict[str, int] = {}
     tools_used: List[str] = []
     artifacts: List[Dict[str, Any]] = []
+    stats: Dict[str, Any] = {}
     error = ""
     try:
         from src.capabilities import evidence_probe
@@ -224,6 +225,7 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
                     # 执行核只保留最后一条 AI 消息，这里以它为准
                     content = ev.get("content", "") or content
                     usage = ev.get("usage") or {}
+                    stats = ev.get("stats") or {}
         except (asyncio.CancelledError, GeneratorExit):
             # 客户端断开/用户点了停止：先显式关闭内层流（取消生产任务，别让后台继续调模型/烧 token），
             # 再把已有内容（或中断说明）落库，刷新后不丢提问。
@@ -291,6 +293,10 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
         _exec.apply_quality_gates(tier, tools_used, content, meta)
     except Exception as e:  # 闸门不可用不影响主流程
         meta["quality_gates_error"] = f"{type(e).__name__}: {e}"
+    try:
+        executor.attach_run_summary(meta, elapsed, tools_used, content, stats)
+    except Exception:  # noqa: BLE001 摘要失败不影响主流程
+        meta.pop("timing", None)
 
     sp.end(output={"tools_used": tools_used, "ok": not error, "chars": len(content)},
            metadata={"elapsed_sec": elapsed, "tools_used": tools_used,
@@ -299,7 +305,8 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
     if ck and not error and not (settings.cache_zero_tool_only and tools_used):
         cache_set(ck, {"content": content, "tools_used": tools_used,
                        "artifacts": artifacts,
-                       "meta": {k: v for k, v in meta.items() if k != "elapsed_sec"}},
+                       "meta": {k: v for k, v in meta.items()
+                                if k not in ("elapsed_sec", "timing", "run_stats")}},
                   settings.cache_ttl)
 
     msg_id = repo.add_message(session_id, user_id, "assistant", content,

@@ -152,6 +152,12 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
     })
     if usage:
         meta["usage"] = usage
+    # 轻量运行摘要统一用服务层计时（覆盖 executor 内部计时，避免两套 elapsed 不一致）
+    try:
+        executor.attach_run_summary(meta, elapsed, result.get("tools_used", []),
+                                    content, result.get("stats") or {})
+    except Exception:  # noqa: BLE001 摘要失败不影响主流程
+        pass
     # 执行层的 input/output 要自解释：只挂 metadata 的话，trace 列表/树里看不出
     # "这一步在干什么"，还得点进 llm.generate 才知道问的是什么（实测痛点）。
     sp.end(output={"tools_used": result.get("tools_used", []),
@@ -172,7 +178,8 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
                else settings.cache_ttl)
         cache_set(ck, {"content": content, "tools_used": result.get("tools_used", []),
                        "artifacts": result.get("artifacts", []),
-                       "meta": {k: v for k, v in meta.items() if k != "elapsed_sec"}},
+                       "meta": {k: v for k, v in meta.items()
+                                if k not in ("elapsed_sec", "timing", "run_stats")}},
                   ttl)
 
     msg_id = repo.add_message(session_id, user_id, "assistant", content,

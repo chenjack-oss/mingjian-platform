@@ -4,6 +4,16 @@
 
 ## 已修复
 
+### 2026-12-16 · 第八轮：回答过程轻量可观测性（已修）
+- **现象**：回答底部只有总耗时与工具名，看不到「检索到几条 / 模型几轮 / 首字多久 / 预检索花了多少」——企业用户无法判断答案从哪来、慢在哪。
+- **修复**：
+  - `core._stream_graph` 统计模型轮次（按 `AIMessageChunk.id` 去重）、工具调用次数、首字延迟（从 `run_agent` 入口计时）；`run_agent` 记录 `kb_prefetch.prefetch` 耗时 `prefetch_ms`；随 `done.stats` 回流。
+  - 新增 `executor.attach_run_summary(meta, elapsed, tools_used, content, stats)` 纯函数，统一流式/非流式/异步口径，写入 `meta.timing{total_ms, first_token_ms, prefetch_ms}` 和 `meta.run_stats{model_rounds, tool_calls, sources, chars}`；非法值归零不抛异常。
+  - 缓存写入剔除 `timing/run_stats/elapsed_sec`，避免缓存命中回放上次耗时。
+  - 前端 `obsTags(meta)` 渲染「模型 N 轮 / 首字 x.xs / 预检索 x.xs / 来源 N 条」标签（已有工具名时不再重复展示工具次数），历史消息、流式结束、异步任务三处统一。
+- 测试：新增 `tests/test_run_observability.py` 5 条 → 全量 **282 passed** + 8 脚本自检。
+- 实测（本地 uvicorn + 真实模型 + Edge headless）：KB 问题 5.344s，`timing={total_ms:5344, prefetch_ms:656, first_token_ms:2699}`、`run_stats={model_rounds:1, tool_calls:0, sources:5, chars:890}`；订单查询 2.7s、模型 2 轮、工具 `query_order`；历史消息与实时流式标签均渲染、无 console error。
+
 ### 2026-12-16 · 第七轮：多轮证据继承 + 预检索短追问 + 上下文去重（已修）
 - **预检索短追问**：短追问（「那第二条呢」「它有什么要求」，≤24 字且含回指/承接词）单独检索 dense 分数低。
   → `kb_prefetch.is_followup` 识别追问；`prefetch(query, tier, previous=...)` 先把「上一轮问题 + 本轮追问」合并再检索（命中标 `evidence.followup`）。
@@ -90,7 +100,7 @@
 - [ ] P2 **同名产物覆盖**：`write_document("report.md")` 直接覆盖旧文件；考虑自动加版本后缀或返回 overwritten 标记。
 - [ ] P2 **管理后台 / 知识库文档管理**：建用户、发 Key、角色、配额、模型配置、知识库文档上传/删除仍只有 API/外部服务；响应式（窄屏/手机）缺失。
 - [ ] P3 **auto 模式简单问题快路径**：`direct` 档的快模型/零工具约束不会自动应用，简单问题延迟偏高（可把 complexity.judge 的 simple 信号用于自动快路径）。
-- [ ] P1 **回答过程可观测性**：目前只有工具名+计时，缺「检索到几条/模型轮次/耗时分解」的轻量阶段摘要（企业用户要知道答案从哪来、慢在哪）。
+- [x] P1 **回答过程可观测性**：已修（第八轮，`meta.timing`/`meta.run_stats` + 前端标签：模型轮次/首字/预检索/来源条数）。
 - [ ] P1 **知识库证据质量**：来源卡片只展示 title/snippet/score，缺少「命中片段高亮 + 文档可追溯」；kb_lookup 返回 score 需确认归一化口径，避免 0.42/1.0 混排。
 - [x] P1 **多轮上下文中的证据继承**：已修（第七轮，追问合并检索 + 沿用上一轮 sources，`evidence.inherited`/`kb_inherited`）。
 - [ ] P2 **调研任务进度与结果交付**：research 异步任务目前只有状态轮询，前端缺进度条、失败原因、结果 md 产物一键下载。
