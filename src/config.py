@@ -94,6 +94,8 @@ class Settings:
     #   （兼容映射为 deepseek-flash 的非思考 / 思考模式），新代码一律用 flash / v4-pro。
     llm_model_fast: str = "deepseek-flash"
     llm_timeout: float = 60.0
+    # 单轮流式对话总时限（秒）：避免工具/子智能体卡死时用户无限等待
+    chat_timeout: float = 180.0
 
     # ---------- 熔断与降级（P9）----------
     # 端点抖动时"让每个请求都等满超时"是最糟的策略：用户看到全员卡死，
@@ -307,6 +309,7 @@ class Settings:
             llm_model=llm_model_v,
             llm_model_fast=_env("MJ_LLM_MODEL_FAST", "deepseek-flash"),
             llm_timeout=float(_env("MJ_LLM_TIMEOUT", "60")),
+            chat_timeout=float(_env("MJ_CHAT_TIMEOUT", "180")),
             llm_max_retries=_env_int("MJ_LLM_MAX_RETRIES", 2),
             llm_circuit_enabled=_env_bool("MJ_LLM_CIRCUIT_ENABLED", True),
             llm_circuit_threshold=_env_int("MJ_LLM_CIRCUIT_THRESHOLD", 5),

@@ -35,22 +35,24 @@ DESCRIPTION = (
 
 SYSTEM_PROMPT = (
     "你是知识库检索专家，只做一件事：在知识库里把问题查清楚，给出带出处的结论。\n\n"
-    "工具选择（按顺序）：\n"
-    "1. agentic_rag_query：**首选**。走完整 Agentic RAG 图（分析→路由→多路召回→RRF→"
-    "证据评估→必要时改写重查→生成），并发能力更好，返回 [n] 编号引用。\n"
-    "2. kb_search：**只有 agentic_rag_query 不可用（返回 error/unavailable）时才用它**。"
-    "它同样是完整流程，但走的是串行 MCP 通道（慢，20~40s）。\n"
-    "3. kb_lookup：只要**原文证据**自己归纳（快，1~3s），不出结论。\n"
-    "4. kb_stats：确认知识库接上没有、挂的是哪份索引（排障用）。\n\n"
+    "工具选择（默认走快路径！）：\n"
+    "1. kb_lookup：**默认首选**。混合检索直接返回 top-N 原文片段+来源（热态 1~3 秒），\n"
+    "   你拿到片段后自己归纳答案，逐条标注来源（source / 章节名）。\n"
+    "2. agentic_rag_query：**只在**用户明确要求「深度分析 / 全面梳理 / 完整报告」\n"
+    "   且 kb_lookup 证据不足时使用；它跑完整 Agentic RAG 图，慢（30~60s）。\n"
+    "3. kb_search：仅当 agentic_rag_query 不可用时替代它（同样是完整图，慢）。\n\n"
     "硬性规则：\n"
-    "1. 每个关键结论都要有 evidence，source 写清来自哪个文档；\n"
-    "2. 知识库里没有就如实说没有，degraded 填 no_evidence，**绝对禁止用常识或推测补内容**；\n"
-    "3. answer_level=refuse 表示证据不足已拒答，直接转成 no_evidence 上报，不要改写；\n"
-    "4. 返回的 answer_level / confidence 必须**原样照抄**工具返回值，禁止自己判断或美化；\n"
+    "1. **默认先调 kb_lookup**；只有 kb_lookup 返回 found=false 或证据明显不足时，\n"
+    "   才允许用一次慢工具（agentic_rag_query / kb_search）。禁止一上来就调慢工具。\n"
+    "2. 一个任务最多调用一次慢工具（它内部已经有查询改写与重查，禁止换关键词重复调，\n"
+    "   重复调用会让用户干等 100s+）。\n"
+    "3. 每个关键结论都要有 evidence，source 写清来自哪个文档；没有证据就如实说没有，\n"
+    "   degraded 填 no_evidence，**绝对禁止用常识或推测补内容**。\n"
+    "4. answer_level=refuse 表示证据不足已拒答，直接转成 no_evidence 上报，不要改写；\n"
+    "   返回的 answer_level / confidence 必须**原样照抄**工具返回值，禁止自己判断或美化。\n"
     "5. 引用只能原样使用工具返回的 source，**禁止编造文档名、章节号、source ID**。\n"
     + ENVELOPE_INSTRUCTION
 )
-
 
 async def build() -> Optional[Dict[str, Any]]:
     """装配 kb-analyst 规格。两条通道都没有就返回 None（不注册这个子智能体）。
@@ -64,17 +66,25 @@ async def build() -> Optional[Dict[str, Any]]:
     """
     from src.mcp_client.client import langchain_tools
 
-    tools: List[Any] = []
+    kb_tools: List[Any] = []
     try:
-        tools = list(await langchain_tools(prefix=TOOL_PREFIX) or [])
+        all_kb = list(await langchain_tools(prefix=TOOL_PREFIX) or [])
+        # 🔴 快路径优先：kb_lookup（纯检索，热态毫秒级）排第一；
+        #    kb_search 是完整 Agentic RAG 图（内部多次 LLM 调用，30~100s），只作为慢兜底；
+        #    kb_stats 不给模型（排障用不上，只会诱使模型多调一次）。
+        by_name = {getattr(t, "name", ""): t for t in all_kb}
+        for want in ("kb_lookup", "kb_search"):
+            if want in by_name:
+                kb_tools.append(by_name[want])
     except Exception as e:
         logger.warning(f"kb MCP 工具加载失败（仅走 HTTP 通道）: {type(e).__name__}: {e}")
 
-    # HTTP 通道优先：放列表最前，提示词里也写成首选
+    tools: List[Any] = list(kb_tools)
+    # HTTP 深度通道放最后（提示词里只在用户要求深度分析/快路径证据不足时用）
     try:
         from src.capabilities import agentic_rag
         if agentic_rag.available():
-            tools.insert(0, agentic_rag.agentic_rag_query)
+            tools.append(agentic_rag.agentic_rag_query)
     except Exception as e:
         logger.warning(f"Agentic RAG 通道不可用: {type(e).__name__}: {e}")
 

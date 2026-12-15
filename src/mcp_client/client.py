@@ -265,7 +265,14 @@ class _Runner:
                     "message": f"MCP 调用超时（>{settings.mcp_timeout + 5}s）"}
 
     async def call(self, tool: str, args: Dict[str, Any]) -> Any:
-        return await self._submit(lambda: self._conn.call(tool, args))
+        import time as _time
+        t0 = _time.perf_counter()
+        res = await self._submit(lambda: self._conn.call(tool, args))
+        ms = (_time.perf_counter() - t0) * 1000
+        if ms >= 1000:
+            # 慢工具调用留痕：排查「用户为啥等了 100 秒」时能直接看到是哪次 MCP 调用
+            logger.info("[mcp] %s.%s %.0fms", self.name, tool, ms)
+        return res
 
     async def list_tools(self) -> List[ToolSpec]:
         r = await self._submit(self._conn.list_tools)

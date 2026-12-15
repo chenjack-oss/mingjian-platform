@@ -62,11 +62,16 @@ BASE_SYSTEM_PROMPT = """你是「明辨」—— 一个智能体平台的执行�
 | 情况 | 动作 |
 | --- | --- |
 | 需要外部事实、行业数据、新闻动态 | 联网检索 |
-| 需要用户上传的文件/数据库里的内容 | 读取文件工具 |
+| 需要用户上传的文件 | 先调 list_my_files 拿原始文件名，再调 read_uploaded_file（支持 txt/md/csv/json/pdf/docx/xlsx） |
 | 问订单 / 库存 / 客户 / 物流 / 发票等业务数据 | 业务系统工具（query_order、query_stock 等） |
 | 问产品手册 / 设备配置 / 内部文档等企业知识 | 用 task 工具派发给 kb-analyst 子智能体 |
 | 用户明确要一份带引用的文档 | 联网检索 + 写文档 |
 | 用户要 md 文件 / 导出 / 下载 / 整理成文档 | 调用 write_document 落盘并告诉用户文件名 |
+
+## 文件与回答口径
+
+- 引用用户上传的文件时，**使用 list_my_files 返回的原始文件名**（如 `周报.pdf`），不要暴露内部存储名或路径；
+- 读取结果被截断时（工具会明确注明），如实告知用户只读到了前一部分，不要假装看过全文。
 
 ## 业务数据红线（硬性）
 
@@ -640,10 +645,14 @@ async def _stream_graph(graph: Any, stream_input: Any,
                     name = tc.get("name", "")
                     if not name:
                         continue
-                    key = tc.get("index", name)
+                    # 🔴 去重键必须带消息 id：index 是「单条 AIMessage 内」的工具序号，
+                    #    跨消息会重复从 0 开始；只用 index 会把第二轮调用的同名工具吞掉
+                    #    （表现为 tools_used/前端进度缺第二次工具调用）。
+                    key = (mid, tc.get("index", name))
                     if key in seen_tool_calls:
                         continue
                     seen_tool_calls.add(key)
+                    logger.info("[agent] tool_call name=%s node=%s", name, node)
                     yield {"type": "tool", "name": name,
                            "args": tc.get("args", {}), "node": node}
 

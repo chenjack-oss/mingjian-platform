@@ -148,15 +148,16 @@
 | 11-03 | 断点续跑 L4 | `src/resume/`（13 文件）：kill worker → 心跳断 120s → reaper 判 `stalled` → 按 checkpoint 位置续跑 → `success`，全程无人工干预（retry 0→1，耗时 90s）。工具副作用按 `idempotency.py` 做 exactly-once 保护 |
 | 11-04 | 四层记忆 + 五信号检索 | `src/agent/memory.py`：语义（fact/preference）/ 情节（episode）/ 反思（episode→事实沉淀）/ 图（实体关系多跳）。存储 ADD-only 保时间线，**检索用 BGE-M3 dense + sparse + 实体命中 + importance + recency 五信号排序**，注入从「全量前 20 条」改为「按 query 检索 top-5」 |
 | 11-23 | 记忆系统闭环 + 度量 + 观测 | 记忆系统补全生命周期：主动查询工具（`memory_search`/`memory_entities`）、episode 过期清理（`cleanup_stale_episodes`）、语义去重（`_DEDUP_SIM_THRESHOLD`，防 ADD-only 冗余）、org 级记忆也走语义检索；建 `scripts/benchmark/`（记忆召回评测 Recall@K/MRR + 基线对比 `compare.py`）；记忆读写/路由决策/MCP 降级全链路 trace 可观测 |
+| 12-16 | P0 真实使用体验修复 | ①上传文件断链：首页上传后切对话态、显示系统提示+会话文件条（下载/删除）、修复 sid 非空导致主输入框失效；`list_my_files/read_uploaded_file` 对外用原始文件名；②文档解析：支持 txt/md/csv/json/pdf/docx/xlsx（pypdf/python-docx/openpyxl）、GBK 文本、2 万字截断明确提示；③知识库快路径：kb-analyst 默认 `kb_lookup`（热态毫秒级）再归纳，慢的 `kb_search`/`agentic_rag_query` 仅作深度兜底，并限制只调用一次；④流式交互：工具名中文化 + 心跳进度与计时、停止生成（AbortController+后端显式关闭内层流）、失败重试、busy 防 Enter 重入、智能滚动；总超时 `MJ_CHAT_TIMEOUT=180s`，客户端断开落库部分答案（`degradation=client_aborted`）；修复 tool 事件去重键吞第二次同名工具调用的问题；MCP 慢调用日志。新增 10 条测试 |
 | 12-16 | md 文件交付修复 + 工具网关高危修复 | ①auto 模式要 md 文件只回 Markdown 文本：提示词/`write_document` 描述补「md 文件/导出/下载」触发规则；②`stream.py` 在 `ctx.reset()` 之后才收集产物（用户目录退化成 anonymous/default → artifacts 恒为空），改为 reset 前收集；③产物新增 `GET /v1/sessions/{sid}/artifacts/{name}` 下载（会话归属 + 防路径穿越 + 禁上传文件冒名）与前端文件卡片；④**Tool Gateway `wrap_tools_with_authz` 循环闭包晚绑定（所有工具实际都调用最后一个工具的函数）**，改工厂函数修复并加 sync/async 回归测试；⑤deepagents 内置虚拟文件工具（`write_file` 等写入 StateBackend 不落盘，模型会假装已生成文件）用 `HarnessProfile.excluded_tools` 排除，文件读写统一走 `write_document`；产物扫描排除上传文件、不再外泄服务器路径；修复 write_document 双 H1 标题。新增 10 条测试 |
 | 12-16 | 请求级模型选择 + UI 重构 | `src/llm/model_catalog.py`：10 个可选模型（DeepSeek 直连 1 + 百炼 9，含 `deepseek-v4.1-flash-1214`），请求带 `model` 即按目录解析供应商端点+密钥；ContextVar 透传到 `build_model`，缓存键/幂等键/记账模型标签都含模型；`GET /v1/models` 输出目录（不含密钥，`ready` 如实反映 Key 是否配置）；前端档位/推理强度拆成两段独立 pill 控件，模型改为浮层选择器（10 项 + 说明/标签，未配 Key 的禁用）。18 条单测覆盖目录/上下文/构造/幂等/API |
-| 11-29 | 指标分层 + 面板 + CI | ①`mj_authz_denied_total{level}` 改成在**拒绝发生的那一层**上报（auth/tool/resource/param）——此前统一记成 `tool`，把「越权卡在哪一层」这个最有用的信号抹平了；②`deploy/observability/`：Prometheus 抓取 + Grafana provisioning + 总览面板（四组：总览/延迟/权限/模型，含抓取健康面板，避免把「没流量」看成「没错误」）；③`.github/workflows/ci.yml`：pytest 241 用例 + 8 个脚本式自检 + 密钥形态扫描 |
+| 11-29 | 指标分层 + 面板 + CI | ①`mj_authz_denied_total{level}` 改成在**拒绝发生的那一层**上报（auth/tool/resource/param）——此前统一记成 `tool`，把「越权卡在哪一层」这个最有用的信号抹平了；②`deploy/observability/`：Prometheus 抓取 + Grafana provisioning + 总览面板（四组：总览/延迟/权限/模型，含抓取健康面板，避免把「没流量」看成「没错误」）；③`.github/workflows/ci.yml`：pytest 251 用例 + 8 个脚本式自检 + 密钥形态扫描 |
 
 ### 可观测性与 CI
 
 - **`/metrics`**（Prometheus exposition）：HTTP 请求数/延迟、工具 allow-deny、分层拒绝、记忆注入模式、LLM 调用。label 只放可枚举维度，`user_id`/`query`/`doc_id` 绝不进 label。
 - **Grafana 面板**：`docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d` → http://localhost:3000。面板 JSON 在仓库里，容器重建不丢。详见 [`deploy/observability/README.md`](deploy/observability/README.md)。
-- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 8 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（241 用例）+ `python -m tests.run_scripts`（8 文件）。
+- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 8 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（251 用例）+ `python -m tests.run_scripts`（8 文件）。
 
 三条贯穿始终的取舍：
 
@@ -217,7 +218,7 @@ Agent 只能「请求」，不能「授权」。LLM 会被 prompt 注入骗着�
 ### 诚实缺口（已知边界）
 
 - **KB 检索无 chunk 级 AC**：`kb_search` 不带用户身份，chunk 过滤在 RAG 侧，不在明辨网关。
-- 权限用例 34 条（abac 13 + gateway 11 + audit 5 + rebac 5）+ metrics 6 = 40；全库 **241** pytest + 8 脚本式自检全绿。
+- 权限用例 34 条（abac 13 + gateway 11 + audit 5 + rebac 5）+ metrics 6 = 40；全库 **251** pytest + 8 脚本式自检全绿。
 
 ---
 

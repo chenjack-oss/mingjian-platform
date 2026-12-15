@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 from langchain_core.tools import tool
 
@@ -27,6 +27,17 @@ from src import context
 from src.capabilities import citation_guard
 from src.config import settings
 from src.identity.namespace import storage_dir
+
+# 单次读取上限（字符）：超过会截断并明确告知模型/用户，而不是静默丢内容
+MAX_READ_CHARS = int(os.getenv("MJ_FILE_READ_CHARS", "20000"))
+# 解析大 Excel/PDF 时的保护上限，避免一个超大文件拖死进程
+_MAX_EXTRACT_CHARS = 400_000
+
+_TEXT_EXTS = {
+    ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".log",
+    ".yaml", ".yml", ".xml", ".html", ".htm", ".ini", ".conf",
+    ".py", ".js", ".ts", ".java", ".sql", ".sh",
+}
 
 _SAFE_NAME = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff._-]+")
 # 上传文件落盘名 = f_<16位hex>_<原文件名>（见 api/server.py upload_file）。
@@ -54,27 +65,165 @@ def _session_dir() -> Path:
     return p
 
 
+def _decode_bytes(data: bytes) -> str:
+    """文本解码：UTF-8（含 BOM）优先，失败回退 GB18030（Windows 中文文本常见）。"""
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def extract_text(path: Path) -> str:
+    """按扩展名抽取文件文本。解析失败抛异常，由调用方转成明确错误信息。"""
+    suffix = path.suffix.lower()
+    if suffix in _TEXT_EXTS:
+        return _decode_bytes(path.read_bytes())
+
+    if suffix == ".pdf":
+        from pypdf import PdfReader
+        reader = PdfReader(str(path))
+        out: List[str] = []
+        total = 0
+        for i, page in enumerate(reader.pages):
+            txt = (page.extract_text() or "").strip()
+            if not txt:
+                continue
+            block = f"--- 第 {i + 1} 页 ---\n{txt}"
+            out.append(block)
+            total += len(block)
+            if total >= _MAX_EXTRACT_CHARS:
+                break
+        return "\n\n".join(out)
+
+    if suffix == ".docx":
+        from docx import Document
+        doc = Document(str(path))
+        out: List[str] = []
+        for para in doc.paragraphs:
+            t = (para.text or "").strip()
+            if t:
+                out.append(t)
+        for ti, table in enumerate(doc.tables):
+            out.append(f"--- 表格 {ti + 1} ---")
+            for row in table.rows:
+                cells = [(c.text or "").strip().replace("\n", " ") for c in row.cells]
+                if any(cells):
+                    out.append(" | ".join(cells))
+            if sum(len(x) for x in out) >= _MAX_EXTRACT_CHARS:
+                break
+        return "\n".join(out)
+
+    if suffix in (".xlsx", ".xlsm"):
+        from openpyxl import load_workbook
+        wb = load_workbook(filename=str(path), read_only=True, data_only=True)
+        out: List[str] = []
+        total = 0
+        try:
+            for ws in wb.worksheets:
+                out.append(f"--- 工作表：{ws.title} ---")
+                for row in ws.iter_rows(values_only=True):
+                    vals = ["" if v is None else str(v) for v in row]
+                    while vals and vals[-1] == "":
+                        vals.pop()
+                    if not vals:
+                        continue
+                    line = " | ".join(vals)
+                    out.append(line)
+                    total += len(line) + 1
+                    if total >= _MAX_EXTRACT_CHARS:
+                        break
+                if total >= _MAX_EXTRACT_CHARS:
+                    break
+        finally:
+            try:
+                wb.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return "\n".join(out)
+
+    if suffix == ".xls":
+        raise ValueError("旧版 .xls 暂不支持，请另存为 .xlsx 后重新上传")
+
+    # 未知后缀：能当文本读就给文本，二进制明确报错，不返回乱码
+    data = path.read_bytes()
+    if b"\x00" in data[:4096]:
+        raise ValueError(f"暂不支持解析 {suffix or '该'} 格式的文件（支持 txt/md/csv/json/pdf/docx/xlsx）")
+    return _decode_bytes(data)
+
+
+def _resolve_uploaded(filename: str) -> Tuple[Path, str]:
+    """把用户/模型给的文件名解析成磁盘路径：优先按 files 表里的**原始文件名**匹配。
+
+    存储名是 f_<hex>_<原文件名>，对模型必须只暴露原始文件名，避免回答里念出内部前缀。
+    也兼容直接传存储名（旧行为/排障）。
+    """
+    raw = (filename or "").strip()
+    base = os.path.basename(raw)
+    try:
+        from src.db import repo
+        uid = context.get_user_id()
+        sid = context.get_session_id()
+        if uid and sid:
+            for rec in repo.list_files(uid, sid):
+                sp = Path(rec["storage_path"])
+                if rec["filename"] == base or sp.name == base:
+                    if sp.exists():
+                        return sp, rec["filename"]
+    except Exception:  # noqa: BLE001 无 DB 上下文（脚本自检）走目录
+        pass
+    return _session_dir() / _safe_filename(base), base
+
+
 @tool
 def list_my_files() -> Dict[str, Any]:
-    """列出当前会话里已上传的文件（只有本用户本会话的）。"""
-    d = _session_dir()
+    """列出当前会话里已上传的文件（返回原始文件名，可直接传给 read_uploaded_file）。"""
     files: List[Dict[str, Any]] = []
-    for p in sorted(d.iterdir()):
-        if p.is_file():
-            files.append({"name": p.name, "size": p.stat().st_size})
+    try:
+        from src.db import repo
+        uid = context.get_user_id()
+        sid = context.get_session_id()
+        if uid and sid:
+            for rec in repo.list_files(uid, sid):
+                sp = Path(rec["storage_path"])
+                if sp.exists():
+                    files.append({
+                        "name": rec["filename"],
+                        "size": int(rec["size"] or sp.stat().st_size),
+                    })
+    except Exception:  # noqa: BLE001
+        files = []
+    if not files:
+        # 无 DB 场景兜底：只列上传文件（f_ 前缀），不把生成产物当上传文件
+        d = _session_dir()
+        for p in sorted(d.iterdir()):
+            if p.is_file() and is_uploaded_name(p.name):
+                files.append({"name": p.name, "size": p.stat().st_size})
     return {"count": len(files), "files": files}
 
 
 @tool
 def read_uploaded_file(filename: str) -> str:
-    """读取当前会话中已上传的文件内容。传入文件名即可（不要带路径）。"""
-    p = _session_dir() / _safe_filename(filename)
+    """读取当前会话中已上传的文件内容。传入 list_my_files 返回的文件名（不要带路径）。
+
+    支持 txt / md / csv / json / pdf / docx / xlsx 等常见格式；
+    超过 20000 字会截断并在开头明确说明。
+    """
+    p, display = _resolve_uploaded(filename)
     if not p.exists():
         return f"文件不存在：{filename}。可用文件请先用 list_my_files 查看。"
     try:
-        return p.read_text(encoding="utf-8", errors="ignore")[:20000]
-    except Exception as e:
-        return f"读取失败：{type(e).__name__} {e}"
+        text = extract_text(p)
+    except Exception as e:  # noqa: BLE001
+        return f"读取失败：{display}：{e}"
+    if not text.strip():
+        return f"文件 {display} 解析后没有可读文本（可能是扫描件或空文档）。"
+    if len(text) > MAX_READ_CHARS:
+        return (f"（文档 {display} 共约 {len(text)} 字，以下为前 {MAX_READ_CHARS} 字；"
+                f"内容已截断，如需完整内容请拆分文件或分段提问）\n\n"
+                + text[:MAX_READ_CHARS])
+    return text
 
 
 @tool

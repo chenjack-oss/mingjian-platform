@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -47,6 +48,56 @@ _CHUNK = 24
 
 def _cacheable(tier: str) -> bool:
     return settings.cache_enabled and settings.redis_on and tier in CACHEABLE_TIERS
+
+
+async def _agent_events_with_progress(query: str, history: List[Dict[str, str]],
+                                     tier: str, thread_id: str,
+                                     t0: float, timeout_sec: float
+                                     ) -> AsyncIterator[Dict[str, Any]]:
+    """转发 core.run_agent 事件，并在长时间无事件时定期产出 progress（心跳式耗时）。
+
+    为什么用队列 + wait_for：工具/子智能体执行期间 core 不会产出任何事件，
+    前端只能看到一行“思考中”干等几十秒。这里每 1.5s 补一个 progress 事件，
+    前端把已耗时显示出来；同时检查总时限，避免卡死后无限等待。
+    """
+    q: asyncio.Queue = asyncio.Queue()
+
+    async def _producer() -> None:
+        try:
+            async for ev in core.run_agent(query, history, tier, thread_id):
+                await q.put(("ev", ev))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            await q.put(("exc", e))
+        finally:
+            await q.put(("eof", None))
+
+    task = asyncio.create_task(_producer())
+    try:
+        while True:
+            if time.time() - t0 > timeout_sec:
+                yield {"type": "error",
+                       "error": f"本轮回答超过 {timeout_sec:.0f} 秒未完成，已停止。"
+                                f"请简化问题后重试，或改用「深度调研」异步执行。"}
+                break
+            try:
+                kind, item = await asyncio.wait_for(q.get(), timeout=1.5)
+            except asyncio.TimeoutError:
+                yield {"type": "progress", "elapsed": round(time.time() - t0, 1)}
+                continue
+            if kind == "eof":
+                break
+            if kind == "exc":
+                raise item
+            yield item
+    finally:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:  # noqa: BLE001
+                pass
 
 
 async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
@@ -132,29 +183,65 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
                    "elapsed_sec": 0.0}
             return
 
-        async for ev in core.run_agent(query, history, tier, thread_id):
-            t = ev.get("type")
-            if t == "token":
-                content += ev.get("text", "")
-                yield ev
-            elif t == "tool":
-                name = ev.get("name", "")
-                if name:
-                    tools_used.append(name)
-                yield {"type": "tool", "name": name, "args": ev.get("args", {})}
-            elif t == "error":
-                error = ev.get("error", "")
-                yield {"type": "error", "error": error}
-            elif t == "done":
-                # 执行核只保留最后一条 AI 消息，这里以它为准
-                content = ev.get("content", "") or content
-                usage = ev.get("usage") or {}
+        agen = _agent_events_with_progress(
+            query, history, tier, thread_id, t0, settings.chat_timeout)
+        try:
+            async for ev in agen:
+                t = ev.get("type")
+                if t == "token":
+                    content += ev.get("text", "")
+                    yield ev
+                elif t == "tool":
+                    name = ev.get("name", "")
+                    if name:
+                        tools_used.append(name)
+                    yield {"type": "tool", "name": name, "args": ev.get("args", {})}
+                elif t == "progress":
+                    yield ev
+                elif t == "error":
+                    error = ev.get("error", "")
+                    yield {"type": "error", "error": error}
+                elif t == "done":
+                    # 执行核只保留最后一条 AI 消息，这里以它为准
+                    content = ev.get("content", "") or content
+                    usage = ev.get("usage") or {}
+        except (asyncio.CancelledError, GeneratorExit):
+            # 客户端断开/用户点了停止：先显式关闭内层流（取消生产任务，别让后台继续调模型/烧 token），
+            # 再把已有内容（或中断说明）落库，刷新后不丢提问。
+            try:
+                await agen.aclose()
+            except BaseException:  # noqa: BLE001
+                pass
+            try:
+                artifacts = executor._collect_artifacts()
+            except Exception:  # noqa: BLE001
+                artifacts = []
+            if not content:
+                content = "（本轮回答被中断：连接断开或已取消，请重新发送重试）"
+            _meta = {
+                "decision": decision.to_dict(), "model": _model,
+                "elapsed_sec": round(time.time() - t0, 3),
+                "tools_used": tools_used, "artifacts": artifacts,
+                "search_used": search.usage(user_id) - search_before,
+                "ok": False, "degradation": "client_aborted",
+            }
+            try:
+                repo.add_message(session_id, user_id, "assistant", content,
+                                 tier=tier, meta=_meta)
+                repo.touch_session(session_id)
+            except Exception:  # noqa: BLE001 落库失败不能掩盖中断本身
+                pass
+            raise
         # 🔴 必须在 ctx.reset() 之前收集：_collect_artifacts 靠 ContextVar 里的
         #    user_id/session_id 定位目录，reset 之后会落到 anonymous/default 目录 → 恒为空。
         #    流式通道之前就因为这个顺序 bug 永远返回 artifacts=[]。
         artifacts = executor._collect_artifacts()
     finally:
         ctx.reset()
+
+    # 出错且没有任何文本时给一句明确的用户可读说明（而不是空气泡）
+    if error and not content:
+        content = "（本轮回答未完成，请重试或简化问题）"
 
     elapsed = round(time.time() - t0, 3)
     search_used = search.usage(user_id) - search_before

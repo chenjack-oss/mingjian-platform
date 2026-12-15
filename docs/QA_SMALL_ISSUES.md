@@ -25,6 +25,16 @@
 ### 2026-12-16 · write_document 双 H1 标题（已修）
 - 模型正文自带 `# 标题` 时，`write_document` 又拼 `# {title}` → 文首两个 H1。改为检测已有 H1 则不再前置。
 
+### 2026-12-16 · P0 真实使用场景第一批（已修）
+- **上传交互断链**：首页上传后仍停 hero，提示写入隐藏元素；`sid` 已非空导致主输入框 `send()` 读隐藏 `#input2` 完全无反应。→ 上传后 `enterChatView()`，`activeInput()` 按可见态选输入框；`#fileBar` 会话文件条（下载/删除）；文案去掉「选工具档」。
+- **原始文件名**：`list_my_files/read_uploaded_file` 通过 files 表映射回原始文件名，回答不再出现 `f_<hex>_` 内部名。
+- **文档解析**：新增 pypdf/python-docx/openpyxl；支持 txt/md/csv/json/pdf/docx/xlsx、GBK 解码；超 2 万字截断并明确告知；不支持类型给明确错误。
+- **知识库快路径**：`kb_analyst` 默认 `kb_lookup`（热态 <1s）拿证据自己归纳，`kb_search`/`agentic_rag_query` 仅作深度兜底且每任务最多一次；`kb_stats` 不再暴露给模型。实测同一电池问题由 >100~135s 降到 14~44s（44s 为首次冷启动含预热），第二问 13.9s 完成。
+- **流式体验**：工具名中文映射 + 服务端 1.5s 心跳 progress + 前端 500ms 计时；停止生成（AbortController + 后端 `agen.aclose()` 取消生产任务）；失败/中断给「重试」；`sending` 防 Enter 重入；智能滚动（上翻不被拽回）；总超时 `MJ_CHAT_TIMEOUT=180`；客户端断开落库部分答案（`client_aborted`）。
+- **工具事件去重 bug**：`seen_tool_calls` 只用 index，跨消息同名工具第二次调用被吞 → 改为 `(message_id, index)`。
+- **MCP 慢调用日志**：>=1s 记录工具与耗时（生产排障用）。
+- 测试：`tests/test_files_upload.py`（7）+ `tests/test_stream_resilience.py`（3）；全量 **251 passed** + 8 脚本自检。
+
 ## 待办（按优先级）
 - [ ] P1 **auto 档 vs research 档**：深度调研的 orchestrator 规划、4 个子智能体、异步任务只在 `research` 档触发；若 UI 隐藏档位需先补自动识别/轻量入口（见 12-16 档位隐藏可行性分析）。
 - [ ] P2 **历史数据清洗**：旧消息 `meta.artifacts` 里仍带 `path` 字段（新代码已不返回）；前端不展示，可选做一次性清洗。

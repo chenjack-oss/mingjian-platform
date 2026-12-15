@@ -25,6 +25,10 @@ python-dotenv>=1.0
 
 # 文件上传（FastAPI 解析 multipart 必装，缺了会在导入阶段直接 RuntimeError）
 python-multipart>=0.0.9
+# 上传文档解析：PDF / Word / Excel（txt/md/csv 等直接读，不需要额外库）
+pypdf>=4
+python-docx>=1.1
+openpyxl>=3.1
 
 # 图存储（M5）：Neo4j 驱动（可选，未配 NEO4J_URI 时 graph_memory 降级跳过）
 neo4j>=5.0
