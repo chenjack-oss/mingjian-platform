@@ -424,6 +424,12 @@ class SendMessageIn(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+class FeedbackIn(BaseModel):
+    rating: int = Field(..., description="+1 有用 / -1 没用")
+    comment: str = Field("", max_length=2000)
+    reason_tag: str = Field("", max_length=64)
+
+
 @app.post("/v1/sessions")
 async def create_session(body: CreateSessionIn, user: Dict = Depends(auth.current_user)):
     if body.preferred_tier not in [AUTO, *ALL_TIERS]:
@@ -658,6 +664,32 @@ async def stream_message(session_id: str, body: SendMessageIn,
         headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache",
                  "Connection": "keep-alive"},
     )
+
+
+# ---------------------------------------------------------------------------
+# 反馈（在线闭环 P0）：用户对 assistant 消息的 👍/👎
+# ---------------------------------------------------------------------------
+@app.post("/v1/messages/{message_id}/feedback")
+async def submit_feedback(message_id: int, body: FeedbackIn,
+                          user: Dict = Depends(auth.current_user)):
+    if body.rating not in (1, -1):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "rating 必须是 1 或 -1")
+    try:
+        fb = repo.add_feedback(user["id"], message_id, body.rating,
+                               body.comment.strip(), body.reason_tag.strip())
+    except repo.NotFound:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "消息不存在")
+    except repo.Forbidden:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权评价该消息")
+    return {"feedback": fb}
+
+
+@app.get("/v1/feedback", dependencies=[Depends(auth.require_admin)])
+async def list_feedback(limit: int = 100, rating: Optional[int] = None):
+    if rating not in (None, 1, -1):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "rating 只能是 1 / -1")
+    rows = repo.list_feedback(limit=min(max(limit, 1), 500), rating=rating)
+    return {"count": len(rows), "feedback": rows}
 
 
 # ---------------------------------------------------------------------------

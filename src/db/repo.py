@@ -17,9 +17,9 @@ from typing import Any, Dict, List, Optional
 import sqlalchemy as sa
 
 from src.db import engine as db
-from src.db.engine import (audit, entities, files, memories, memory_entities,
-                           memory_extracts, messages, org_members, orgs,
-                           sessions, tasks, usage, users)
+from src.db.engine import (audit, entities, feedback, files, memories,
+                           memory_entities, memory_extracts, messages,
+                           org_members, orgs, sessions, tasks, usage, users)
 from src.identity import keys
 from src.config import settings
 
@@ -214,6 +214,55 @@ def list_messages(user_id: str, session_id: str, limit: int = 200) -> List[Dict[
         .order_by(messages.c.id.asc())
     )
     return rows[-limit:] if limit else rows
+
+
+# ---------------------------------------------------------------------------
+# 反馈（在线闭环 P0）：用户对 assistant 消息的 +1/-1 评价
+# ---------------------------------------------------------------------------
+def get_message(user_id: str, message_id: int) -> Dict[str, Any]:
+    """按 id 取单条消息并校验归属（与 get_session 同口径：不存在 404 / 越权 403）。"""
+    row = db.fetch_one(messages.select().where(messages.c.id == message_id))
+    if row is None:
+        raise NotFound(f"消息不存在: {message_id}")
+    if str(row["user_id"]) != str(user_id):
+        raise Forbidden(f"无权操作该消息: {message_id}")
+    return row
+
+
+def add_feedback(user_id: str, message_id: int, rating: int,
+                 comment: str = "", reason_tag: str = "") -> Dict[str, Any]:
+    """新建或更新反馈（同用户同消息只保留一条）。rating 只接受 +1 / -1。"""
+    if rating not in (1, -1):
+        raise ValueError("rating 必须是 1 或 -1")
+    msg = get_message(user_id, message_id)
+    existing = db.fetch_one(
+        feedback.select().where(feedback.c.message_id == message_id,
+                                feedback.c.user_id == user_id)
+    )
+    if existing:
+        db.execute(feedback.update().where(feedback.c.id == existing["id"]).values(
+            rating=rating, comment=comment or "", reason_tag=reason_tag or "",
+            updated_at=sa.func.now(),
+        ))
+        fb_id = int(existing["id"])
+    else:
+        db.execute(feedback.insert().values(
+            message_id=message_id, session_id=msg["session_id"], user_id=user_id,
+            rating=rating, comment=comment or "", reason_tag=reason_tag or "",
+        ))
+        row = db.fetch_one(sa.select(sa.func.max(feedback.c.id)))
+        fb_id = int(list(row.values())[0] or 0) if row else 0
+    return {"id": fb_id, "message_id": message_id, "session_id": msg["session_id"],
+            "user_id": user_id, "rating": rating, "comment": comment or "",
+            "reason_tag": reason_tag or ""}
+
+
+def list_feedback(limit: int = 100, rating: Optional[int] = None) -> List[Dict[str, Any]]:
+    """管理侧列出反馈（新→旧）；rating 为空则不过滤。"""
+    stmt = feedback.select()
+    if rating in (1, -1):
+        stmt = stmt.where(feedback.c.rating == rating)
+    return db.fetch_all(stmt.order_by(feedback.c.id.desc()).limit(limit))
 
 
 def recent_turns(user_id: str, session_id: str, turns: int,

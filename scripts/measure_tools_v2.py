@@ -30,6 +30,7 @@ from typing import Any, Dict, List
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.eval_harness import called_tool_names, param_hit, run_question  # noqa: E402
+from scripts.stats import format_ci, pass_metrics, wilson_ci  # noqa: E402
 from src.agent.core import build_model  # noqa: E402
 from src.config import settings  # noqa: E402
 from src.mcp_client import client as mcp  # noqa: E402
@@ -64,7 +65,12 @@ def _verdict(expect: List[str], got: List[str], accept: List[List[str]] = None) 
 async def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--tiers", default="single_tool,multi_tool,no_tool,multi_turn")
+    ap.add_argument("--repeat", type=int, default=1,
+                    help="同一题重复跑 k 次（统计稳定性：pass^k / pass@k / flaky）")
     args = ap.parse_args()
+    if args.repeat < 1:
+        print("❌ --repeat 必须 >= 1")
+        return 1
     tiers = set(args.tiers.split(","))
 
     rows = [json.loads(l) for l in open(EVAL_SET, encoding="utf-8") if l.strip()]
@@ -78,27 +84,33 @@ async def main() -> int:
     print(f"工具数 {len(tools)}｜模型 {settings.llm_model}\n")
 
     per_q: List[Dict[str, Any]] = []
+    runs_by_id: Dict[str, List[bool]] = defaultdict(list)
     t0 = time.time()
+    total_runs = len(rows) * args.repeat
+    run_idx = 0
     for i, r in enumerate(rows, 1):
         # multi_turn 的 expect_tools 是按轮嵌套的 [[t1],[t2]]，拍平做集合比对
         raw_expect = r["expect_tools"]
         expect = [t for grp in raw_expect if isinstance(grp, list) for t in grp] \
             if raw_expect and isinstance(raw_expect[0], list) else list(raw_expect)
 
-        trace = await run_question(model, tools, question=r.get("question", ""),
-                                   turns=r.get("turns"))
-        got = called_tool_names(trace)
-        verdict = _verdict(expect, got, accept=r.get("accept"))
-        phit = param_hit(trace, r.get("expect_args") or {})
-        per_q.append({
-            "id": r["id"], "tier": r["tier"], "expect": expect, "got": got,
-            "verdict": verdict, "param_hit": phit,
-            "steps": trace["steps"], "truncated": trace["truncated"],
-            "elapsed_s": trace["elapsed_s"],
-        })
-        flag = {"exact": "✅", "over_call": "🟡", "missed": "🟡"}.get(verdict, "🔴")
-        print(f"[{i:3d}/{len(rows)}] {flag} {r['id']} {r['tier']:<12} {verdict:<10} "
-              f"expect={expect} got={got} ({trace['elapsed_s']}s)")
+        for rep in range(args.repeat):
+            run_idx += 1
+            trace = await run_question(model, tools, question=r.get("question", ""),
+                                       turns=r.get("turns"))
+            got = called_tool_names(trace)
+            verdict = _verdict(expect, got, accept=r.get("accept"))
+            phit = param_hit(trace, r.get("expect_args") or {})
+            per_q.append({
+                "id": r["id"], "tier": r["tier"], "run": rep, "expect": expect, "got": got,
+                "verdict": verdict, "param_hit": phit,
+                "steps": trace["steps"], "truncated": trace["truncated"],
+                "elapsed_s": trace["elapsed_s"],
+            })
+            runs_by_id[r["id"]].append(verdict == "exact")
+            flag = {"exact": "✅", "over_call": "🟡", "missed": "🟡"}.get(verdict, "🔴")
+            print(f"[{run_idx:4d}/{total_runs}] {flag} {r['id']} {r['tier']:<12} {verdict:<10} "
+                  f"expect={expect} got={got} ({trace['elapsed_s']}s)")
 
     # ---- 汇总 ----
     by_tier: Dict[str, Counter] = defaultdict(Counter)
@@ -118,7 +130,22 @@ async def main() -> int:
         "param_precision": round(param_ok / param_tot, 4) if param_tot else None,
         "truncated": sum(1 for q in per_q if q["truncated"]),
         "by_tier": {t: dict(c) for t, c in by_tier.items()},
+        "repeat": None,
     }
+    # 统计区间：Wilson 95% CI（与 e2e_eval 统一口径）
+    if n:
+        lo, hi = wilson_ci(exact, n)
+        summary["tool_accuracy_ci95"] = [round(lo, 4), round(hi, 4)]
+        summary["tool_accuracy_formatted"] = format_ci(exact, n)
+    if param_tot:
+        plo, phi = wilson_ci(param_ok, param_tot)
+        summary["param_precision_ci95"] = [round(plo, 4), round(phi, 4)]
+    if args.repeat > 1:
+        complete = {qid: v for qid, v in runs_by_id.items() if len(v) == args.repeat}
+        incomplete = sorted(set(runs_by_id) - set(complete))
+        rs = pass_metrics(list(complete.values()), ids=list(complete.keys()))
+        rs["incomplete_ids"] = incomplete
+        summary["repeat"] = {"k": args.repeat, **rs}
 
     print("\n=== L1 汇总 ===")
     print(f"工具选择准确率(exact) {summary['tool_accuracy']:.1%}｜"
@@ -135,7 +162,8 @@ async def main() -> int:
         "summary": summary,
         "per_q": per_q,
         "params": {"model": settings.llm_model, "tool_count": len(tools),
-                   "mcp_session": settings.mcp_session, "eval_set": EVAL_SET.name},
+                   "mcp_session": settings.mcp_session, "eval_set": EVAL_SET.name,
+                   "repeat": args.repeat},
     }
     OUT_DIR.mkdir(exist_ok=True)
     out = OUT_DIR / f"eval_l1_{time.strftime('%Y%m%d_%H%M%S')}.json"

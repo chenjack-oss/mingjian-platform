@@ -73,6 +73,21 @@ messages = sa.Table(
     sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
 )
 
+# 在线闭环（2026-12-16）：用户对单条 assistant 消息的反馈（+1/-1）。
+# 同一用户对同一消息只留一条（重复提交走 upsert），供 collect_badcases 回流回归集。
+feedback = sa.Table(
+    "feedback", metadata,
+    sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
+    sa.Column("message_id", sa.Integer, sa.ForeignKey("messages.id"), nullable=False, index=True),
+    sa.Column("session_id", sa.String(64), nullable=False, index=True),
+    sa.Column("user_id", sa.String(64), sa.ForeignKey("users.id"), nullable=False, index=True),
+    sa.Column("rating", sa.SmallInteger, nullable=False),            # +1 有用 / -1 无用
+    sa.Column("comment", sa.Text, nullable=True),
+    sa.Column("reason_tag", sa.String(64), nullable=True),
+    sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+)
+
 files = sa.Table(
     "files", metadata,
     sa.Column("id", sa.String(64), primary_key=True),            # f_xxxx
@@ -383,6 +398,12 @@ def _migrate_add_column_if_missing() -> None:
             "phase_timings": "JSON",
             "interrupt_count": "INTEGER NOT NULL DEFAULT 0",
             "retry_count": "INTEGER NOT NULL DEFAULT 0",
+        },
+        "usage": {
+            # P-4 成本核算：token 记账要记模型名，成本换算才能按模型区分单价。
+            # 🔴 2026-12-11 修复：代码给 usage 加了 model 列，但本迁移映射漏了这张表 →
+            #    旧库升级后 INSERT 报 "table usage has no column named model"（接口 500）。
+            "model": "VARCHAR(64)",
         },
         "memories": {
             # 记忆向量化（2026-11-03 补）：dense 向量（JSON）+ sparse 词项权重 + 事件发生时间 + reflection 标记

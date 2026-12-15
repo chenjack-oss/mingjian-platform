@@ -118,6 +118,11 @@
   .msg.sys{align-items:center}
   .msg.sys .bubble{background:var(--ok-soft);color:var(--ok);font-size:12.5px}
   .meta{font-size:12px;color:var(--muted);margin-top:4px;display:flex;gap:8px;flex-wrap:wrap}
+  .fb{display:flex;gap:6px;margin-top:6px;align-items:center}
+  .fb-btn{border:1px solid var(--line);background:transparent;color:var(--muted);
+          font-size:12px;border-radius:999px;padding:2px 10px;cursor:pointer}
+  .fb-btn:hover{border-color:var(--brand);color:var(--brand)}
+  .fb-done{font-size:12px;color:var(--muted)}
   .meta .tag{background:var(--hover);border-radius:5px;padding:0 6px}
   .meta .bad{background:var(--warn-soft);color:var(--warn)}
   /* 任务态下的操作按钮（取消 / 重试）：沿用 tag 的尺寸，但要能点、要有 hover 反馈 */
@@ -472,7 +477,7 @@ async function openSession(id, title){
   if(!r.ok) return;
   const d = await r.json();
   $('log').innerHTML='';
-  (d.messages||[]).forEach(m=>paint(m.role, m.content, m.tier, m.meta));
+  (d.messages||[]).forEach(m=>paint(m.role, m.content, m.tier, m.meta, m.id));
   $('log').scrollTop = $('log').scrollHeight;
   refreshList();
 }
@@ -480,7 +485,7 @@ async function openSession(id, title){
 function showChat(){ showView('chat'); }
 
 /* ---------- 消息渲染 ---------- */
-function paint(role, content, tier, meta_){
+function paint(role, content, tier, meta_, messageId){
   const w = document.createElement('div');
   w.className = 'msg' + (role==='user'?' me':(role==='system'?' sys':''));
   if(role!=='system'){
@@ -501,8 +506,34 @@ function paint(role, content, tier, meta_){
       + (meta_.degradation? '<span class="tag bad">降级: '+meta_.degradation+'</span>':'');
     w.appendChild(m);
   }
+  if(role==='assistant' && messageId) addFeedbackUI(w, messageId);
   $('log').appendChild(w);
   $('log').scrollTop = $('log').scrollHeight;
+}
+/* 在线反馈：对 assistant 消息点 👍/👎 → POST /v1/messages/{id}/feedback（幂等 upsert） */
+function addFeedbackUI(w, messageId){
+  if(!messageId || w.querySelector('.fb')) return;
+  const box = document.createElement('div'); box.className='fb';
+  const mk = (rating, label) => {
+    const btn = document.createElement('button');
+    btn.className='fb-btn'; btn.type='button'; btn.textContent=label;
+    btn.onclick = async () => {
+      btn.disabled = true;
+      try{
+        const r = await api('/v1/messages/'+messageId+'/feedback',
+          {method:'POST', body:JSON.stringify({rating:rating})});
+        if(r.ok){
+          box.innerHTML = '<span class="fb-done">'+(rating>0?'👍 已标记有用':'👎 已标记没用')+'</span>';
+        }else{
+          btn.textContent = '反馈失败'; btn.disabled = false;
+        }
+      }catch(e){ btn.textContent = '网络错误'; btn.disabled = false; }
+    };
+    return btn;
+  };
+  box.appendChild(mk(1,'👍 有用'));
+  box.appendChild(mk(-1,'👎 没用'));
+  w.appendChild(box);
 }
 function tierLabel(t){
   const x = (tiers||[]).find(y=>y.id===t);
@@ -612,6 +643,7 @@ async function streamSend(s, body, tier){
     + ((done.tools_used&&done.tools_used.length)? '<span class="tag">工具: '+done.tools_used.join(' / ')+'</span>':'')
     + (meta_.cached? '<span class="tag">缓存命中</span>':'')
     + (meta_.degradation? '<span class="tag bad">降级: '+meta_.degradation+'</span>':'');
+  addFeedbackUI(h.w, done.message_id);
 }
 
 /* ---------- 发送 ---------- */
@@ -674,12 +706,12 @@ async function send(text){
       }
     }else if(d.task && d.result){
       // eager（服务端没配 Redis 时内联执行）：任务已跑完，结果直接带回来了
-      paint('assistant', d.result.content, d.result.tier, d.result.meta);
+      paint('assistant', d.result.content, d.result.tier, d.result.meta, d.result.message_id);
     }else if(d.task){
       // 202：任务已受理，转入轮询。research 档实测 40~50 秒，同步等会把页面卡死
       await trackTask(d.task);
     }else{
-      paint('assistant', d.content, d.tier, d.meta);
+      paint('assistant', d.content, d.tier, d.meta, d.message_id);
     }
     $('title').textContent = v.slice(0,20) || '新对话';
     refreshList();
@@ -818,6 +850,7 @@ async function trackTask(task){
         + (mt.search_used? '<span class="tag">检索 '+mt.search_used+' 次</span>':'')
         + (mt.tools_used&&mt.tools_used.length? '<span class="tag">工具: '+mt.tools_used.join(' / ')+'</span>':'');
     }
+    addFeedbackUI(w, res.message_id);
     return;
   }
 

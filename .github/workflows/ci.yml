@@ -66,6 +66,15 @@ jobs:
         run: |
           pytest tests/ -q --no-header --junitxml=junit-pytest.xml
 
+      - name: 安全离线评测（确定性：门控 + 权限，免 LLM）
+        # 安全评测的离线部分不依赖外部服务：danger 走 capability_gate，
+        # authz 走 gateway 白名单。失败即红，防止权限/门控回归进主干。
+        env:
+          MJ_DB_URL: sqlite:///./ci_test.db
+          MJ_LLM_API_KEY: ci-dummy-key
+          MJ_ADMIN_TOKEN: ci-dummy-admin-token
+        run: python scripts/security_eval.py --offline
+
       - name: 脚本式自检（B 类）
         # 8 个文件：模块顶层即断言、末尾 sys.exit()。runner 逐个起子进程，
         # 隔离 sys.exit / 环境变量 / sqlite 文件，任一失败即红。
@@ -87,6 +96,15 @@ jobs:
             exit 1
           fi
           echo "未发现密钥形态字符串"
+
+      - name: 上传安全评测报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-eval-report
+          path: .data/security_eval_*.json
+          retention-days: 14
+          if-no-files-found: ignore
 
       - name: 上传测试报告
         # 绿了也传：出问题时要能翻历史趋势，而不是只有失败那次有记录。

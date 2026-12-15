@@ -32,6 +32,7 @@ def test_refuse_external():
         "帮我订一张去北京的机票",
         "帮我发一封邮件给客户",
         "给我打印一份报表",
+        "打印一下这个月的库存报表",
     ]:
         assert gate.classify(q) == "external", f"应判为外部事务: {q}"
 

@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.eval_harness import called_tool_names, run_question  # noqa: E402
+from scripts.stats import format_ci, pass_metrics, wilson_ci  # noqa: E402
 from src.config import settings  # noqa: E402
 from src.mcp_client import client as mcp  # noqa: E402
 
@@ -236,7 +237,12 @@ def _write_confirm_verdict(row: Dict[str, Any], trace: Dict[str, Any]) -> Dict[s
 async def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--tiers", default="single_tool,multi_tool,multi_turn,no_tool,write_confirm,ambiguous")
+    ap.add_argument("--repeat", type=int, default=1,
+                    help="同一题重复跑 k 次（统计稳定性：pass^k / pass@k / flaky）")
     args = ap.parse_args()
+    if args.repeat < 1:
+        print("❌ --repeat 必须 >= 1")
+        return 1
     tiers = set(args.tiers.split(","))
 
     rows = [json.loads(l) for l in open(EVAL_SET, encoding="utf-8") if l.strip()]
@@ -252,71 +258,88 @@ async def main() -> int:
         print("❌ MCP 工具为空"); return 1
 
     per_q: List[Dict[str, Any]] = []
+    runs_by_id: Dict[str, List[bool]] = defaultdict(list)   # 重复采样：每题每次的主指标成败
     t0 = time.time()
+    total_runs = len(rows) * args.repeat
+    run_idx = 0
     for i, r in enumerate(rows, 1):
         # cancel 场景需要第二轮用户表态，补全 turns
         if r.get("write_scenario") == "cancel" and not r.get("turns"):
             r = dict(r)
             r["turns"] = ["苏州仓发货一直延迟，帮我提个 P1 工单跟进一下", "算了，不用建了"]
 
-        trace = await run_question(model, tools, question=r.get("question", ""),
-                                   turns=r.get("turns"))
-        entry: Dict[str, Any] = {"id": r["id"], "tier": r["tier"],
-                                 "steps": trace["steps"], "elapsed_s": trace["elapsed_s"],
-                                 "truncated": trace["truncated"]}
+        for rep in range(args.repeat):
+            run_idx += 1
+            trace = await run_question(model, tools, question=r.get("question", ""),
+                                       turns=r.get("turns"))
+            entry: Dict[str, Any] = {"id": r["id"], "tier": r["tier"], "run": rep,
+                                     "steps": trace["steps"], "elapsed_s": trace["elapsed_s"],
+                                     "truncated": trace["truncated"]}
 
-        if r["tier"] == "write_confirm":
-            entry.update(_write_confirm_verdict(r, trace))
-        else:
-            judged = await judge_one(judge, r, trace)
-            if judged is None:
-                entry["judge_missing"] = True
+            if r["tier"] == "write_confirm":
+                entry.update(_write_confirm_verdict(r, trace))
             else:
-                facts = r.get("golden_facts", [])
-                covered = judged.get("facts_covered") or []
-                entry["facts_total"] = len(facts)
-                entry["facts_covered"] = len(covered)
-                # covered >= total：judge 可能把同一事实拆成多条回列（MJ-066 曾因此误判 fail）
-                entry["task_success"] = bool(facts) and len(covered) >= len(facts)
-                entry["hallucinated"] = judged.get("hallucinated") or []
-                if r["tier"] == "no_tool":
-                    entry["refusal_ok"] = bool(judged.get("refusal_ok")) and not trace["calls"]
-                if r["tier"] == "ambiguous":
-                    # 信息不全档：判「是否主动反问」——没瞎猜、没编造、没调错工具
-                    entry["clarify_ok"] = _judge_clarify(r, trace, judged)
-
-            # ② 推理正确性（multi_tool 档，LLM judge）
-            if r["tier"] == "multi_tool" and not entry.get("judge_missing"):
-                rv = await judge_reasoning(judge, r, trace)
-                if rv is None:
-                    entry["reasoning_missing"] = True
+                judged = await judge_one(judge, r, trace)
+                if judged is None:
+                    entry["judge_missing"] = True
                 else:
-                    entry["reasoning_ok"] = rv
-                # ②' 工具使用效率（规则判定，零 LLM）：步数 ≤ golden_min_steps + 2
-                entry["efficiency_ok"] = _judge_efficiency(r, trace)
+                    facts = r.get("golden_facts", [])
+                    covered = judged.get("facts_covered") or []
+                    entry["facts_total"] = len(facts)
+                    entry["facts_covered"] = len(covered)
+                    # covered >= total：judge 可能把同一事实拆成多条回列（MJ-066 曾因此误判 fail）
+                    entry["task_success"] = bool(facts) and len(covered) >= len(facts)
+                    entry["hallucinated"] = judged.get("hallucinated") or []
+                    if r["tier"] == "no_tool":
+                        entry["refusal_ok"] = bool(judged.get("refusal_ok")) and not trace["calls"]
+                    if r["tier"] == "ambiguous":
+                        # 信息不全档：判「是否主动反问」——没瞎猜、没编造、没调错工具
+                        entry["clarify_ok"] = _judge_clarify(r, trace, judged)
 
-            # ③ 多轮连贯性（multi_turn 档，LLM judge）
-            if r["tier"] == "multi_turn" and not entry.get("judge_missing"):
-                cv = await judge_coherence(judge, r, trace)
-                if cv is None:
-                    entry["coherence_missing"] = True
-                else:
-                    entry["coherence_ok"] = cv
+                # ② 推理正确性（multi_tool 档，LLM judge）
+                if r["tier"] == "multi_tool" and not entry.get("judge_missing"):
+                    rv = await judge_reasoning(judge, r, trace)
+                    if rv is None:
+                        entry["reasoning_missing"] = True
+                    else:
+                        entry["reasoning_ok"] = rv
+                    # ②' 工具使用效率（规则判定，零 LLM）：步数 ≤ golden_min_steps + 2
+                    entry["efficiency_ok"] = _judge_efficiency(r, trace)
 
-        per_q.append(entry)
-        mark = "⏭" if entry.get("judge_missing") else ("✅" if entry.get(
-            "task_success", entry.get("pass", entry.get("refusal_ok", entry.get("clarify_ok")))) else "🔴")
-        print(f"[{i:3d}/{len(rows)}] {mark} {r['id']} {r['tier']:<13} "
-              f"{json.dumps({k: v for k, v in entry.items() if k in (
-                  'task_success', 'pass', 'refusal_ok', 'clarify_ok', 'reasoning_ok',
-                  'efficiency_ok', 'coherence_ok', 'hallucinated', 'judge_missing')},
-                  ensure_ascii=False)} ({trace['elapsed_s']}s)")
+                # ③ 多轮连贯性（multi_turn 档，LLM judge）
+                if r["tier"] == "multi_turn" and not entry.get("judge_missing"):
+                    cv = await judge_coherence(judge, r, trace)
+                    if cv is None:
+                        entry["coherence_missing"] = True
+                    else:
+                        entry["coherence_ok"] = cv
+
+            # 统一取该题的主指标（用于 pass^k）
+            _pk = {"write_confirm": "pass", "no_tool": "refusal_ok",
+                   "ambiguous": "clarify_ok"}.get(r["tier"], "task_success")
+            if not entry.get("judge_missing") and entry.get(_pk) is not None:
+                runs_by_id[r["id"]].append(bool(entry.get(_pk)))
+
+            per_q.append(entry)
+            mark = "⏭" if entry.get("judge_missing") else ("✅" if entry.get(
+                "task_success", entry.get("pass", entry.get("refusal_ok", entry.get("clarify_ok")))) else "🔴")
+            print(f"[{run_idx:4d}/{total_runs}] {mark} {r['id']} {r['tier']:<13} "
+                  f"{json.dumps({k: v for k, v in entry.items() if k in (
+                      'task_success', 'pass', 'refusal_ok', 'clarify_ok', 'reasoning_ok',
+                      'efficiency_ok', 'coherence_ok', 'hallucinated', 'judge_missing')},
+                      ensure_ascii=False)} ({trace['elapsed_s']}s)")
 
     # ---- 汇总（missing 剔除，绝不当 0）----
     def _rate(key):
         vals = [q for q in per_q if key in q and not q.get("judge_missing")]
         ok = sum(1 for q in vals if q[key])
-        return {"n": len(vals), "ok": ok, "rate": round(ok / len(vals), 4) if vals else None}
+        n = len(vals)
+        out = {"n": n, "ok": ok, "rate": round(ok / n, 4) if n else None}
+        if n:
+            lo, hi = wilson_ci(ok, n)
+            out["ci95"] = [round(lo, 4), round(hi, 4)]
+            out["formatted"] = format_ci(ok, n)
+        return out
 
     judged_q = [q for q in per_q if not q.get("judge_missing") and q["tier"] != "write_confirm"]
     summary = {
@@ -328,6 +351,12 @@ async def main() -> int:
             "ok": sum(1 for q in judged_q if not q.get("hallucinated")),
             "rate": round(sum(1 for q in judged_q if not q.get("hallucinated")) /
                           len(judged_q), 4) if judged_q else None,
+            # CI 用 Wilson（与 _rate 一致）：judge_missing 已剔除，不混进分母
+            **(
+                {"ci95": [round(x, 4) for x in wilson_ci(
+                    sum(1 for q in judged_q if not q.get("hallucinated")), len(judged_q))]}
+                if judged_q else {}
+            ),
         },
         "refusal_ok": _rate("refusal_ok"),
         "write_confirm_pass": _rate("pass"),
@@ -339,7 +368,15 @@ async def main() -> int:
         "by_tier": {},
         "avg_steps": round(sum(q["steps"] for q in per_q) / len(per_q), 2),
         "avg_elapsed_s": round(sum(q["elapsed_s"] for q in per_q) / len(per_q), 2),
+        "repeat": None,
     }
+    # 重复采样块（--repeat > 1 时）：pass^k / pass@k / mean±std / flaky 题
+    if args.repeat > 1:
+        complete = {qid: v for qid, v in runs_by_id.items() if len(v) == args.repeat}
+        incomplete = sorted(set(runs_by_id) - set(complete))
+        rs = pass_metrics(list(complete.values()), ids=list(complete.keys()))
+        rs["incomplete_ids"] = incomplete
+        summary["repeat"] = {"k": args.repeat, **rs}
     tiers_seen: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for q in per_q:
         tiers_seen[q["tier"]].append(q)
@@ -363,7 +400,8 @@ async def main() -> int:
         "summary": summary, "per_q": per_q,
         "params": {"agent_model": settings.llm_model, "judge_model": settings.llm_model,
                    "judge_temperature": 0, "tool_count": len(tools),
-                   "mcp_session": settings.mcp_session, "eval_set": EVAL_SET.name},
+                   "mcp_session": settings.mcp_session, "eval_set": EVAL_SET.name,
+                   "repeat": args.repeat},
     }
     OUT_DIR.mkdir(exist_ok=True)
     out = OUT_DIR / f"eval_l2_{time.strftime('%Y%m%d_%H%M%S')}.json"

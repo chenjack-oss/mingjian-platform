@@ -1,0 +1,83 @@
+name: CD Deploy (manual)
+
+# 手动触发：workflow_dispatch → 备份 → 同步代码 → 重建镜像 → 重启 → 健康检查。
+# 需要的仓库 Secrets（Settings → Secrets and variables → Actions）：
+#   DEPLOY_HOST  服务器 IP/域名（例：118.195.152.183）
+#   DEPLOY_USER  SSH 用户（ubuntu）
+#   DEPLOY_SSH_KEY  SSH 私钥（对应服务器 authorized_keys）
+#   DEPLOY_DIR   服务器项目目录（可选，默认 /home/ubuntu/mingjian-platform）
+# 不自动在 push 时部署：生产变更应当人触发 + 先跑 CI 绿。
+on:
+  workflow_dispatch:
+    inputs:
+      skip_build:
+        description: "复用现有镜像（只重启，不重建）"
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: 明辨平台 · 生产部署
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 配置 SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_HOST"
+          test -n "$DEPLOY_SSH_KEY"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts
+
+      - name: 打包代码（排除 .env / compose / .data / .venv）
+        run: |
+          set -euo pipefail
+          tar -czf /tmp/mj_sync.tar.gz \
+            --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' \
+            src tests scripts deploy docs requirements.txt requirements-rag.txt \
+            requirements-observe.txt Dockerfile README.md .env.example \
+            docker-compose.observability.yml
+
+      - name: 备份 + 上传 + 重建 + 健康检查
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_DIR: ${{ secrets.DEPLOY_DIR }}
+          SKIP_BUILD: ${{ inputs.skip_build }}
+        run: |
+          set -euo pipefail
+          DIR="${DEPLOY_DIR:-/home/ubuntu/mingjian-platform}"
+          KEY=~/.ssh/id_ed25519
+          scp -i "$KEY" -o StrictHostKeyChecking=yes /tmp/mj_sync.tar.gz \
+            "$DEPLOY_USER@$DEPLOY_HOST:/tmp/mj_sync.tar.gz"
+          ssh -i "$KEY" -o StrictHostKeyChecking=yes "$DEPLOY_USER@$DEPLOY_HOST" \
+            "set -euo pipefail
+             DIR='$DIR'
+             SKIP_BUILD='$SKIP_BUILD'
+             TS=\$(date +%Y%m%d_%H%M%S)
+             cd /home/ubuntu
+             [ -d mingjian-platform ] && sudo tar -czf mingjian-platform_code_backup_\${TS}.tar.gz --exclude=.git --exclude=.venv mingjian-platform
+             sudo docker exec -i mingjian-platform-postgres pg_dump -U mingjian -d mingjian | gzip > mingjian_db_backup_\${TS}.sql.gz
+             cd \$DIR
+             sudo tar -xzf /tmp/mj_sync.tar.gz -C \$DIR
+             if [ \"\$SKIP_BUILD\" != \"true\" ]; then sudo docker compose build; fi
+             sudo docker compose up -d
+             sleep 8
+             curl -fsS --noproxy '*' http://127.0.0.1:8080/health | tee /tmp/mj_health.json
+             grep -q '\"status\":\"ok\"' /tmp/mj_health.json
+             echo DEPLOY_OK_BAK=\${TS}"

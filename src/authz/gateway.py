@@ -38,27 +38,25 @@ logger = get_logger(__name__)
 
 # 角色 → 允许的工具白名单。未列出的角色/工具一律拒绝（fail-closed）。
 # "*" 表示不限（管理员）。
+_BASE_TOOLS = {
+    "list_my_files", "read_uploaded_file", "write_document",
+    "internet_search", "memory_search", "memory_entities",
+    "kb_search", "kb_lookup", "kb_stats",
+    "list_tables", "get_table_schema", "execute_readonly_sql",
+}
+# 业务 MCP 工具（employee 的日常业务面）。query_employee 属人事数据，仅 HR/admin。
+_BUSINESS_TOOLS = {
+    "query_order", "query_stock", "query_customer", "query_invoice",
+    "query_shipment", "query_refund", "query_coupon", "query_warehouse",
+    "query_supplier", "query_price_history", "query_return", "query_review",
+    "query_contract", "low_stock", "create_ticket",
+}
+_EMPLOYEE_TOOLS = _BASE_TOOLS | _BUSINESS_TOOLS
+
 TOOL_ROLE_ALLOW: Dict[str, set] = {
-    "employee": {
-        "list_my_files", "read_uploaded_file", "write_document",
-        "internet_search", "memory_search", "memory_entities",
-        "kb_search", "kb_lookup", "kb_stats",
-        "list_tables", "get_table_schema", "execute_readonly_sql",
-    },
-    "manager": {
-        "list_my_files", "read_uploaded_file", "write_document",
-        "internet_search", "memory_search", "memory_entities",
-        "kb_search", "kb_lookup", "kb_stats",
-        "list_tables", "get_table_schema", "execute_readonly_sql",
-        "team_report",          # 示例：看本团队报表（P2 演示角色差异）
-    },
-    "hr": {
-        "list_my_files", "read_uploaded_file", "write_document",
-        "internet_search", "memory_search", "memory_entities",
-        "kb_search", "kb_lookup", "kb_stats",
-        "list_tables", "get_table_schema", "execute_readonly_sql",
-        "hr_query",             # 示例：人事数据查询（仅 HR）
-    },
+    "employee": set(_EMPLOYEE_TOOLS),
+    "manager": set(_EMPLOYEE_TOOLS | {"team_report"}),        # 看本团队报表
+    "hr": set(_EMPLOYEE_TOOLS | {"hr_query", "query_employee"}),  # 人事查询/员工信息
     "admin": {"*"},
 }
 
@@ -85,6 +83,9 @@ def check_tool_permission(tool_name: str, args: Dict[str, Any],
         args = {}
 
     role = str(user.get("role") or "employee")
+    if role == "user":
+        # 兼容旧库默认角色 user（authz P1 之前创建的用户；默认按最小权限 employee 处理）
+        role = "employee"
     allow = TOOL_ROLE_ALLOW.get(role, set())
 
     # ---- 1. 工具级 ----

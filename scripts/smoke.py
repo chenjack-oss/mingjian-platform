@@ -24,7 +24,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 # 第 3 节要验证的是"档位路由"本身，必须走同步路径；
 # 异步路径在第 7 节单独验证。这一行必须在 import src.* 之前设置。
-os.environ.setdefault("MJ_ASYNC_AUTO_RESEARCH", "0")
+# 🔴 必须强制覆盖而不是 setdefault：容器/服务器 .env 里 MJ_ASYNC_AUTO_RESEARCH=1
+#    已经进了进程环境，setdefault 不生效 → research 档会转异步、响应没有 tier 字段。
+os.environ["MJ_ASYNC_AUTO_RESEARCH"] = "0"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
