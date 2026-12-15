@@ -35,6 +35,8 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parent
 DATA = SCRIPTS.parent / ".data"
 LOCKED = DATA / "baseline_locked"
+if str(SCRIPTS.parent) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS.parent))
 
 # 阈值（绝对值 pp，明辨侧 judge temp=0 但模型生成仍有采样随机性，未做 σ 实测，先用保守绝对值）
 L2_TASK_RED = 0.03
@@ -104,33 +106,73 @@ def _compare_params(base: dict, cur: dict) -> list:
     return diffs
 
 
-def _gate_l2(base_metrics: dict, cur_metrics: dict) -> tuple[int, int]:
+def _metric_stats(report: dict, key: str):
+    """从 summary 取 {rate,n,ok}；兼容平铺的 float 指标（无 n/ok）。"""
+    s = report.get("summary", {})
+    v = s.get(key)
+    if isinstance(v, dict) and v.get("rate") is not None:
+        return {"rate": float(v["rate"]), "n": v.get("n"), "ok": v.get("ok")}
+    if isinstance(v, (int, float)):
+        return {"rate": float(v), "n": None, "ok": None}
+    return None
+
+
+def classify_drop(base_report: dict, cur_report: dict, key: str,
+                  red_pp: float = L2_TASK_RED, yellow_pp: float = L2_TASK_YELLOW):
+    """统计判据：有 n/ok 时用基线 Wilson 95% 下界；否则回退 pp 阈值。
+
+    - 当前点估计 < 基线 Wilson 下界 → 🔴（已超出采样波动，可判定退化）
+    - 当前 < 基线但仍在 CI 内 → 🟡（方向性下降，样本量不足以宣判）
+    - 否则 🟢
+    """
+    from scripts.stats import wilson_ci
+
+    b = _metric_stats(base_report, key)
+    c = _metric_stats(cur_report, key)
+    if not b or not c:
+        return None, "缺失指标"
+    bn, cn = b.get("n"), c.get("n")
+    if bn and cn and b.get("ok") is not None and c.get("ok") is not None:
+        blo, _ = wilson_ci(int(b["ok"]), int(bn))
+        if c["rate"] < blo - 1e-12:
+            return "🔴", f"cur {c['rate']:.4f} < baseline Wilson low {blo:.4f}"
+        if c["rate"] < b["rate"] - 1e-12:
+            return "🟡", f"cur {c['rate']:.4f} < baseline {b['rate']:.4f} but within CI [{blo:.3f},]"
+        return "🟢", f"cur {c['rate']:.4f} >= baseline {b['rate']:.4f}"
+    d = c["rate"] - b["rate"]
+    lvl = "🔴" if d < -red_pp else ("🟡" if d < -yellow_pp else "🟢")
+    return lvl, f"fallback pp Δ{d:+.4f}"
+
+
+def _gate_l2(base: dict, cur: dict) -> tuple[int, int]:
+    """L2 端到端五判对比（统计判据版）。"""
     red = yellow = 0
-    print("L2 端到端五判对比：")
+    print("L2 端到端五判对比（基线 Wilson 95% 下界为红；CI 内下降为黄）：")
     for k in L2_RED_METRICS:
-        if k not in base_metrics or k not in cur_metrics:
-            continue
-        d = cur_metrics[k] - base_metrics[k]
         if k == "refusal_ok":
-            lvl = "🔴" if d < -L2_REFUSAL_RED else ("🟢" if d >= 0 else "🟡")
+            rp, yp = L2_REFUSAL_RED, 0.01
         else:
-            thr = L2_TASK_RED if k == "task_success" else L2_HALL_RED
-            lvl = "🔴" if d < -thr else ("🟡" if d < -0.01 else "🟢")
+            rp, yp = (L2_TASK_RED, L2_TASK_YELLOW) if k == "task_success" else (L2_HALL_RED, L2_HALL_YELLOW)
+        lvl, why = classify_drop(base, cur, k, red_pp=rp, yellow_pp=yp)
+        if lvl is None:
+            continue
         if lvl == "🔴":
             red += 1
         elif lvl == "🟡":
             yellow += 1
-        print(f"  {lvl} {k:<22} 基线 {base_metrics[k]:.4f} → 当前 {cur_metrics[k]:.4f}  Δ{d:+.4f}")
+        print(f"  {lvl} {k:<22} {why}")
 
     print("  （软门禁·方向性信号，只黄不红）")
     for k in L2_YELLOW_METRICS:
-        if k not in base_metrics or k not in cur_metrics:
+        b = _metric_stats(base, k)
+        c = _metric_stats(cur, k)
+        if not b or not c:
             continue
-        d = cur_metrics[k] - base_metrics[k]
+        d = c["rate"] - b["rate"]
         lvl = "🟢" if d >= 0 else "🟡"
         if lvl == "🟡":
             yellow += 1
-        print(f"  {lvl} {k:<22} 基线 {base_metrics[k]:.4f} → 当前 {cur_metrics[k]:.4f}  Δ{d:+.4f}")
+        print(f"  {lvl} {k:<22} 基线 {b['rate']:.4f} → 当前 {c['rate']:.4f}  Δ{d:+.4f}")
     return red, yellow
 
 
@@ -213,9 +255,8 @@ def main() -> int:
         print("🟡 配置指纹不一致（两份报告可能不可比）：")
         print("\n".join(pdiffs) + "\n")
 
-    bm, cm = _flatten_metrics(base), _flatten_metrics(cur)
     if args.layer == "l2":
-        r, y = _gate_l2(bm, cm)
+        r, y = _gate_l2(base, cur)
     elif args.layer == "l1":
         r, y = _gate_l1(base, cur)   # L1 直接读 summary 平铺
     else:
