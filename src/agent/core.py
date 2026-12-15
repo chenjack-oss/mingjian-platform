@@ -542,10 +542,12 @@ TIER_GUIDANCE = {
     # auto 档同样被下放了 kb_*（TIER_SUBAGENTS 里 auto 也列了 kb-analyst），
     # 所以同一条纪律必须在这里再说一遍，否则自动档会重蹈 rag 档的覆辙。
     "auto": (
-        "（当前档位：自动。能凭已有知识答的就直接答，不要为了显得全面去调工具。\n"
-        "但涉及产品手册、设备配置、内部文档等企业知识时：**知识库工具不在你手里**，"
-        "必须用 task 工具派发给 kb-analyst 子智能体，"
-        "禁止凭记忆编造文档名或出处。\n"
+        "（当前档位：自动。系统会先自动检索知识库：如果问题后附有"
+        "【知识库预检索结果】，**必须依据片段作答**并用（来源：文件名）标注，"
+        "不要重复调用 kb-analyst；如果没有附片段，说明知识库没有命中，"
+        "通用知识/闲聊可直接作答，不要为了显得全面去调工具。\n"
+        "涉及产品手册、设备配置、内部文档等企业知识且未附片段时：知识库工具不在你手里，"
+        "可用 task 工具派发给 kb-analyst 子智能体核实，禁止凭记忆编造文档名或出处。\n"
         "用户明确要文件（md 文件 / 导出 / 下载 / 整理成文档 / 生成文档）时："
         "必须调用 write_document 落盘，并在回复里给出文件名与摘要，不能只在聊天里贴 Markdown；"
         "用户只是要 md 格式的回答时直接在回复里输出。）"
@@ -571,7 +573,32 @@ TIER_GUIDANCE = {
 }
 
 
-def compose_input(query: str, tier: str) -> str:
+# 预检索命中时的档位引导语（与 TIER_GUIDANCE 分开，因为约束完全不同：
+# 已经拿到原文片段，就不再要求模型去派 kb-analyst，而是要求只依据片段作答）。
+TIER_GUIDANCE_PREFETCH = {
+    "auto": (
+        "（当前档位：自动。系统已自动检索企业知识库并把原文片段附在问题后。\n"
+        "硬性：1. 只能依据所附片段作答，禁止用片段之外的知识补写；"
+        "2. 每个关键结论后用（来源：文件名）标注；"
+        "3. 片段不足以回答时如实说明「知识库未覆盖」，不要猜测；"
+        "4. 不要重复调用 kb-analyst / kb_lookup / kb_search。\n"
+        "用户明确要文件（md 文件 / 导出 / 下载）时仍须调用 write_document 落盘。）"
+    ),
+    "rag": (
+        "（当前档位：检索答。系统已自动完成知识库检索并把原文片段附在问题后。\n"
+        "硬性：1. 只能依据所附片段作答，禁止凭记忆补充；"
+        "2. 每个关键结论用（来源：文件名）标注；"
+        "3. 片段不足时如实说明「知识库未覆盖」，不要调用 kb-analyst 重复检索；"
+        "4. 绝对禁止编造文档名、章节号、source ID。）"
+    ),
+}
+
+
+def compose_input(query: str, tier: str, prefetch: Optional[Dict[str, Any]] = None) -> str:
+    if prefetch and prefetch.get("block"):
+        g = TIER_GUIDANCE_PREFETCH.get(tier) or TIER_GUIDANCE.get(tier)
+        body = f"{query}\n\n{prefetch['block']}"
+        return f"{body}\n\n{g}" if g else body
     g = TIER_GUIDANCE.get(tier)
     return f"{query}\n\n{g}" if g else query
 
@@ -729,7 +756,16 @@ async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
         else:
             from langchain_core.messages import AIMessage
             messages.append(AIMessage(content=h.get("content", "")))
-    messages.append(HumanMessage(content=compose_input(query, tier)))
+    # KB-first：auto/rag 档进图前确定性预检索一次（命中才注入，未命中走原流程）。
+    # 放在能力门控、记忆、历史之后，只影响本轮提问的组装，不改动图结构。
+    _pf = None
+    if tier in ("auto", "rag"):
+        try:
+            from src.routing import kb_prefetch as _kb_pf
+            _pf = await _kb_pf.prefetch(query, tier)
+        except Exception as e:  # noqa: BLE001 预检索失败不能拖垮主链路
+            logger.warning(f"[agent] 知识库预检索异常（降级原流程）: {type(e).__name__}: {e}")
+    messages.append(HumanMessage(content=compose_input(query, tier, prefetch=_pf)))
 
     config = {
         "configurable": {"thread_id": thread_id},

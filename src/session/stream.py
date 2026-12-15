@@ -269,7 +269,7 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
     # 🔴 补三道质量闸门（与 executor 对齐）。
     # 之前流式通道缺失：rag 档走 SSE 时拿不到证据探针 / 引用校验信号，
     # 同一套平台两条通道能力不一致。现在复用 executor.apply_quality_gates。
-    if tier == executor.RAG and "task" not in tools_used:
+    if tier == executor.RAG and not executor.kb_retrieved(tools_used):
         meta["degradation"] = "rag_no_retrieval"
         meta["warn"] = "本轮未发生知识库派发，答案为模型自有知识，未经验证"
     try:

@@ -51,6 +51,13 @@
 - **请求边界补漏**：`evidence_probe.begin()` 放在流式与非流式执行入口，避免串请求残留。
 - 测试：`tests/test_evidence_and_routing.py`（3）→ 全量 **254 passed** + 8 脚本自检。
 
+### 2026-12-16 · 第四轮：KB-first 预检索（auto 凭记忆答、0 来源，已修）
+- **现象**：auto 档问「电池充电注意事项有哪些？」→ 主模型直接凭参数记忆作答（11.5s）、`tools_used=[]`、`sources=0`。在线首次 KB 提问 52.6s（主模型调了 kb-analyst 又调 internet_search，走了两条慢路径）。
+- **根因**：`TIER_GUIDANCE["auto"]` 原文是「能凭已有知识答的就直接答，不要为了显得全面去调工具」→ 主动抑制检索；纯提示词无法保证企业知识问题一定走 KB。
+- **修复**：新增 `src/routing/kb_prefetch.py`：auto/rag 进图前确定性调一次 `kb_lookup`；只保留 `dense_score >= MJ_KB_PREFETCH_MIN_SCORE(0.60)` 的片段（实测相关句 0.70+，无关句 0.48~0.52），按相关度取前 5 条拼成【知识库预检索结果】附在问题后；命中时换用 `TIER_GUIDANCE_PREFETCH`（只能依据片段、标注来源、不得重复调 kb-analyst）；证据写入 `evidence_probe`（channel=kb_prefetch），沿用来源卡片。未命中/异常静默走原流程。
+- **连带修复**：`executor`/`stream` 的 `rag_no_retrieval` 只查 `"task" in tools_used`，预检索命中会被误标；抽 `kb_retrieved()` 同时认 task 与预检索证据。
+- **实测**：auto 电池问题 4.7s + 5 条来源；rag 同问 4.5s + 5 条来源（此前 11.8~24s）；「解释一下 TCP 三次握手」4.5s 不注入、0 来源；「查一下订单 SO-9001」3.1s 正常调 `query_order`。新增 `tests/test_kb_prefetch.py` 6 条，全量 **260 passed**。
+
 ## 待办（按优先级）
 - [ ] P1 **重新生成 / 编辑重问**：目前只有复制与失败重试；重新生成需后端支持（避免重复落用户消息）。
 - [ ] P2 **历史数据清洗**：旧消息 `meta.artifacts` 里仍带 `path` 字段（新代码已不返回）；可选一次性清洗。
@@ -63,3 +70,5 @@
 - [ ] P2 **调研任务进度与结果交付**：research 异步任务目前只有状态轮询，前端缺进度条、失败原因、结果 md 产物一键下载。
 - [ ] P2 **模型选择与档位联动**：非 DeepSeek 模型隐藏推理强度已做，但模型切换后默认 effort 是否应回落（low）未校验。
 - [ ] P2 **.env.example / 部署文档补 LOCAL_INDEX_DIR 与百炼变量说明**：已补 `.env.example`，`docs/` 部署文档需同步。
+- [ ] P1 **预检索阈值与多语言/短追问**：短追问（「那第二条呢」）dense 分数低不会预检索，需决定是否沿用上一轮证据；阈值 0.60 需在更多问句上回归。
+- [ ] P2 **预检索命中但仍调 kb-analyst 的浪费**：实测已按引导语不调，但需监控 `tools_used` 里是否出现 kb_prefetch + task 同时存在的浪费（可作为后续指标）。

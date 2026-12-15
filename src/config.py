@@ -222,6 +222,11 @@ class Settings:
     # 规划确认中断开关（S2）：research 档复杂任务规划出子任务后，是否先 interrupt
     # 等人工确认再执行。默认 False —— 不影响现有行为（向后兼容）。
     plan_confirm: bool = False
+    # ---------- 知识库自动预检索（KB-first，2026-12-16）----------
+    # auto/rag 档进图前确定性调一次 kb_lookup；命中阈值才注入片段并写证据。
+    kb_prefetch: bool = True
+    # dense_score 阈值：实测相关问句 0.70+、无关问句 0.48~0.52，取 0.60
+    kb_prefetch_min_score: float = 0.60
 
     # ---------- MCP（P5：业务系统集成）----------
     # 关闭时工具集为空，主链路不受影响（/health 如实报 mcp=off）。
@@ -371,6 +376,8 @@ class Settings:
             task_stall_sec=_env_int("MJ_TASK_STALL_SEC", 120),
             task_dedupe_window=_env_int("MJ_TASK_DEDUPE_WINDOW", 120),
             plan_confirm=_env_bool("MJ_PLAN_CONFIRM", False),
+            kb_prefetch=_env_bool("MJ_KB_PREFETCH", True),
+            kb_prefetch_min_score=float(_env("MJ_KB_PREFETCH_MIN_SCORE", "0.60")),
             mcp_enabled=_env_bool("MJ_MCP_ENABLED", True),
             mcp_servers=_env("MJ_MCP_SERVERS", "business"),
             mcp_tools=_env("MJ_MCP_TOOLS", ""),

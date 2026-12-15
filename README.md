@@ -153,13 +153,14 @@
 | 12-16 | md 文件交付修复 + 工具网关高危修复 | ①auto 模式要 md 文件只回 Markdown 文本：提示词/`write_document` 描述补「md 文件/导出/下载」触发规则；②`stream.py` 在 `ctx.reset()` 之后才收集产物（用户目录退化成 anonymous/default → artifacts 恒为空），改为 reset 前收集；③产物新增 `GET /v1/sessions/{sid}/artifacts/{name}` 下载（会话归属 + 防路径穿越 + 禁上传文件冒名）与前端文件卡片；④**Tool Gateway `wrap_tools_with_authz` 循环闭包晚绑定（所有工具实际都调用最后一个工具的函数）**，改工厂函数修复并加 sync/async 回归测试；⑤deepagents 内置虚拟文件工具（`write_file` 等写入 StateBackend 不落盘，模型会假装已生成文件）用 `HarnessProfile.excluded_tools` 排除，文件读写统一走 `write_document`；产物扫描排除上传文件、不再外泄服务器路径；修复 write_document 双 H1 标题。新增 10 条测试 |
 | 12-16 | 请求级模型选择 + UI 重构 | `src/llm/model_catalog.py`：10 个可选模型（DeepSeek 直连 1 + 百炼 9，含 `deepseek-v4.1-flash-1214`），请求带 `model` 即按目录解析供应商端点+密钥；ContextVar 透传到 `build_model`，缓存键/幂等键/记账模型标签都含模型；`GET /v1/models` 输出目录（不含密钥，`ready` 如实反映 Key 是否配置）；前端档位/推理强度拆成两段独立 pill 控件，模型改为浮层选择器（10 项 + 说明/标签，未配 Key 的禁用）。18 条单测覆盖目录/上下文/构造/幂等/API |
 | 12-16 | 知识库证据闭环 + 调研意图自动路由 + 线上索引修复 | ①**线上知识库 doc_count=0 根因**：api 容器内 MCP 子进程读到 agentic-rag `.env` 的宿主机路径 `/home/ubuntu/agentic_rag/.index/...`（容器内不存在）→ 在服务器与 compose 统一 `LOCAL_INDEX_DIR=/opt/agentic-rag/.index/local_norefine`，修复后 `doc_count=5734`、`kb_lookup("电池安全")` 命中；②**证据探针**：`src/capabilities/evidence_probe.py`（ContextVar 存可变 dict，规避 LangGraph 子任务 contextvars 快照不回流）在 `kb_analyst` 包装检索工具记录 source/title/snippet/score，`apply_quality_gates` 合并写入 `meta.sources` / `meta.evidence.channel`，无证据标 `rag_no_evidence`；前端回答底部渲染可折叠「参考来源（N）」卡片；③**深度调研自然语言自动路由**：`resolve_tier(query=...)` 命中 深度调研/调研报告/行业调研/竞品调研/市场调研 等意图自动走 research（source=intent），前端识别 SSE `task` 事件无缝转异步任务卡，标签显示「自动识别」；④降级文案中文化、窄屏响应式（侧栏抽屉）；新增 3 条测试，全量 **254 passed** |
-| 11-29 | 指标分层 + 面板 + CI | ①`mj_authz_denied_total{level}` 改成在**拒绝发生的那一层**上报（auth/tool/resource/param）——此前统一记成 `tool`，把「越权卡在哪一层」这个最有用的信号抹平了；②`deploy/observability/`：Prometheus 抓取 + Grafana provisioning + 总览面板（四组：总览/延迟/权限/模型，含抓取健康面板，避免把「没流量」看成「没错误」）；③`.github/workflows/ci.yml`：pytest 254 用例 + 8 个脚本式自检 + 密钥形态扫描 |
+| 12-16 | 知识库优先自动预检索（KB-first） | 实测 auto 档问「电池充电注意事项」时主模型直接凭参数记忆作答、0 工具 0 来源（企业场景不可接受）。新增 `src/routing/kb_prefetch.py`：auto/rag 进图前确定性调一次 `kb_lookup`（热态 0.4s），仅 `dense_score>=0.60`（实测相关句 0.70+、无关句 0.48~0.52）的片段注入上下文，并给出「只能依据片段作答+标注来源+不得重复调 kb-analyst」的强约束引导语，同时写入证据探针 → `meta.sources`；未命中/失败静默走原流程不拖慢普通问答。修复 `rag_no_retrieval` 误判（`kb_retrieved()` 同时认 task 派发与预检索证据）。实测：auto 电池问题 52s/无来源 → **4.7s/5 条来源**；rag 同问 11.8~24s → **4.5s/5 条来源**；无关问题 4.5s 不注入；订单查询仍正常调 `query_order`。新增 6 条测试，全量 **260 passed** |
+| 11-29 | 指标分层 + 面板 + CI | ①`mj_authz_denied_total{level}` 改成在**拒绝发生的那一层**上报（auth/tool/resource/param）——此前统一记成 `tool`，把「越权卡在哪一层」这个最有用的信号抹平了；②`deploy/observability/`：Prometheus 抓取 + Grafana provisioning + 总览面板（四组：总览/延迟/权限/模型，含抓取健康面板，避免把「没流量」看成「没错误」）；③`.github/workflows/ci.yml`：pytest 260 用例 + 8 个脚本式自检 + 密钥形态扫描 |
 
 ### 可观测性与 CI
 
 - **`/metrics`**（Prometheus exposition）：HTTP 请求数/延迟、工具 allow-deny、分层拒绝、记忆注入模式、LLM 调用。label 只放可枚举维度，`user_id`/`query`/`doc_id` 绝不进 label。
 - **Grafana 面板**：`docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d` → http://localhost:3000。面板 JSON 在仓库里，容器重建不丢。详见 [`deploy/observability/README.md`](deploy/observability/README.md)。
-- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 8 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（254 用例）+ `python -m tests.run_scripts`（8 文件）。
+- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 8 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（260 用例）+ `python -m tests.run_scripts`（8 文件）。
 
 三条贯穿始终的取舍：
 
@@ -220,7 +221,7 @@ Agent 只能「请求」，不能「授权」。LLM 会被 prompt 注入骗着�
 ### 诚实缺口（已知边界）
 
 - **KB 检索无 chunk 级 AC**：`kb_search` 不带用户身份，chunk 过滤在 RAG 侧，不在明辨网关。
-- 权限用例 34 条（abac 13 + gateway 11 + audit 5 + rebac 5）+ metrics 6 = 40；全库 **254** pytest + 8 脚本式自检全绿。
+- 权限用例 34 条（abac 13 + gateway 11 + audit 5 + rebac 5）+ metrics 6 = 40；全库 **260** pytest + 8 脚本式自检全绿。
 
 ---
 

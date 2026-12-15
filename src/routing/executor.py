@@ -246,7 +246,7 @@ async def execute(query: str, history: List[Dict[str, str]], tier: str,
     # （2026-09-29 实测到过一次：模型编出《NR 系列 Web 手册 V1.02》和不存在的
     #   source ID kb-h3c-nr-web-v102-202403，根因是提示词还在命令它调已被下放的 kb_*。）
     meta: Dict[str, Any] = {"ok": True, "degradation": ""}
-    if tier == RAG and "task" not in tools_used:
+    if tier == RAG and not kb_retrieved(tools_used):
         meta = {"ok": True, "degradation": "rag_no_retrieval",
                 "warn": "本轮未发生知识库派发，答案为模型自有知识，未经验证"}
 
@@ -279,6 +279,23 @@ async def execute(query: str, history: List[Dict[str, str]], tier: str,
         "usage": usage,
         "meta": meta,
     }
+
+
+def kb_retrieved(tools_used: List[str]) -> bool:
+    """本轮是否真的拿到了知识库证据。
+
+    两条路径都算：①派发了 kb-analyst（task）；②KB-first 预检索命中
+    （evidence_probe 里已有 sources，channel=kb_prefetch）。
+    只查 "task" 会把预检索命中的 rag 回答误标成 rag_no_retrieval。
+    """
+    if "task" in (tools_used or []):
+        return True
+    try:
+        from src.capabilities import evidence_probe
+        p = evidence_probe.last() or {}
+        return bool(p.get("sources")) and int(p.get("citations") or 0) > 0
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def apply_quality_gates(tier: str, tools_used: List[str], content: str,
