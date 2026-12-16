@@ -169,13 +169,14 @@
 | 12-16 | 会话导出为 Markdown | 对话页头新增「导出」按钮：拉取 `/v1/sessions/{sid}` 组装 Markdown（标题 + 导出时间与消息数 + 每轮 `## 我` / `## 明辨（档位）` 正文 + 助手参考来源列表（含 `dense_score` 相关度）+ 生成文件名清单），前端 Blob 下载 `明辨_<标题>_<日期>.md`（文件名非法字符替换为 `_`）；新增 `tests/test_session_export_ui.py` 2 条，全量 **316 passed** + 8 脚本自检；Edge 实测打开历史会话（电池充电问答）点击导出：文件 1289B、含标题/导出说明/`## 我`/`## 明辨`/参考来源，合成数据校验 `相关度 0.71`/`**生成文件**：report.md`/档位均正确，无 console error |
 | 12-16 | 组织与协作页（多租户 P-6 前端落地） | 新增「组织与协作」视图（所有用户可见）：`/v1/orgs` 列表展示名称/ID/我的角色/创建时间，创建组织（自动 owner）、owner 可删除组织（二次确认 + 清理提示）；组织详情展示成员表（姓名/用户 ID/角色/加入时间，owner 行不可改/移除），支持添加成员（用户 ID + member/admin）、切换成员角色（PATCH）、移除成员（DELETE），以及组织近 30 天 Token 用量聚合（成员数/输入输出 token/估算成本/按模型明细）；全部动态文本 `esc` 转义，错误显示服务端 detail；新增 `tests/test_orgs_ui.py` 2 条，全量 **318 passed** + 8 脚本自检；本地 Edge 实测：创建「测试组织A」→ owner 保护提示 → 添加成员 → 升为 admin（角色列变 admin）→ 用量显示「成员数 2 · 输出 376 token · ¥0.0586」→ 移除成员 → 删除组织并隐藏详情面板，无 console error |
 | 12-16 | 审计日志管理员全量视图 | 修复 `/v1/audit` docstring 声称支持 `all=1` 但实际未实现的问题：新增 `all` 参数，管理员传 `all=1` 查全部用户日志（`scope="all"`），非管理员传 `all=1` 返回 403（不静默降级误导）；默认仍只返回本人记录（`scope="self"`）；前端审计页管理员可见「查看全部用户」开关（`auditAllWrap`/`auditAll`，随角色显示），全量模式卡片显示「用户 u_xxx ·」，补充 `org_*` 审计动作中文标签，动态字段全部 `esc`；新增 `tests/test_audit_admin.py` 2 条，全量 **320 passed** + 8 脚本自检；本地 Edge 实测：管理员默认「仅我的操作（1 条）」，勾选后「全部用户（4 条）」且出现用户 ID 前缀与「创建组织」标签；普通员工开关隐藏、仍只看自己（2 条）；无 console error |
+| 12-16 | 异步任务历史页（/v1/tasks 回看/取消/重试/结果下载） | 新增「异步任务」导航/视图：列表展示近 50 个任务（时间/状态标签/档位/提问摘要），支持 pending/running 取消（DELETE）、failure/stalled 重试（POST /retry）；「查看」加载 `/v1/tasks/{id}` 详情：状态/档位/耗时/`obsTags` 运行摘要、Markdown 安全渲染报告、失败原因 `textContent` 转义（修 XSS）、「下载报告 (.md)」「打开所在会话」按钮与生成文件清单；全部动态字段 `esc`；新增 `tests/test_tasks_ui.py` 2 条（列表不返回 result / 详情含结果与产物 / 越权 404 / 未认证 401 + 前端契约），全量 **322 passed** + 8 脚本自检；本地 Edge 实测：列表 4 条、成功任务详情渲染粗体报告 + 标签「模型 2 轮/首字 2.1s/来源 2 条/工具 1 次」+ 下载 23B 报告；失败任务 `<img onerror>` 未执行（xss=false/img=false）并显示失败原因与重试，无 console error |
 | 11-29 | 指标分层 + 面板 + CI | ①`mj_authz_denied_total{level}` 改成在**拒绝发生的那一层**上报（auth/tool/resource/param）——此前统一记成 `tool`，把「越权卡在哪一层」这个最有用的信号抹平了；②`deploy/observability/`：Prometheus 抓取 + Grafana provisioning + 总览面板（四组：总览/延迟/权限/模型，含抓取健康面板，避免把「没流量」看成「没错误」）；③`.github/workflows/ci.yml`：pytest 270 用例 + 8 个脚本式自检 + 密钥形态扫描 |
 
 ### 可观测性与 CI
 
 - **`/metrics`**（Prometheus exposition）：HTTP 请求数/延迟、工具 allow-deny、分层拒绝、记忆注入模式、LLM 调用。label 只放可枚举维度，`user_id`/`query`/`doc_id` 绝不进 label。
 - **Grafana 面板**：`docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d` → http://localhost:3000。面板 JSON 在仓库里，容器重建不丢。详见 [`deploy/observability/README.md`](deploy/observability/README.md)。
-- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 8 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（320 用例）+ `python -m tests.run_scripts`（8 文件）。
+- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 8 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（322 用例）+ `python -m tests.run_scripts`（8 文件）。
 
 三条贯穿始终的取舍：
 

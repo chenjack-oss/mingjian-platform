@@ -4,6 +4,11 @@
 
 ## 已修复
 
+### 2026-12-16 · 第二十轮：异步任务历史页（已修）
+- 后端 `/v1/tasks` 列表/详情/取消/重试 API 已存在但前端只支持当前会话里的实时轮询，刷新或换设备后无法回看历史任务。新增「异步任务」导航/视图：列表（时间/状态/档位/提问摘要/操作）、取消（pending/running）、重试（failure/stalled）；详情展示 Markdown 报告（`renderMarkdown`）、运行摘要标签（`obsTags`）、失败原因（`textContent` 转义）、「下载报告 (.md)」「打开所在会话」与生成文件清单。
+- 测试：新增 `tests/test_tasks_ui.py` 2 条（API 列表/详情/越权/未认证 + 前端契约），全量 **322 passed** + 8 脚本自检。
+- 实测（本地 uvicorn + Edge headless + 种子任务，测后 sqlite 清理种子任务与会话）：列表 4 条；成功任务详情渲染 `strong` 粗体、标签「模型 2 轮/首字 2.1s/来源 2 条/工具 1 次」、按钮「下载报告 (.md)/打开所在会话/生成文件：report.md」，下载 `调研报告_t_dd….md`（23B，内容一致）；失败任务 `xss=false/img=false`，原文转义显示，列表行带「重试」；无 console error。
+
 ### 2026-12-16 · 第十九轮：审计日志管理员全量视图（已修）
 - **接口与文档不一致**：`/v1/audit` docstring 写「管理员可传 all=1 查全部」，实际处理函数没有 `all` 参数、永远只查当前用户。→ 新增 `all: int = 0`：管理员 `all=1` 返回全部用户（`scope=all`），非管理员传 `all=1` 返回 403（不静默降级），默认仍 `scope=self` 只看自己。
 - **前端**：审计页新增管理员可见「查看全部用户」开关（`auditAllWrap`/`auditAll`，按 `meRole === 'admin'` 显示）；显示当前范围「仅我的操作/全部用户（N 条）」；全量模式卡片带「用户 u_xxx ·」；补齐 `org_create/org_delete/org_add_member/org_update_member/org_remove_member` 中文标签；详情与时间均 `esc`。
