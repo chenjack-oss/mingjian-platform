@@ -4,6 +4,16 @@
 
 ## 已修复
 
+### 2026-12-16 · 第十二轮：管理后台（用户/Key/角色 + 模型配置 + 知识库状态）（已修）
+- **管理后台前端**：新增 `#view-admin` 与仅 `role=admin` 可见的「管理后台」导航项：
+  - 管理员令牌只存 `sessionStorage`（关闭标签页即清，不进 localStorage）；
+  - 用户列表（姓名/ID/角色/状态/Key 前缀/创建时间，全部 `esc` 转义），支持新建用户（一次性展示 API Key + 复制 + 「只显示一次」提示）与轮换 Key（二次确认 + 宽限期提示）、清除令牌；
+  - 模型配置只读表（`/v1/models` 10 项与 Key 是否配置）；
+  - 知识库状态面板实时探活 `/v1/kb/status` + 重新探活按钮；明确说明 MCP 当前仅只读检索工具，文档上传/删除需在 Agentic RAG 服务侧维护（知识库文档管理单列待办继续跟踪）。
+- **安全修复**：`server._public_user` 原来只 pop `api_key_hash`，轮换 Key 后 `prev_key_hash` 会经 `/v1/users` 返回；现两个哈希都剔除。
+- 测试：新增 `tests/test_admin_console.py` 3 条，全量 **298 passed** + 8 脚本自检。
+- 实测（本地 uvicorn + Edge headless + 临时 admin 用户，测后已清理本地用户与临时文件）：导航显示 flex、模型 10/10 可用、KB 已接入 5734 条、用户列表无 hash、新建用户 key 框含复制/一次性提示、轮换 Key 提示宽限期、清除令牌后 sessionStorage 为空；localStorage 仅 `mj_api_key`、sessionStorage 仅 `mj_admin_token`；无 console error。
+
 ### 2026-12-16 · 第十一轮：知识库来源卡片证据质量（已修）
 - **相关度口径混排**：来源卡片看不到分数，且 `score` 在不同通道量纲不同（RRF/混合分/余弦）。→ `kb_analyst._record_evidence` 保留并 round 4 位 `dense_score`/`score`（items 与 citations 两路），前端优先显示「相关度 0.xx」（dense 余弦 0~1），无 dense 时才显示「检索分 0.xx」并用 tooltip 注明量纲。
 - **命中片段高亮**：新增 `queryTerms`（去停用词 + 长中文串切 2-gram，最多 10 词）与 `highlightSnippet`（先 `esc` 再包 `<mark>`），在来源片段中高亮提问关键词。
@@ -119,7 +129,7 @@
 ## 待办（按优先级）
 - [x] P2 **历史数据清洗**：已修（第九轮，`scripts/clean_artifact_paths.py` dry-run/--apply，幂等剥离旧 `meta.artifacts[].path`）。
 - [x] P2 **同名产物覆盖**：已修（第九轮，同名自动 `_v2/_v3` 后缀 + `versioned` 标记 + 产物探针避免旧版串轮）。
-- [ ] P2 **管理后台 / 知识库文档管理**：建用户、发 Key、角色、配额、模型配置、知识库文档上传/删除仍只有 API/外部服务；响应式（窄屏/手机）缺失。
+- [x] P2 **管理后台**：已修（第十二轮，用户/Key/角色/一次性展示 key/轮换 Key + 模型配置只读 + 知识库状态探活 + `prev_key_hash` 泄露修复；响应式窄屏已在第三轮落地）。知识库文档上传/删除见下方单独待办。
 - [ ] P3 **auto 模式简单问题快路径**：`direct` 档的快模型/零工具约束不会自动应用，简单问题延迟偏高（可把 complexity.judge 的 simple 信号用于自动快路径）。
 - [x] P1 **回答过程可观测性**：已修（第八轮，`meta.timing`/`meta.run_stats` + 前端标签：模型轮次/首字/预检索/来源条数）。
 - [x] P1 **知识库证据质量**：已修（第十一轮，统一「相关度」口径优先 dense_score + 检索分兜底标签 + 提问关键词 `<mark>` 高亮）。

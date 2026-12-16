@@ -158,3 +158,4 @@
 - ✅ 第九轮：同名产物版本化（`report.md`→`report_v2.md`，旧版保留可下载）+ 产物探针（只返回本轮真正写出的文件，避免旧版串轮）+ 历史 `meta.artifacts[].path` 清洗脚本；本地实测两轮同名生成 artifacts 分别为 `[report.md]` / `[report_v2.md]`、下载均 200；新增 5 条单测，全量 287 passed。
 - ✅ 第十轮：调研异步任务交付体验——进度条 + 心跳标签 + 成功结果「下载报告 (.md)」一键下载 + 失败原因转义展示（修 XSS）；Edge 浏览器 mock task API 实测 running/success/failure 三态通过、无 console error；新增 3 条契约单测，全量 290 passed。
 - ✅ 第十一轮：知识库来源卡片证据质量——每行显示「相关度 0.xx」（统一 dense_score 口径，缺失回退「检索分」）+ 提问关键词 `<mark>` 高亮（先转义再高亮）；本地真实 KB 提问实测 5 条来源相关度 0.68~0.71、高亮 `电池充电`/`注意事项`、XSS 探针已转义；新增 5 条单测，全量 295 passed。
+- ✅ 第十二轮：管理后台——管理员专属导航，用户列表/新建用户（一次性 key）/轮换 Key（sessionStorage 存管理员令牌），模型配置只读 10/10 可用，知识库状态实时探活 5734 条；修复 `/v1/users` 泄露 `prev_key_hash`；Edge 浏览器全流程实测通过、无 console error；新增 3 条单测，全量 298 passed。
