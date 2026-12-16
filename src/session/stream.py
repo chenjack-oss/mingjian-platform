@@ -112,6 +112,7 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
 
     # D5-6 预算判定摘要（请求入口绑定；warn/over 非空 → meta.budget）
     from src.governance import budget as _budget_mod
+    from src.governance import content as content_gate
     _bdec = _budget_mod.current_decision()
 
     decision = resolve_tier(requested_tier, sess.get("preferred_tier", AUTO), query=query)
@@ -156,7 +157,16 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
             ck = ""
         hit = cache_get(ck) if ck else None
         if isinstance(hit, dict) and hit.get("content"):
-            content = hit["content"]
+            # D8-9 输出闸门：缓存命中同样按当前策略重判（策略可能比写入时更严）
+            raw = hit["content"]
+            gate_out = await content_gate.gate_output(raw, user_id=user_id,
+                                                      session_id=session_id)
+            if gate_out.action == "block":
+                content = content_gate.BLOCKED_OUTPUT_TEXT
+            elif gate_out.action == "mask":
+                content = gate_out.text
+            else:
+                content = raw
             for i in range(0, len(content), _CHUNK):
                 yield {"type": "token", "text": content[i:i + _CHUNK]}
             meta = dict(hit.get("meta", {}))
@@ -164,6 +174,9 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
                          "decision": decision.to_dict()})
             if _bdec:
                 meta["budget"] = _bdec
+            _safety = content_gate.meta_for(gate_out)
+            if _safety:
+                meta["safety"] = _safety
             msg_id = repo.add_message(session_id, user_id, "assistant", content,
                                       tier=tier, meta=meta)
             repo.add_usage(user_id, "message", 1, session_id=session_id)
@@ -199,6 +212,17 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
     except Exception:  # noqa: BLE001
         pass
 
+    # D8-9 输出闸门模式：
+    #   - buffered：需要拦截（输出词表 / PII=block / 外部审核）→ 先攒完整段再审再发
+    #     （已流出的 token 收不回来，安全优先于打字机；此时 token 事件会整段到达）
+    #   - masker：只需 PII 脱敏 → 边流边脱敏，尾部 HOLD 字符缓冲防跨 chunk 泄漏
+    #   - 其余（策略 off 且无词表/审核）：原样透传
+    _buffered = content_gate.stream_requires_buffering()
+    _masker = (None if _buffered else
+               (content_gate.StreamMasker() if content_gate.output_pii_masks() else None))
+    _raw_content = ""
+    gate_out = None
+
     try:
         # 未接入档（如知识库没挂上）在这里就返回，不会去调模型编造
         if tier not in executor.AGENT_TIERS and not (
@@ -209,6 +233,9 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
             meta = {"ok": False, "degradation": degradation,
                     "decision": decision.to_dict(), "elapsed_sec": 0.0,
                     "tools_used": [], "artifacts": [], "search_used": 0}
+            _safety = content_gate.meta_for(None)
+            if _safety:
+                meta["safety"] = _safety
             msg_id = repo.add_message(session_id, user_id, "assistant", content,
                                       tier=tier, meta=meta)
             repo.touch_session(session_id)
@@ -224,8 +251,18 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
             async for ev in agen:
                 t = ev.get("type")
                 if t == "token":
-                    content += ev.get("text", "")
-                    yield ev
+                    txt = ev.get("text", "")
+                    _raw_content += txt
+                    if _buffered:
+                        continue                 # 整段缓冲：先审后发
+                    if _masker is not None:
+                        out = _masker.feed(txt)
+                        if out:
+                            content += out
+                            yield {"type": "token", "text": out}
+                    else:
+                        content += txt
+                        yield ev
                 elif t == "tool":
                     name = ev.get("name", "")
                     if name:
@@ -238,7 +275,7 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
                     yield {"type": "error", "error": error}
                 elif t == "done":
                     # 执行核只保留最后一条 AI 消息，这里以它为准
-                    content = ev.get("content", "") or content
+                    _raw_content = ev.get("content", "") or _raw_content
                     usage = ev.get("usage") or {}
                     stats = ev.get("stats") or {}
         except (asyncio.CancelledError, GeneratorExit):
@@ -275,6 +312,34 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
     finally:
         ctx.reset()
 
+    # D8-9 输出闸门收尾
+    if _buffered:
+        # 整段缓冲模式：有内容才判定（出错且无内容留给下面的兜底文案）
+        if _raw_content:
+            gate_out = await content_gate.gate_output(_raw_content, user_id=user_id,
+                                                      session_id=session_id)
+            if gate_out.action == "block":
+                content = content_gate.BLOCKED_OUTPUT_TEXT
+            elif gate_out.action == "mask":
+                content = gate_out.text
+            else:
+                content = _raw_content
+            for i in range(0, len(content), _CHUNK):
+                yield {"type": "token", "text": content[i:i + _CHUNK]}
+    elif _masker is not None:
+        tail = _masker.flush()
+        if tail:
+            content += tail
+            yield {"type": "token", "text": tail}
+        gate_out = _masker.result()
+        content_gate.observe("output", gate_out, user_id=user_id, session_id=session_id)
+        # done.content 与累计 token 正常情况下一致；若不一致以整段脱敏结果为准
+        canonical = content_gate.mask_pii(_raw_content)[0]
+        if canonical != content:
+            content = canonical
+    elif _raw_content:
+        content = _raw_content
+
     # 出错且没有任何文本时给一句明确的用户可读说明（而不是空气泡）
     if error and not content:
         content = "（本轮回答未完成，请重试或简化问题）"
@@ -298,6 +363,9 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
         meta["budget"] = _bdec
     if usage:
         meta["usage"] = usage
+    _safety = content_gate.meta_for(gate_out)
+    if _safety:
+        meta["safety"] = _safety
 
     # 🔴 补三道质量闸门（与 executor 对齐）。
     # 之前流式通道缺失：rag 档走 SSE 时拿不到证据探针 / 引用校验信号，
@@ -319,11 +387,13 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
            metadata={"elapsed_sec": elapsed, "tools_used": tools_used,
                      "search_used": search_used, "ok": not error})
 
-    if ck and not error and not (settings.cache_zero_tool_only and tools_used):
+    if (ck and not error and (gate_out is None or gate_out.action != "block")
+            and not (settings.cache_zero_tool_only and tools_used)):
         cache_set(ck, {"content": content, "tools_used": tools_used,
                        "artifacts": artifacts,
+                       # safety 每次读缓存时按当时策略重算，不固化旧策略的判定
                        "meta": {k: v for k, v in meta.items()
-                                if k not in ("elapsed_sec", "timing", "run_stats")}},
+                                if k not in ("elapsed_sec", "timing", "run_stats", "safety")}},
                   settings.cache_ttl)
 
     msg_id = repo.add_message(session_id, user_id, "assistant", content,

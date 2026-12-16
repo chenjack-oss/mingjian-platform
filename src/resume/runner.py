@@ -201,6 +201,17 @@ async def resume_task(row: Dict[str, Any], *, manual: bool = False) -> Dict[str,
     elapsed = round(time.time() - t0, 3)
     tr = out["tr"]
 
+    # D8-9 输出闸门：续跑直接读 checkpoint 生成，不走 service/executor，这里必须同样过闸门
+    from src.governance import content as content_gate
+    gate_out = None
+    if content and not error:
+        gate_out = await content_gate.gate_output(content, user_id=user_id,
+                                                  session_id=session_id)
+        if gate_out.action == "block":
+            content = content_gate.BLOCKED_OUTPUT_TEXT
+        elif gate_out.action == "mask":
+            content = gate_out.text
+
     meta: Dict[str, Any] = {
         "resumed": True, "attempt": attempt, "elapsed_sec": elapsed,
         "tools_used": tools_used, "checkpoint_id": st.checkpoint_id,
@@ -211,6 +222,9 @@ async def resume_task(row: Dict[str, Any], *, manual: bool = False) -> Dict[str,
     }
     if usage:
         meta["usage"] = usage
+    _safety = content_gate.meta_for(gate_out)
+    if _safety:
+        meta["safety"] = _safety
 
     # ---- 5. 落结果 ----
     if error:

@@ -26,7 +26,7 @@ Grafana 口令由 `GRAFANA_ADMIN_PASSWORD` 给，没给时是占位值（`change
 ```
 deploy/observability/
 ├── prometheus.yml                               抓取配置（api:8000/metrics，15s 一次）+ rule_files + alerting
-├── alerts.yml                                   D7 告警规则：4 类 6 条（预算 / 配额 / 可用性 / 延迟）
+├── alerts.yml                                   告警规则：5 类 8 条（D7 预算/配额/可用性/延迟 6 条 + D8-9 安全类 2 条）
 ├── alertmanager.yml                             D7 Alertmanager：分组 / 重复间隔 / 抑制 / webhook 接入注释
 └── grafana/
     ├── provisioning/
@@ -46,6 +46,8 @@ deploy/observability/
 | 可用性 | `Http5xxRateHigh` | critical | 5xx >2% 5m（流量 >3 req/min） | `#runbook-http5xxratehigh` |
 | 可用性 | `LlmCallErrorRateHigh` | warning | LLM 调用错误率 >10% 5m（流量条件） | `#runbook-llmcallerrorratehigh` |
 | 延迟 | `ChatLatencyP95High` | warning | 非流式消息 P95 >30s 10m（流量条件） | `#runbook-chatlatencyp95high` |
+| 安全（D8-9） | `ContentGateBlockedSpike` | warning | 10 分钟内容闸门拦截 (`action="block"`) >10 且持续 5m（按 direction） | `#runbook-contentgateblockedspike` |
+| 安全（D8-9） | `ModerationErrorSpike` | warning | 外部审核网关故障降级 (`action="error",kind="moderation"`) 10 分钟 >3 且持续 5m | `#runbook-moderationerrorspike` |
 
 - 告警状态看 Prometheus `http://localhost:9090/alerts`；分组/静默/抑制看 Alertmanager `http://localhost:9093`。
 - 规则校验：`promtool check rules deploy/observability/alerts.yml`（容器命令见根 README）；改完规则务必跑 `pytest tests/test_alerts.py`（校验规则引用的指标真实存在 + runbook 锚点存在）。
@@ -97,6 +99,7 @@ param     只能查自己的数据（hr_query / team_report / order*）
 | `mj_quota_exceeded_total` | Counter | scope, dimension | 每日配额拒绝（scope=user/org/app × messages/searches） |
 | `mj_budget_used_ratio` | Gauge | subject, id, dimension | 部门/应用月度预算使用率（subject=app/department × tokens/cny；请求入口评估或运营查询刷新） |
 | `mj_budget_action_total` | Counter | subject, action | 超预算动作触发（action=downgrade/block） |
+| `mj_content_gate_total` | Counter | direction, action, kind | 内容安全/PII 闸门（D8-9）：direction=input/output × action=mask/block/error × kind=mobile/idcard/bankcard/email/landline/blocklist/moderation |
 
 **label 铁律**：只放可枚举维度。`user_id`、`query`、`doc_id` 一律不进 label——
 它们会让时间序列数按用户数×查询数爆炸，Prometheus 内存先垮，然后整个监控一起失效。
