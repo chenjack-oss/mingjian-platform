@@ -31,12 +31,17 @@ if _ROOT not in sys.path:
 
 # 脚本式自检清单（模块顶层即执行 + sys.exit）。新增请在此追加。
 SCRIPT_STYLE_TESTS = [
+    "test_agentic_rag_bridge.py",
+    "test_authz.py",
     "test_cache_write_rule.py",
     "test_db_readonly_guard.py",
     "test_interrupt.py",
+    "test_key_expiry.py",
+    "test_llm_resilience.py",
     "test_memory.py",
     "test_orchestrator.py",
     "test_orgs.py",
+    "test_platform_hardening.py",
     "test_quota.py",
     "test_subagent_registry.py",
 ]

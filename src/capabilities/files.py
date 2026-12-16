@@ -51,8 +51,13 @@ def is_uploaded_name(name: str) -> bool:
 
 
 def _safe_filename(name: str) -> str:
-    """只保留中英文数字与 . _ -，杜绝 ../ 这类路径穿越。"""
-    base = os.path.basename(name or "").strip()
+    """只保留中英文数字与 . _ -，杜绝 ../ 这类路径穿越。
+
+    先统一把反斜杠换成 `/` 再取 basename：os.path.basename 在 Linux 上**不认**
+    Windows 分隔符，`C:\\Windows\\System32\\x` 会整串留下（CI Linux 实测踩到，
+    本地 Windows 跑同一断言却是绿的）—— 跨平台行为必须一致。
+    """
+    base = os.path.basename((name or "").replace("\\", "/")).strip()
     base = _SAFE_NAME.sub("_", base)
     return base[:120] or "untitled.md"
 
@@ -160,7 +165,8 @@ def _resolve_uploaded(filename: str) -> Tuple[Path, str]:
     也兼容直接传存储名（旧行为/排障）。
     """
     raw = (filename or "").strip()
-    base = os.path.basename(raw)
+    # 同 _safe_filename：统一分隔符后再取 basename，避免 Linux 下 Windows 路径整串保留
+    base = os.path.basename(raw.replace("\\", "/"))
     try:
         from src.db import repo
         uid = context.get_user_id()

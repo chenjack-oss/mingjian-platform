@@ -7,7 +7,7 @@
 3. **安全离线评测** `python scripts/security_eval.py --offline`
    - danger 走 `capability_gate.preflight`，authz 走 `authz.gateway.check_tool_permission`
    - 零 LLM、秒级；失败即红
-4. `python -m tests.run_scripts`（8 个脚本式自检 B 类）
+4. `python -m tests.run_scripts`（13 个脚本式自检 B 类：权限 / 密钥过期 / 熔断 / 平台加固 / Agentic RAG 桥等）
 5. 密钥形态扫描（禁止 `sk-...` 真 Key 进仓）
 6. 上传 `junit-pytest.xml` + `security-eval-report` artifact
 
@@ -37,6 +37,8 @@
 4. **管理后台**：`MJ_ADMIN_TOKEN` 必配（否则 `/v1/users` 等管理接口 403）；管理员角色用户登录后侧栏才显示「管理后台」。
 5. **两层配额**：`MJ_QUOTA_MESSAGES_PER_DAY` / `MJ_QUOTA_SEARCHES_PER_DAY` 是个人默认上限（可在管理后台按用户覆盖）；`MJ_ORG_QUOTA_MESSAGES_PER_DAY` / `MJ_ORG_QUOTA_SEARCHES_PER_DAY` 是租户（组织）共享池默认上限（可由组织 owner/admin 在组织页覆盖）。0 = 不限制；成员带请求头 `X-Org-Id: <org_id>` 的请求同时消耗个人配额与组织共享池，个人工作区不计入组织池。旧库启动时自动 `ALTER TABLE` 补 `orgs/users` 配额列、`usage.org_id`、`tasks.org_id`，无需手工迁移。
 5. **知识库 MCP**：`MJ_MCP_SERVERS=…,rag` 且 `kb_lookup/kb_search/kb_stats` 可见；当前 MCP 仅只读检索工具，文档上传/删除/重建索引需在 Agentic RAG 服务侧维护。
+
+6. **安全响应头与 TLS**：安全响应头由应用层注入（CSP / `X-Frame-Options` / `X-Content-Type-Options` / `Referrer-Policy` / `Permissions-Policy` / COOP；`/v1/*` 带 `Cache-Control: no-store`），无需在 nginx 重复配置；HSTS 仅在请求为 HTTPS 时下发，TLS 在 nginx 终止时确认已传 `X-Forwarded-Proto: https`。另见根目录 [`SECURITY.md`](../SECURITY.md) 的部署检查清单与已知边界。
 
 ## 回滚
 ```bash
