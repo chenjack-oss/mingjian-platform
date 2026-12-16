@@ -1142,6 +1142,21 @@ async def usage(user: Dict = Depends(auth.current_user)):
     }
 
 
+@app.get("/v1/stats/overview")
+async def stats_overview(days: int = 7, scope: str = "self",
+                         user: Dict = Depends(auth.current_user)):
+    """运营看板聚合：成功率/降级分布/P50-P95 耗时/来源覆盖率/反馈好评率/按天趋势。
+
+    scope=self 看自己的；scope=all 看全平台（仅 role=admin，非管理员 403 不静默降级）。
+    """
+    if scope not in ("self", "all"):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "scope 只能是 self / all")
+    if scope == "all" and (user.get("role") or "") != "admin":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅管理员可查看全平台运营看板")
+    from src.capabilities import ops_stats
+    return ops_stats.collect(user_id=None if scope == "all" else user["id"], days=days)
+
+
 # ---------------------------------------------------------------------------
 # 成本核算（P-4）：token 是事实，单价是配置 —— 两者分离
 # ---------------------------------------------------------------------------
