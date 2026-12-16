@@ -110,6 +110,10 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
     sess = repo.get_session(user_id, session_id)
     thread_id = make_thread_id(user_id, session_id)
 
+    # D5-6 预算判定摘要（请求入口绑定；warn/over 非空 → meta.budget）
+    from src.governance import budget as _budget_mod
+    _bdec = _budget_mod.current_decision()
+
     decision = resolve_tier(requested_tier, sess.get("preferred_tier", AUTO), query=query)
     tier = decision.tier
     _model = _model_label(tier, model, query)
@@ -147,7 +151,10 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
         except Exception:      # noqa: BLE001 版本签名失败回退旧缓存键格式
             _psig = ""
         ck = cache_key(tier, _model, query, digest, user_id=user_id, prompt_sig=_psig)
-        hit = cache_get(ck)
+        # D5-6 预算降级：不读不写语义缓存（降级答案不污染正常缓存键空间）
+        if _bdec and _bdec.get("effect") == "downgrade":
+            ck = ""
+        hit = cache_get(ck) if ck else None
         if isinstance(hit, dict) and hit.get("content"):
             content = hit["content"]
             for i in range(0, len(content), _CHUNK):
@@ -155,6 +162,8 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
             meta = dict(hit.get("meta", {}))
             meta.update({"cached": True, "elapsed_sec": 0.0,
                          "decision": decision.to_dict()})
+            if _bdec:
+                meta["budget"] = _bdec
             msg_id = repo.add_message(session_id, user_id, "assistant", content,
                                       tier=tier, meta=meta)
             repo.add_usage(user_id, "message", 1, session_id=session_id)
@@ -285,6 +294,8 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
     if error:
         meta["degradation"] = "agent_error"
         meta["error"] = error
+    if _bdec:
+        meta["budget"] = _bdec
     if usage:
         meta["usage"] = usage
 

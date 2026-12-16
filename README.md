@@ -108,6 +108,40 @@
 - 应用配额与个人/组织配额一致：入口检查 + 完成记账，并发在途请求可能瞬时越界 ≤ 并发数；
 - 应用 Key 每次认证成功会更新 `last_used_at`（同进程 60s 节流写库）。
 
+## 成本中心：部门 / 应用月度预算与超预算动作（D5-6，2026-12-16）
+
+> **配额是限流，预算是结算**：配额按天、按消息/检索次数管「别刷爆」；预算按自然月、
+> 按 token/成本（¥）管「这个部门/应用这个月就这么多钱」。只有配额没有预算时，答不了
+> 「研发部这个月光 API 花了多少、超了预算谁负责」。
+
+### 模型
+
+| 主体 | 配置位置 | 用量口径（UTC 自然月，每月 1 日 00:00 重置） |
+|---|---|---|
+| 应用 `app` | `apps.budget_cny / budget_tokens / budget_action`（管理后台应用详情或 `PATCH /v1/apps/{id}`） | `usage.app_id = app_id` 的 `token_input + token_output`（成本按配置单价估算） |
+| 部门 `department` | `departments.budget_*`（组织页部门行「预算」或 `PATCH /v1/orgs/{org_id}/departments/{dept_id}`） | 部门**当前成员**（`users.dept_id`）产生的全部 token 消耗（**含成员名下应用 Key 的消耗**） |
+
+- 两个维度可单独/同时设置：`budget_tokens`（token 总量）、`budget_cny`（成本 ¥，按 `MJ_LLM_PRICE_*` 估算，与 `/v1/cost` 同口径）；NULL=不设预算，显式 `null` 清除。
+- `budget_action`：`alert`（默认，只告警不拦、不改行为）/ `downgrade` / `block`；同一请求同时命中应用与部门预算时取最严：`block > downgrade > alert`。
+
+### 阈值与动作
+
+| 使用率 | level | 行为 |
+|---|---|---|
+| < 80% | ok | 无 |
+| 80% ~ <100% | warn | **告警**：节流日志（同主体同阈值 1h 一条）+ Prometheus `mj_budget_used_ratio` + 回答 `meta.budget`；**不改变请求行为** |
+| >= 100% | over | 按 `budget_action`：`alert` 仅告警；`downgrade` 强制 `direct` 档（零工具）+ 清空模型/effort（走廉价快模型）+ **跳过语义缓存读写**（降级答案不污染正常缓存）+ `meta.budget.effect=downgrade`；`block` 返回 **429**（`Retry-After` 到次月 1 日、`X-Budget-Status: exceeded`、`X-Budget-Scope: app|department`），不落用户消息、不调模型 |
+
+- 指标：`mj_budget_used_ratio{subject,id,dimension}`（Gauge，每次请求评估/运营查询刷新）、`mj_budget_action_total{subject,action}`（Counter，block/downgrade 触发即计数）。
+- 运营视图：`GET /v1/budgets`（管理员，全部已配置预算主体 + 本月用量/使用率/状态）；`GET /v1/orgs/{org_id}/budgets`（org owner/admin）；`GET /v1/apps/{id}` 与 `/usage` 返回该应用 `budget` 快照；管理后台「预算与成本中心」面板（按状态/使用率/动作一览）。
+
+### 诚实边界
+
+- 判定在**请求入口**、消耗在回答完成后入账 → 把使用率推到 100% 的那条请求仍会正常执行，下一次请求才触发动作；并发在途请求可能使超额幅度略高于单条消耗；
+- 成本是按配置单价**估算**（不是云厂商真实账单）；单价未配（0）时 cny 用量恒为 0，请配置 `MJ_LLM_PRICE_*` 或只用 token 预算；
+- 部门口径按 `users.dept_id` **当前归属**统计（成员调岗后历史消耗随新部门口径变化）；每请求最多 1~2 次小聚合查询，未做汇总表/缓存；
+- 预算动作对异步任务在**派发时**生效（block → 429；downgrade → 任务按 direct 廉价执行并记 tier=direct），异步结果 `meta` 不写 `budget` 字段。
+
 ## 多用户隔离（旧项目为 0）
 
 | 项 | 旧项目 | 本平台 |
@@ -237,6 +271,7 @@
 | 12-16 | 运营看板（数据总览升级为真实运营视图） | 新增 `src/capabilities/ops_stats.py` + `GET /v1/stats/overview?days=7&scope=self\|all`：聚合 `messages.meta`/`usage`/`feedback` 客观记录——请求数、活跃用户、成功率、降级率与降级原因分布、平均/P50/P95 耗时（最近秩）、来源覆盖率、缓存命中、token 入出、反馈好评率、按天趋势（北京时间日桶）、档位表现、高频工具、模型分布；`scope=all` 仅 role=admin 可看（非管理员 403 不静默降级），非法 scope 400。前端「运营看板」页：天数 7/14/30 切换 + 管理员全平台/仅我切换 + 8 张 KPI 卡 + 每日请求趋势柱状图（橙色标降级）+ 降级原因/档位表/高频工具 + 保留成本/累计用量/配额。新增 `tests/test_ops_stats.py` 3 条，全量 **345 passed** |
 | 12-16 | 延迟优化：MCP 取消保护 + 预检索超时/查询清洗 + 延迟口径分离 | 定位 P95 过高的三层根因：①**MCP stdio 会话被取消污染**——客户端断开/用户点停止会取消 `wait_for(wrap_future)` → 取消到 runner loop 里 in-flight 的 `call_tool`，实测一次取消后请求/响应流错位，后续所有 kb 调用挂到 120s 超时（`prefetch_ms=120027`），需重启进程才恢复；修复：`asyncio.shield` 保护底层调用（调用方立即拿到取消，底层自然跑完、锁正常释放），并在单次 timeout/transport 错误后 `_recover()` 重建 MCP 连接。②**预检索无短超时**：原来走 MCP 默认 120s 超时 → 新增 `MJ_KB_PREFETCH_TIMEOUT=6s`，MCP 卡住最多拖 6s。③**查询包装词拉低向量分**：`每日回归：知识库里万用表…简答。` 的 dense 分被拉到阈值下 → 预检索落空 → 改派 kb-analyst（实测 31s）；新增 `clean_query()` 去除「每日回归：/知识库里/简答。」等包装，未命中时用清洗后查询重试一次。④**看板延迟口径**：P50/P95 只统计成功且非深度调研的回复（中断/失败不算「慢」；调研异步单列 `research` 块与卡片），并展示样本数。实测：rag 带前缀问句 31.4s → **3.2s**（预检索命中、0 工具）；rag 干净问句 **4.3s**；auto 1+1 → **1.0~2.4s**；客户端中途断开后再问 **3.5s 正常**（旧行为 120s 挂死）。新增 `tests/test_mcp_cancel.py` 2 条 + 预检索/看板测试扩展，全量 **345 passed** |
 | 12-16 | 延迟优化二期：启动预热 + auto 简单快路径 + 预检索直连 | ①**启动后台预热**：`embedding.warm()` 预加载 BGE-M3 并真编码一句，+ 预构 `direct` / `auto` / `auto(__fast__)` 三张图（`server.on_startup` 后台 task，不阻塞监听；`MJ_WARMUP=0` 或 pytest 下跳过），把容器重启后首问 3~6s 冷启动成本前移。②**auto 简单问题快路径**（P3 backlog）：`resolve_effective_model()` 纯规则判 simple（`complexity.judge`）且用户未显式选模型时自动用快模型 `deepseek-flash`，复杂问题/显式选模型/备用链路不动；`_model_label(tier, model, query)` 同步按有效模型记账，缓存键/usage/meta.model 全部一致。③**预检索直连**：`kb_prefetch._lookup` 改走 `mcp_client.raw_call('kb_lookup', server='rag')`，不再每次 list_tools + 重建 StructuredTool（省 100~400ms/次）；无 rag server 自动回落旧路径。实测：本地预热后首问 direct 1+1 3.8s→**1.4s**；auto 1+1 2.3s（快模型）、auto 电池 KB **2.9s/5 来源**（快模型+预检索 107ms）、复杂分析仍走 v4-pro；prefetch 热态 ~100ms。新增 `tests/test_latency_fastpath.py` 5 条，全量 **345 passed** |
+| 12-16 | 成本中心：部门/应用月度预算 + 80%/100% 告警 + 超预算动作（D5-6，交付面第一刀） | 配额只有 messages/searches 每日计数，没有 token/成本维度的部门/应用月度预算与超预算动作 —— 答不了「研发部这个月光 API 花了多少、超了谁负责」。①**数据**：`apps` / `departments` 加 `budget_cny`（¥）/`budget_tokens`/`budget_action`（alert/downgrade/block，默认 alert 安全默认）；迁移自动补列；repo 新增 `dept_month_tokens`（部门当前成员全部 token，含名下应用 Key）/`app_month_tokens`/`list_all_departments`/`get_department_by_id`。②**判定模块** `src/governance/budget.py`：UTC 自然月窗口、`build_state` 纯函数（用量/比例/level ok|warn|over/effect/剩余/阈值）、成本按 `MJ_LLM_PRICE_*` 估算；`evaluate_request` 仅对**配置了预算**的主体查库（未配预算零额外开销）；多主体取最严动作。③**阈值与动作**：≥80% warn 只告警（节流日志 + Gauge `mj_budget_used_ratio{subject,id,dimension}` + 回答 `meta.budget`）；≥100% over 按 `budget_action`：alert 仅告警 / **downgrade 强制 direct 档 + 清空模型/effort（廉价快模型零工具）+ 跳过语义缓存读写 + meta.budget** / **block 429**（`Retry-After` 到次月 1 日、`X-Budget-Status: exceeded`、`X-Budget-Scope: app|department`，不落用户消息不调模型）；`mj_budget_action_total{subject,action}` 计数。④**接线**：send_message / stream（SSE `_gen` 内绑定决策上下文）/ create_task 三个入口统一 `_apply_budget`；service/stream 把 `meta.budget` 写入答案 meta（缓存命中路径也标注），downgrade 跳过缓存读写防污染。⑤**配置与运营面**：应用预算走 `/v1/apps` create/PATCH（校验/显式 null 清除）；部门预算走 `PATCH /v1/orgs/{org_id}/departments/{dept_id}`（owner/admin，审计 dept_update）；`GET /v1/budgets`（管理员总览）/`GET /v1/orgs/{org_id}/budgets`（owner/admin）；应用 detail/usage 返回 `budget` 快照；管理后台新增「预算与成本中心」面板、应用详情预算输入（成本/token/动作）、组织页部门行「月预算」列与预算编辑。⑥新增 `tests/test_budget.py` 5 条（纯函数阈值/配置校验与权限/应用 warn→downgrade→block 与成本维度/部门预算与成员应用流量/UI 契约），全量 **373 项**（本地 372 passed + 1 skipped） |
 | 12-16 | 接入方应用 apps + 应用 Key / scope / 配额（D3-4，接入面第二刀） | 中台接入单位是应用而非人：没有 apps 时答不了「财务系统用的哪把 Key、这个月调了多少、花了多少」。①**数据模型**：`apps`（a_xxx：name/description/owner_id/可选 org_id/scopes/status/应用级配额）+ `app_keys`（ak_xxx：label/key_hash/key_prefix/status/expires_at/prev_key_hash 宽限期轮换/last_used_at）；`usage.app_id`、`tasks.app_id`（写入时归属；迁移自动补列）；`keys.new_app_key()` 生成 `mj_app_` 前缀独立凭证。②**认证与 scope**：`auth.current_user` 按前缀分流应用 Key → 查 active 且未过期/宽限期内的 key + active 应用 + active owner → 以 owner 身份访问工作区并注入 `_app`；新增 `src/identity/app_scope.py`（`chat/files/usage/memory` 目录 + 路径→scope 判定：缺 scope 403、**管理类接口对应用凭证默认拒 403**、仅 `/v1/me` 等元信息豁免；`/v1/me` 返回应用身份与 scopes）；`_public_user` 剥离 `_` 开头内部键防泄漏。③**三层配额**：新增应用配额（默认 500 消息/100 检索/日 `MJ_APP_QUOTA_*`，可按应用覆盖）→ `quota_state` 加 app 块；应用 Key 请求只看应用层（+ 绑定组织的共享池），不再受 owner 个人配额限制；`usage_today` 过滤 `app_id IS NULL` 让人/应用两本账互不污染；429 新增 `X-App-Quota-*` 头、`X-Quota-Scope` 可含 `app`、指标 `mj_quota_exceeded_total{scope="app"}`。④**租户联动**：App 绑定 `org_id` 且未显式传 `X-Org-Id` 时自动进入该组织租户上下文（`usage.org_id` 计组织共享池）；`tenant_scope` 同时绑定 org_id/app_id ContextVar，`repo.add_usage` 默认读上下文归属，service/stream 零签名改动；异步任务 `app_id` 透传 `_dispatch_async → tasks → _arun(org_id,app_id) 重绑 → retry/resume`。⑤**管理运营面**：`/v1/apps`（列表/创建）、`/v1/apps/{id}`（详情含 keys+配额+30 天用量成本/PATCH/DELETE）、`/v1/apps/{id}/keys`（列表/签发）、`.../keys/{kid}/rotate`（宽限期轮换）、`.../keys/{kid}`（吊销）、`/v1/apps/{id}/usage`（调用次数+token 按模型+估算成本+配额快照）；审计 `app_create/app_update/app_delete/app_key_create/app_key_rotate/app_key_revoke`；管理后台新增「应用管理（接入方）」面板（创建/查看/签发 Key 只显示一次/轮换/吊销/编辑 scope 配额 启停/删除/用量成本）。⑥新增 `tests/test_apps.py` 6 条（scope 纯规则 / CRUD 与审计 / Key 生命周期与 scope 守卫 / 用量配额与个人隔离 / 组织绑定与异步行 / UI 契约），全量 **368 项**（本地 367 passed + 1 skipped） |
 | 12-16 | Prompt 资产化 + 版本 + 灰度 + 回滚（D1-2，接入面/资产面第一刀） | Prompt 原是 `core.py` 模块常量，改词要发版、无版本/灰度/回滚。①**资产化**：`src/prompts/builtin.py` 收纳 7 个 prompt 资产内置默认（system.base + 4 档位引导语 + 2 预检索引导语），`core.py` 保留同名常量导出零破坏；新表 `prompt_versions`（key/version/content/note/state/rollout_pct/created_by，唯一约束 key+version，内容不可变；`init_db()` 幂等种子 v1 production）。②**发布状态机**：draft → canary（1~99%）→ production → archived；`promote` / `canary` / `rollback`（有灰度先停灰度；否则退回上一历史版本）= 任意历史版本重新 promote 即回滚；单事务保证每 key 至多一条 production/canary。③**灰度分桶**：`sha256(f"{user_id}:{key}") % 100 < rollout_pct`（按人确定性分桶、会话内不跳变；无用户上下文走生产）；解析走进程内 TTL 缓存（`MJ_PROMPT_CACHE_TTL` 默认 5s，写操作清缓存；DB 异常/空表回落内置默认 fail-open）。④**运行时不变量**：`get_graph` 缓存键含 `system.base` 版本+通道；`compose_input` 每次请求解析生效版本；**语义缓存键含 prompt 签名**（`b1-t2c-p1`，切版本/灰度命中后旧缓存不再命中）；`meta.prompt_versions` 记录本轮实际版本与通道（`attach_run_summary` 统一两条通道）。⑤**运营面**：`GET /v1/prompts`、`GET /v1/prompts/{key}`、`POST .../versions`、`POST .../{v}/promote`、`POST .../{v}/canary`、`POST .../rollback`（`X-Admin-Token`；审计 `prompt_create/promote/canary/rollback`）；管理后台新增「Prompt 资产与发布」面板（列表/版本表/新建草稿/设为生产/灰度/取消灰度回滚）。⑥新增 `tests/test_prompts.py` 6 条（种子与兜底/版本生命周期/灰度分桶与签名/API ACL 与审计/缓存键与 meta 留痕/UI 契约），全量 **362 项**（本地 361 passed + 1 skipped） |
 | 12-16 | 安全加固（安全响应头 + CORS 最小权限 + 配额拒绝指标）+ CI 补链 5 个「幽灵自检」脚本 | ①**线上实测响应只有 Server/vary，零安全头**：新增 `src/api/security.py` 纯函数 + 中间件统一注入 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、CSP（`default-src 'self'`、`frame-ancestors 'none'`、`object-src 'none'`、`base-uri 'self'`、`connect-src 'self'`，诚实注明单文件前端导致 script/style 需 `'unsafe-inline'`）、`Referrer-Policy: no-referrer`、`Permissions-Policy`（关传感器/支付）、`Cross-Origin-Opener-Policy: same-origin`；`/v1/*` 追加 `Cache-Control: no-store`；HTTPS（或反代 `X-Forwarded-Proto: https`）才下发 HSTS；用 `setdefault` 不覆盖 SSE 等业务头。②**CORS 最小权限**：`allow_methods/allow_headers` 原为 `["*"]`，收敛为 `GET/POST/PUT/PATCH/DELETE/OPTIONS` 与 `Authorization/Content-Type/X-API-Key/X-Admin-Token/X-Org-Id`（同源不受影响）。③**管理员令牌**改 `hmac.compare_digest` 常量时间比较（非 ASCII 不会 500）。④**配额拒绝留痕**：新增 Prometheus `mj_quota_exceeded_total{scope,dimension}`（user/org × messages/searches），429 时按拦截层上报。⑤**CI 重大缺口（深挖发现）**：`agentic_rag_bridge` / `authz` / `key_expiry` / `llm_resilience` / `platform_hardening` 5 个脚本式自检既无 `def test_` 可被 pytest 收集、也不在 `run_scripts` 清单 —— **147 条断言（含权限 18、密钥过期 23、熔断 46、平台加固 43、RAG 桥 17）长期从未在 CI 执行**（绿灯但没跑）；已全部接入 `tests/run_scripts.py` + `tests/conftest.py`（8→13 文件），同步 ci.yml/CD 文档。⑥**CI 首跑抓出真实跨平台 bug**：新接入的 `test_authz.py` 在 Linux runner 失败——`os.path.basename` 不认反斜杠，Windows 风格文件名（`C:\Windows\System32\x`）在 Linux 下整串保留而非剥离；同类点还有上传文件名（`server.py`）与 `_resolve_uploaded`（`files.py`），三处统一 `replace("\\", "/")` 后再取 basename，跨平台行为一致。⑦新增 `SECURITY.md`（已实现控制 / 生产检查清单 / 已知边界），新增 `tests/test_security_headers.py` 4 条 + 配额指标断言。全量 **356 项**（本地 355 passed + 1 skipped，CI 356 passed）+ 13 脚本自检（补齐 147 条此前未执行的断言，CI 13/13） |
@@ -247,7 +282,7 @@
 
 - **`/metrics`**（Prometheus exposition）：HTTP 请求数/延迟、工具 allow-deny、分层拒绝、记忆注入模式、LLM 调用。label 只放可枚举维度，`user_id`/`query`/`doc_id` 绝不进 label。
 - **Grafana 面板**：`docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d` → http://localhost:3000。面板 JSON 在仓库里，容器重建不丢。详见 [`deploy/observability/README.md`](deploy/observability/README.md)。
-- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 13 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（368 项）+ `python -m tests.run_scripts`（13 文件，含 5 个此前未被执行的脚本式自检共 147 条断言：权限 18 / 密钥过期 23 / 熔断 46 / 平台加固 43 / Agentic RAG 桥 17）。
+- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 13 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（373 项）+ `python -m tests.run_scripts`（13 文件，含 5 个此前未被执行的脚本式自检共 147 条断言：权限 18 / 密钥过期 23 / 熔断 46 / 平台加固 43 / Agentic RAG 桥 17）。
 
 三条贯穿始终的取舍：
 

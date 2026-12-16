@@ -60,6 +60,10 @@ def _app_principal(plain: str) -> Optional[Dict]:
         "status": app.get("status") or "active",
         "quota_messages_per_day": app.get("quota_messages_per_day"),
         "quota_searches_per_day": app.get("quota_searches_per_day"),
+        # D5-6：月度预算配置随 _app 带入请求入口预算判定（免二次查 apps 表）
+        "budget_cny": app.get("budget_cny"),
+        "budget_tokens": app.get("budget_tokens"),
+        "budget_action": app.get("budget_action") or "alert",
         "key_id": key_row["id"],
         "key_label": key_row.get("label") or "",
         "key_prefix": key_row.get("key_prefix") or "",
