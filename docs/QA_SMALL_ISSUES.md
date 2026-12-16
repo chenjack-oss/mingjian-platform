@@ -4,6 +4,11 @@
 
 ## 已修复
 
+### 2026-12-16 · 第十八轮：组织与协作页（多租户 P-6 前端落地）（已修）
+- 后端 `/v1/orgs` 全套 API 已存在但前端零入口。新增「组织与协作」导航/视图：组织列表（名称/ID/我的角色/创建时间）、创建组织、owner 删除组织（含清理提示）；组织详情成员表（owner 不可改/移除提示，其他成员可切换 member/admin、可移除）；添加成员；近 30 天 Token 用量（成员数/输入输出 token/估算成本/按模型明细）。全部字段 `esc` 转义。
+- 测试：新增 `tests/test_orgs_ui.py` 2 条（组织创建/列表/权限/成员角色/owner 保护/用量/删除 + 前端契约），全量 **318 passed** + 8 脚本自检。
+- 实测（本地 uvicorn + Edge headless + 临时本地用户/组织，测后 sqlite 清理临时用户与组织、恢复原成员关系 0）：创建「测试组织A」→ 标题显示 owner → 添加成员 u_a0… → 角色列从 member 变 admin → 用量显示「成员数 2 · 输入 token 11884 · 输出 376 · 估算成本 ¥0.0586」→ 移除成员剩 1 行 → 删除组织后列表清空且详情面板隐藏，无 console error。
+
 ### 2026-12-16 · 第十七轮：会话导出为 Markdown（已修）
 - 对话页头 `#chatTop` 新增「导出」按钮（`#exportBtn`）：`buildSessionMarkdown(data, title)` 组装标题、导出时间、消息数、每轮 `## 我` / `## 明辨（档位）` 正文、助手参考来源（含 `dense_score` 相关度）、生成文件名清单；`exportSession()` 调 `/v1/sessions/{sid}` 后 Blob 下载 `明辨_<净化标题>_<YYYYMMDD>.md`。
 - 测试：新增 `tests/test_session_export_ui.py` 2 条，全量 **316 passed** + 8 脚本自检。

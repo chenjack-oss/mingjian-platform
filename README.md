@@ -167,13 +167,14 @@
 | 12-16 | 预检索阈值回归测试套件 | 新增 `tests/test_kb_prefetch_thresholds.py` 7 条：0.60 边界（0.59 过滤 / 0.60 与 0.61 保留且降序）、Top5 截断与排序、全低于阈值不注入且不写证据探针、`settings.kb_prefetch_min_score` 动态阈值、`kb_prefetch=False` / `found=False` / 非 auto·rag 档位不调用检索、检索异常静默降级、`select_items` 容错非 dict/非法 dense_score；全量 **313 passed** + 8 脚本自检（无业务代码改动，锁住阈值契约） |
 | 12-16 | 管理后台补用户反馈列表 | 管理后台新增「用户反馈」面板：凭管理员令牌调用 `/v1/feedback?limit=100`，展示时间/👍有用·👎没用/消息 ID/会话/标签/备注（`esc` 转义用户输入），支持按 `rating=1/-1` 筛选与重新加载；加载令牌后与用户列表一起刷新，清除令牌同步清空；`tests/test_admin_console.py` 增补 1 条（反馈端点 ACL/rating 过滤/400 校验 + 前端契约），全量 **314 passed** + 8 脚本自检；本地 Edge 实测：3 条反馈展示正常、筛选 👎 得 2 条、清除令牌面板清空、无 console error |
 | 12-16 | 会话导出为 Markdown | 对话页头新增「导出」按钮：拉取 `/v1/sessions/{sid}` 组装 Markdown（标题 + 导出时间与消息数 + 每轮 `## 我` / `## 明辨（档位）` 正文 + 助手参考来源列表（含 `dense_score` 相关度）+ 生成文件名清单），前端 Blob 下载 `明辨_<标题>_<日期>.md`（文件名非法字符替换为 `_`）；新增 `tests/test_session_export_ui.py` 2 条，全量 **316 passed** + 8 脚本自检；Edge 实测打开历史会话（电池充电问答）点击导出：文件 1289B、含标题/导出说明/`## 我`/`## 明辨`/参考来源，合成数据校验 `相关度 0.71`/`**生成文件**：report.md`/档位均正确，无 console error |
+| 12-16 | 组织与协作页（多租户 P-6 前端落地） | 新增「组织与协作」视图（所有用户可见）：`/v1/orgs` 列表展示名称/ID/我的角色/创建时间，创建组织（自动 owner）、owner 可删除组织（二次确认 + 清理提示）；组织详情展示成员表（姓名/用户 ID/角色/加入时间，owner 行不可改/移除），支持添加成员（用户 ID + member/admin）、切换成员角色（PATCH）、移除成员（DELETE），以及组织近 30 天 Token 用量聚合（成员数/输入输出 token/估算成本/按模型明细）；全部动态文本 `esc` 转义，错误显示服务端 detail；新增 `tests/test_orgs_ui.py` 2 条，全量 **318 passed** + 8 脚本自检；本地 Edge 实测：创建「测试组织A」→ owner 保护提示 → 添加成员 → 升为 admin（角色列变 admin）→ 用量显示「成员数 2 · 输出 376 token · ¥0.0586」→ 移除成员 → 删除组织并隐藏详情面板，无 console error |
 | 11-29 | 指标分层 + 面板 + CI | ①`mj_authz_denied_total{level}` 改成在**拒绝发生的那一层**上报（auth/tool/resource/param）——此前统一记成 `tool`，把「越权卡在哪一层」这个最有用的信号抹平了；②`deploy/observability/`：Prometheus 抓取 + Grafana provisioning + 总览面板（四组：总览/延迟/权限/模型，含抓取健康面板，避免把「没流量」看成「没错误」）；③`.github/workflows/ci.yml`：pytest 270 用例 + 8 个脚本式自检 + 密钥形态扫描 |
 
 ### 可观测性与 CI
 
 - **`/metrics`**（Prometheus exposition）：HTTP 请求数/延迟、工具 allow-deny、分层拒绝、记忆注入模式、LLM 调用。label 只放可枚举维度，`user_id`/`query`/`doc_id` 绝不进 label。
 - **Grafana 面板**：`docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d` → http://localhost:3000。面板 JSON 在仓库里，容器重建不丢。详见 [`deploy/observability/README.md`](deploy/observability/README.md)。
-- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 8 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（316 用例）+ `python -m tests.run_scripts`（8 文件）。
+- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 8 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（318 用例）+ `python -m tests.run_scripts`（8 文件）。
 
 三条贯穿始终的取舍：
 

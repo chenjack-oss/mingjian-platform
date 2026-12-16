@@ -345,6 +345,11 @@
         <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round">
           <circle cx="12" cy="8.5" r="3.5"/><path d="M5 19.5c1.5-3.5 4-5 7-5s5.5 1.5 7 5"/></svg>
         个人空间</button>
+      <button class="nav" data-view="orgs">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round">
+          <circle cx="9" cy="8" r="3"/><path d="M3 19c1.2-3 3.2-4.5 6-4.5s4.8 1.5 6 4.5"/>
+          <path d="M16 5.5a3 3 0 0 1 0 5"/><path d="M17 14.5c2 .6 3.4 2.1 4 4.5"/></svg>
+        组织与协作</button>
       <button class="nav" data-view="kb">
         <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round">
           <path d="M5 5.5A1.5 1.5 0 0 1 6.5 4H19v16H6.5A1.5 1.5 0 0 1 5 18.5z"/>
@@ -507,6 +512,42 @@
         <div class="sub">账户信息来自 /v1/me 实时读取</div>
         <div class="panel" id="mePanel"><h3>账户</h3><p id="meInfo">…</p></div>
         <div class="panel"><h3>当前默认设置</h3><p id="meDefaults">…</p></div>
+      </div>
+    </section>
+
+    <!-- 组织与协作（多租户 P-6：个人数据私有，组织能力靠显式加入成员共享） -->
+    <section class="view" id="view-orgs">
+      <div class="page">
+        <h2>组织与协作</h2>
+        <div class="sub">多租户组织：组织级记忆与用量聚合适配显式加入的成员；个人会话与文件保持私有</div>
+        <div class="panel">
+          <h3>我的组织</h3>
+          <p>创建一个组织会自动成为 owner；其他成员用其用户 ID 添加。</p>
+          <div class="admform">
+            <input id="orgName" placeholder="新组织名称" maxlength="128" autocomplete="off">
+            <button class="admbtn primary" id="orgCreate" type="button">创建组织</button>
+          </div>
+          <div id="orgMsg" class="admmuted" style="margin-top:8px"></div>
+          <div id="orgList" class="admwrap" style="margin-top:10px"><p class="admmuted">加载中…</p></div>
+        </div>
+
+        <div class="panel" id="orgDetailPanel" style="display:none">
+          <h3>组织详情 <span class="admmuted" id="orgDetailTitle"></span></h3>
+          <div id="orgMembers" class="admwrap"><p class="admmuted">加载中…</p></div>
+          <h3 style="margin-top:14px">添加成员</h3>
+          <p>输入用户 ID（管理员可在「管理后台」用户列表查到）与角色。</p>
+          <div class="admform">
+            <input id="orgMemberId" placeholder="用户 ID，如 u_xxxx" autocomplete="off">
+            <select id="orgMemberRole">
+              <option value="member">成员</option>
+              <option value="admin">管理员</option>
+            </select>
+            <button class="admbtn primary" id="orgAddMember" type="button">添加成员</button>
+          </div>
+          <div id="orgMsg2" class="admmuted" style="margin-top:8px"></div>
+          <h3 style="margin-top:14px">组织 Token 用量（近 30 天）</h3>
+          <div id="orgUsage" class="admwrap"><p class="admmuted">加载中…</p></div>
+        </div>
       </div>
     </section>
 
@@ -803,6 +844,7 @@ function showView(v){
   if(v==='audit') renderAudit();
   if(v==='agents') renderAgents();
   if(v==='admin') renderAdmin();
+  if(v==='orgs') renderOrgs();
 }
 document.querySelectorAll('.nav[data-view]').forEach(b=>{
   b.onclick = ()=>showView(b.dataset.view);
@@ -2083,6 +2125,193 @@ async function renderAgents(){
   }
 }
 
+/* ---------- 组织与协作（P-6 多租户） ---------- */
+let curOrgId = '', curOrgRole = '';
+async function renderOrgs(){
+  const box = $('orgList'); if(!box) return;
+  box.innerHTML = '<p class="admmuted">加载中…</p>';
+  try{
+    const r = await api('/v1/orgs');
+    if(!r.ok){ box.innerHTML = '<p class="admmuted">加载失败（HTTP '+r.status+'）</p>'; return; }
+    const d = await r.json(); const rows = d.orgs || [];
+    if(!rows.length){
+      box.innerHTML = '<p class="admmuted">还没有加入任何组织。创建一个，或把用户 ID 提供给组织管理员邀请加入。</p>';
+      return;
+    }
+    box.innerHTML = '<table class="admtable"><thead><tr>'
+      + '<th>组织名称</th><th>组织 ID</th><th>我的角色</th><th>创建时间</th><th>操作</th>'
+      + '</tr></thead><tbody>'
+      + rows.map(o=>'<tr>'
+        + '<td>'+esc(o.name || '-')+'</td>'
+        + '<td><code>'+esc(o.id || '')+'</code></td>'
+        + '<td>'+esc(o.role || 'member')+'</td>'
+        + '<td>'+esc(fmtTime(o.created_at))+'</td>'
+        + '<td><button class="admbtn" data-org-open="'+esc(o.id || '')+'" data-org-name="'+esc(o.name || o.id || '')+'" data-org-role="'+esc(o.role || '')+'" type="button">查看</button>'
+        + (o.role === 'owner' ? ' <button class="admbtn" data-org-del="'+esc(o.id || '')+'" data-org-name="'+esc(o.name || o.id || '')+'" type="button">删除</button>' : '')
+        + '</td></tr>').join('')
+      + '</tbody></table>';
+    box.querySelectorAll('button[data-org-open]').forEach(b=>{
+      b.onclick = ()=>openOrg(b.dataset.orgOpen, b.dataset.orgName, b.dataset.orgRole);
+    });
+    box.querySelectorAll('button[data-org-del]').forEach(b=>{
+      b.onclick = async ()=>{
+        if(!confirm('确认删除组织「' + b.dataset.orgName + '」？成员关系与组织级记忆会一并清理。')) return;
+        b.disabled = true;
+        try{
+          const rr = await api('/v1/orgs/' + encodeURIComponent(b.dataset.orgDel), {method:'DELETE'});
+          if(rr.ok){
+            if(curOrgId === b.dataset.orgDel) closeOrgDetail();
+            await renderOrgs();
+          }else{
+            b.disabled = false;
+            let msg = 'HTTP '+rr.status; try{ msg = (await rr.json()).detail || msg; }catch(e){}
+            $('orgMsg').innerHTML = '<span style="color:var(--warn)">删除失败：'+esc(msg)+'</span>';
+          }
+        }catch(e){
+          b.disabled = false;
+          $('orgMsg').innerHTML = '<span style="color:var(--warn)">删除失败：'+esc(String(e))+'</span>';
+        }
+      };
+    });
+  }catch(e){ box.innerHTML = '<p class="admmuted">加载失败：'+esc(String(e))+'</p>'; }
+}
+function closeOrgDetail(){
+  curOrgId = ''; curOrgRole = '';
+  const p = $('orgDetailPanel'); if(p) p.style.display = 'none';
+}
+async function orgCreate(){
+  const name = ($('orgName').value || '').trim();
+  if(!name){ $('orgName').focus(); return; }
+  const btn = $('orgCreate'); btn.disabled = true;
+  try{
+    const r = await api('/v1/orgs', {method:'POST', body: JSON.stringify({name})});
+    if(!r.ok){
+      let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
+      $('orgMsg').innerHTML = '<span style="color:var(--warn)">创建失败：'+esc(msg)+'</span>';
+      return;
+    }
+    const d = await r.json(); const org = d.org || {};
+    $('orgName').value = '';
+    $('orgMsg').textContent = '已创建组织：' + (org.name || name);
+    await renderOrgs();
+    if(org.id) await openOrg(org.id, org.name || name, 'owner');
+  }catch(e){
+    $('orgMsg').innerHTML = '<span style="color:var(--warn)">创建失败：'+esc(String(e))+'</span>';
+  }finally{ btn.disabled = false; }
+}
+async function openOrg(id, name, role){
+  curOrgId = id; curOrgRole = role || '';
+  $('orgDetailPanel').style.display = 'block';
+  $('orgDetailTitle').textContent = '（' + (name || '') + ' · ' + id + ' · 我的角色 ' + (role || 'member') + '）';
+  await orgLoadDetail();
+}
+async function orgLoadDetail(){
+  if(!curOrgId) return;
+  const mid = $('orgMembers');
+  mid.innerHTML = '<p class="admmuted">加载成员…</p>';
+  try{
+    const r = await api('/v1/orgs/' + encodeURIComponent(curOrgId));
+    if(!r.ok){ mid.innerHTML = '<p class="admmuted">成员加载失败（HTTP '+r.status+'）</p>'; }
+    else{
+      const d = await r.json(); const members = d.members || [];
+      if(!members.length){ mid.innerHTML = '<p class="admmuted">暂无成员。</p>'; }
+      else{
+        mid.innerHTML = '<table class="admtable"><thead><tr>'
+          + '<th>姓名</th><th>用户 ID</th><th>角色</th><th>加入时间</th><th>操作</th>'
+          + '</tr></thead><tbody>'
+          + members.map(m=>'<tr>'
+            + '<td>'+esc(m.name || '-')+'</td>'
+            + '<td><code>'+esc(m.user_id || '')+'</code></td>'
+            + '<td>'+esc(m.role || '')+'</td>'
+            + '<td>'+esc(fmtTime(m.created_at))+'</td>'
+            + '<td>' + (m.role === 'owner' ? '<span class="admmuted">owner 不可改/移除</span>'
+              : '<select data-mrole="'+esc(m.user_id || '')+'">'
+                + '<option value="member"'+(m.role === 'member' ? ' selected' : '')+'>member</option>'
+                + '<option value="admin"'+(m.role === 'admin' ? ' selected' : '')+'>admin</option>'
+                + '</select> '
+                + '<button class="admbtn" data-mdel="'+esc(m.user_id || '')+'" data-mname="'+esc(m.name || m.user_id || '')+'" type="button">移除</button>')
+            + '</td></tr>').join('')
+          + '</tbody></table>';
+        mid.querySelectorAll('select[data-mrole]').forEach(sel=>{
+          sel.onchange = async ()=>{
+            try{
+              const rr = await api('/v1/orgs/' + encodeURIComponent(curOrgId) + '/members/'
+                                   + encodeURIComponent(sel.dataset.mrole),
+                                   {method:'PATCH', body: JSON.stringify({role: sel.value})});
+              if(rr.ok){ $('orgMsg2').textContent = ''; await orgLoadDetail(); }
+              else{
+                let msg = 'HTTP '+rr.status; try{ msg = (await rr.json()).detail || msg; }catch(e){}
+                $('orgMsg2').innerHTML = '<span style="color:var(--warn)">修改角色失败：'+esc(msg)+'</span>';
+                await orgLoadDetail();
+              }
+            }catch(e){ $('orgMsg2').innerHTML = '<span style="color:var(--warn)">修改角色失败：'+esc(String(e))+'</span>'; }
+          };
+        });
+        mid.querySelectorAll('button[data-mdel]').forEach(b=>{
+          b.onclick = async ()=>{
+            if(!confirm('移除成员「' + b.dataset.mname + '」？')) return;
+            b.disabled = true;
+            try{
+              const rr = await api('/v1/orgs/' + encodeURIComponent(curOrgId) + '/members/'
+                                   + encodeURIComponent(b.dataset.mdel), {method:'DELETE'});
+              if(rr.ok){ $('orgMsg2').textContent = ''; await orgLoadDetail(); }
+              else{
+                b.disabled = false;
+                let msg = 'HTTP '+rr.status; try{ msg = (await rr.json()).detail || msg; }catch(e){}
+                $('orgMsg2').innerHTML = '<span style="color:var(--warn)">移除失败：'+esc(msg)+'</span>';
+              }
+            }catch(e){
+              b.disabled = false;
+              $('orgMsg2').innerHTML = '<span style="color:var(--warn)">移除失败：'+esc(String(e))+'</span>';
+            }
+          };
+        });
+      }
+    }
+  }catch(e){ mid.innerHTML = '<p class="admmuted">成员加载失败：'+esc(String(e))+'</p>'; }
+  const ub = $('orgUsage');
+  ub.innerHTML = '<p class="admmuted">加载中…</p>';
+  try{
+    const ur = await api('/v1/orgs/' + encodeURIComponent(curOrgId) + '/usage');
+    if(!ur.ok){ ub.innerHTML = '<p class="admmuted">用量加载失败（HTTP '+ur.status+'）</p>'; }
+    else{
+      const u = await ur.json(); const t = u.totals || {}; const models = u.by_model || [];
+      const fmtCost = c => (c == null) ? '-' : ('¥' + Number(c).toFixed(4));
+      ub.innerHTML = '<p class="admmuted">成员数 ' + esc(String(u.member_count == null ? '-' : u.member_count))
+        + ' · 输入 token ' + esc(String(t.input_tokens || 0))
+        + ' · 输出 token ' + esc(String(t.output_tokens || 0))
+        + ' · 估算成本 ' + esc(fmtCost(t.cost)) + '</p>'
+        + (models.length
+            ? '<table class="admtable"><thead><tr><th>模型</th><th>输入 tokens</th><th>输出 tokens</th><th>估算成本</th></tr></thead><tbody>'
+              + models.map(m=>'<tr><td>'+esc(m.model || '-')+'</td><td>'+esc(String(m.input_tokens || 0))
+                  +'</td><td>'+esc(String(m.output_tokens || 0))+'</td><td>'+esc(fmtCost(m.cost))+'</td></tr>').join('')
+              + '</tbody></table>'
+            : '<p class="admmuted">暂无 token 用量记录。</p>');
+    }
+  }catch(e){ ub.innerHTML = '<p class="admmuted">用量加载失败：'+esc(String(e))+'</p>'; }
+}
+async function orgAddMember(){
+  if(!curOrgId) return;
+  const uid = ($('orgMemberId').value || '').trim();
+  const role = $('orgMemberRole').value || 'member';
+  if(!uid){ $('orgMemberId').focus(); return; }
+  const btn = $('orgAddMember'); btn.disabled = true;
+  try{
+    const r = await api('/v1/orgs/' + encodeURIComponent(curOrgId) + '/members',
+                        {method:'POST', body: JSON.stringify({user_id: uid, role})});
+    if(!r.ok){
+      let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
+      $('orgMsg2').innerHTML = '<span style="color:var(--warn)">添加失败：'+esc(msg)+'</span>';
+      return;
+    }
+    $('orgMemberId').value = '';
+    $('orgMsg2').textContent = '已添加成员 ' + uid;
+    await orgLoadDetail();
+  }catch(e){
+    $('orgMsg2').innerHTML = '<span style="color:var(--warn)">添加失败：'+esc(String(e))+'</span>';
+  }finally{ btn.disabled = false; }
+}
+
 /* ---------- 管理后台（管理员可见） ---------- */
 const ADM_TOK = 'mj_admin_token';   // 只存 sessionStorage：关闭标签页即清
 let meRole = '';
@@ -2303,6 +2532,11 @@ $('advBtn').onclick = toggleAdv;
 $('advBtn2').onclick = toggleAdv;
 // 管理后台事件（仅管理员导航可见；接口仍由服务端 X-Admin-Token 强校验）
 if($('exportBtn')) $('exportBtn').onclick = exportSession;
+// 组织与协作
+if($('orgCreate')) $('orgCreate').onclick = orgCreate;
+if($('orgAddMember')) $('orgAddMember').onclick = orgAddMember;
+if($('orgName')) $('orgName').addEventListener('keydown', e=>{ if(e.key==='Enter') $('orgCreate').click(); });
+if($('orgMemberId')) $('orgMemberId').addEventListener('keydown', e=>{ if(e.key==='Enter') $('orgAddMember').click(); });
 if($('admLoad')) $('admLoad').onclick = ()=>{
   sessionStorage.setItem(ADM_TOK, ($('admToken').value || '').trim());
   admLoadUsers();
