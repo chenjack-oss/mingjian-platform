@@ -140,6 +140,18 @@ def count_active_admins() -> int:
     return len(rows)
 
 
+def any_active_admin_id() -> Optional[str]:
+    """取一个活跃管理员 id（管理员令牌操作落审计时作为 actor；没有则 None）。
+
+    audit.user_id 有外键约束，不能填 "admin" 这种自由基；管理员令牌是无用户的
+    共享凭据，落审计时归到当时存在的管理员账号上并在 detail 注明 by=admin。
+    """
+    row = db.fetch_one(users.select()
+                       .where((users.c.role == "admin") & (users.c.status == "active"))
+                       .order_by(users.c.created_at.asc()).limit(1))
+    return row["id"] if row else None
+
+
 def rotate_api_key(user_id: str, expires_in_days: Optional[int] = None,
                    grace_hours: Optional[int] = None) -> str:
     """轮换 API Key。

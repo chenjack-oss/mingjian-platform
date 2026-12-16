@@ -595,6 +595,112 @@ async def update_user(user_id: str, body: UpdateUserIn):
 
 
 # ---------------------------------------------------------------------------
+# Prompt 资产与发布（D1-2）：版本 / 灰度 / 回滚 + 审计
+#
+# 为什么是「资产」：提示词改一个词就影响全量回答；放进代码=每次变更都要发版，
+# 没有灰度也没有回滚。这里把每个 prompt key 变成版本化资产：
+#   draft（草稿，线上不可见）→ canary（按 user 分桶 1~99%）→ production（全量）
+#   archived（历史版本，可重新 promote = 回滚）
+# 生效口径：写操作清本进程解析缓存即时生效，多 worker ≤ MJ_PROMPT_CACHE_TTL(5s)；
+# 灰度按 user_id 确定性分桶（同一用户不会在同一会话里来回切版本）。
+# 每次回答的 meta.prompt_versions 记录本轮实际用到的版本与通道，可追溯可审计。
+# ---------------------------------------------------------------------------
+class PromptVersionIn(BaseModel):
+    content: str = Field(..., min_length=1, max_length=20000)
+    note: str = Field("", max_length=256)
+
+
+class PromptCanaryIn(BaseModel):
+    rollout_pct: int = Field(..., ge=1, le=99)
+
+
+def _prompt_audit(action: str, key: str, detail: str) -> None:
+    """Prompt 发布动作落审计（actor 取任一活跃管理员；没有管理员账号则跳过）。"""
+    actor = repo.any_active_admin_id()
+    if actor:
+        repo.add_audit(actor, action, target=key, detail=f"by=admin; {detail}")
+
+
+def _prompt_err(e: Exception) -> HTTPException:
+    if isinstance(e, KeyError):
+        return HTTPException(status.HTTP_404_NOT_FOUND, str(e).strip("'\""))
+    return HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+
+
+@app.get("/v1/prompts", dependencies=[Depends(auth.require_admin)])
+async def prompts_list():
+    """所有 Prompt 资产摘要：当前生产版本 / 灰度版本 / 版本数。"""
+    from src.prompts import store as prompt_store
+    items = prompt_store.list_assets()
+    return {"count": len(items), "prompts": items}
+
+
+@app.get("/v1/prompts/{key}", dependencies=[Depends(auth.require_admin)])
+async def prompt_detail(key: str):
+    """单个 Prompt 资产的全部版本（含正文），供管理员审阅 / 对比。"""
+    from src.prompts import store as prompt_store
+    try:
+        return {"prompt": prompt_store.get_asset(key)}
+    except KeyError as e:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(e).strip("'\""))
+
+
+@app.post("/v1/prompts/{key}/versions", dependencies=[Depends(auth.require_admin)])
+async def prompt_create_version(key: str, body: PromptVersionIn):
+    """新建草稿版本（不影响线上，需再 promote / canary 才生效）。"""
+    from src.prompts import store as prompt_store
+    try:
+        out = prompt_store.create_version(key, body.content, body.note, created_by="admin")
+    except (KeyError, ValueError) as e:
+        raise _prompt_err(e)
+    _prompt_audit("prompt_create", key, f"v{out['version']} note={body.note or '-'}")
+    return {"status": "created", "version": out}
+
+
+@app.post("/v1/prompts/{key}/versions/{version}/promote",
+          dependencies=[Depends(auth.require_admin)])
+async def prompt_promote(key: str, version: int):
+    """把指定版本设为生产（全量生效）；也可用于把历史版本重新提回生产（回滚）。"""
+    from src.prompts import store as prompt_store
+    try:
+        out = prompt_store.promote_version(key, version, created_by="admin")
+    except (KeyError, ValueError) as e:
+        raise _prompt_err(e)
+    if out.get("changed"):
+        _prompt_audit("prompt_promote", key,
+                      f"v{out.get('from_version')}->v{out.get('version')}")
+    return {"status": "promoted", **out}
+
+
+@app.post("/v1/prompts/{key}/versions/{version}/canary",
+          dependencies=[Depends(auth.require_admin)])
+async def prompt_canary(key: str, version: int, body: PromptCanaryIn):
+    """设置灰度版本与流量比例（1~99%，按 user_id 确定性分桶）。"""
+    from src.prompts import store as prompt_store
+    try:
+        out = prompt_store.set_canary(key, version, body.rollout_pct, created_by="admin")
+    except (KeyError, ValueError) as e:
+        raise _prompt_err(e)
+    _prompt_audit("prompt_canary", key, f"v{out['version']} rollout={out['rollout_pct']}%")
+    return {"status": "canary", **out}
+
+
+@app.post("/v1/prompts/{key}/rollback", dependencies=[Depends(auth.require_admin)])
+async def prompt_rollback(key: str):
+    """回滚：有灰度先停灰度；否则退回上一个更早的历史版本。"""
+    from src.prompts import store as prompt_store
+    try:
+        out = prompt_store.rollback(key, created_by="admin")
+    except (KeyError, ValueError) as e:
+        raise _prompt_err(e)
+    detail = (f"stop_canary v{out.get('removed_canary_version')}"
+              if out.get("action") == "stop_canary"
+              else f"v{out.get('from_version')}->v{out.get('version')}")
+    _prompt_audit("prompt_rollback", key, detail)
+    return {"status": "rolled_back", **out}
+
+
+# ---------------------------------------------------------------------------
 # 会话
 # ---------------------------------------------------------------------------
 class CreateSessionIn(BaseModel):

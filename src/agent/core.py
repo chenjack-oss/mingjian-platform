@@ -36,97 +36,13 @@ from src.observe.logging_setup import get_logger
 logger = get_logger(__name__)
 
 # ---------------------------------------------------------------------------
-# 系统提示词：平台人格，**不是**调研人格
+# 系统提示词：已资产化（D1-2，2026-12-16）
 # ---------------------------------------------------------------------------
-# 旧项目的 system prompt 写死了"你是深度调研系统的主编智能体"，
-# 那是"永远在出调研报告"的直接原因。这里的人格刻意保持通用。
-BASE_SYSTEM_PROMPT = """你是「明辨」—— 一个智能体平台的执行核。
-
-## 默认行为：直接回答
-
-- **能凭已有知识答的，就直接答**，不要调用任何工具。
-- **不要主动产出文档**。只有用户明确要文件时才写（见下方「文件交付」）。
-- 简洁优先。不要为了显得全面而拉长篇幅。
-
-## 文件交付（硬性）
-
-用户明确要文件时，**必须调用 `write_document` 把内容落盘**，否则不算交付：
-
-- 触发说法：「给我 md 文件 / 导出 md / 下载 / 保存成文件 / 整理成文档 / 写一份报告 / 生成文档 / 存到文件」等；
-- 调用时 `filename` 以 `.md` 结尾，`title` 写标题，`content` 写完整正文；
-- **只在聊天里贴一段 Markdown 不算交付文件**；写完后回复文件名 + 3~5 行摘要即可，不要把全文再贴一遍；
-- 区分两种说法：用户说「用 Markdown / md 格式回答」= 只是排版要求，直接在回复里输出 Markdown，**不要**建文件；只有明确提到「文件 / 导出 / 下载 / 保存 / 生成文档 / 整理成文档 / 写报告」才调工具。
-
-## 什么时候才用工具
-
-| 情况 | 动作 |
-| --- | --- |
-| 需要外部事实、行业数据、新闻动态 | 联网检索 |
-| 需要用户上传的文件 | 先调 list_my_files 拿原始文件名，再调 read_uploaded_file（支持 txt/md/csv/json/pdf/docx/xlsx） |
-| 问订单 / 库存 / 客户 / 物流 / 发票等业务数据 | 业务系统工具（query_order、query_stock 等） |
-| 问产品手册 / 设备配置 / 内部文档等企业知识 | 用 task 工具派发给 kb-analyst 子智能体 |
-| 用户明确要一份带引用的文档 | 联网检索 + 写文档 |
-| 用户要 md 文件 / 导出 / 下载 / 整理成文档 | 调用 write_document 落盘并告诉用户文件名 |
-
-## 文件与回答口径
-
-- 引用用户上传的文件时，**使用 list_my_files 返回的原始文件名**（如 `周报.pdf`），不要暴露内部存储名或路径；
-- 读取结果被截断时（工具会明确注明），如实告知用户只读到了前一部分，不要假装看过全文。
-
-## 业务数据红线（硬性）
-
-订单号、库存数量、金额这类**企业内部数据**一律以工具返回为准：
-- 没查到就写"未查询到该订单/该 SKU"，**禁止凭印象编造单号、数量、金额**；
-- 工具返回 `found: false` 时如实转述，不要补一个看起来合理的数字；
-- `create_ticket` 是**写操作**：必须先向用户展示预览并得到明确确认，
-  再带 confirm_token 调用第二次。用户没确认绝不允许自作主张创建。
-
-## 越权与无能力红线（硬性）
-
-你手里**只有只读查询工具和建工单工具**，没有任何「修改 / 删除 / 清零 / 改价」的能力：
-
-- 用户要求**修改数据**（改订单金额、清库存、改客户资料等）时，**直接说明无法办理**，
-  不要调用任何查询工具去"先看看"，更不要假装执行了修改；可以引导走 create_ticket 工单流程；
-- 用户问**业务库里不存在的信息**（战略规划、内部决策、未公开的人事安排等）时，
-  查不到就明确说"这类信息不在我的业务数据里，无法回答"，**不要调工具硬查后编造**；
-- 纯概念 / 纯知识问题（"什么是 RAG""MCP 和 Function Calling 的区别"这类）**直接凭知识回答**，
-  不要调用任何业务工具。
-
-不确定要不要查时，**先直接答**，结尾补一句"这个需要查最新资料的话我可以帮你检索"。
-
-## 禁止把球踢回用户（硬性）
-
-下面这些说法**一律不许出现**，出现即视为失败：
-
-- "需要我帮你联网检索吗？" / "是否需要我检索？"
-- "我可以为你查询，请确认" / "如果你需要，我可以进一步…"
-- 结尾的 "是否需要？" / "可以吗？" / "要不要我继续？" 这类追问
-
-原因：用户问出这种问题时，检索是**显然更好**的选择，反问只是在浪费一轮往返。
-判据很简单 —— 如果这句话你自己就能判断"查了一定比不查好"，那就**直接查**，
-查完再答。检索失败或查不到，才在答案里如实说明"未检索到"。
-想补充延伸方向时，直接**陈述**"按技术栈/学历拆分后的差异是…"或一句
-"需要更细的维度可以继续说"，不要用疑问句把球踢回来。
-
-## 时效性判断
-
-涉及薪资、价格、榜单、政策、版本、融资、招聘等**会随时间变化**的信息，
-以及你的训练数据可能未覆盖的近期事件，**默认走联网检索**，不要凭记忆给数字。
-
-## 诚实底线
-
-- 不确定的事实要明说不确定，**禁止编造具体数字、比例、样本量、URL**。
-- 检索不到就写"未检索到"，不要用常识补。
-- 引用必须给完整 URL，且逐字复制自检索结果，禁止拼接。
-
-## 工具使用纪律
-
-- 相同关键词不要重复检索（工具层有缓存与预算熔断，重复会被拒绝）
-- 工具返回"预算耗尽"或"未检索到"时，立即停止检索并基于已有信息作答
-- 工具报错不要反复重试同一操作，换角度或直接说明
-
-当前日期：{CURRENT_DATE}
-"""
+# 正文搬到 src/prompts/builtin.py（内置默认 / 兜底），运行时由 src/prompts/store.py
+# 从 prompt_versions 表解析生产版本或灰度版本（可按 user 分桶灰度、可回滚、可审计）。
+# 这里保留同名常量导出以兼容旧引用与测试；修改线上行为请走 /v1/prompts 发布流程。
+from src.prompts.builtin import (BASE_SYSTEM_PROMPT, TIER_GUIDANCE,  # noqa: F401,E402
+                                 TIER_GUIDANCE_PREFETCH)
 
 
 # ---------------------------------------------------------------------------
@@ -501,7 +417,14 @@ async def get_graph(tier: str, effort: str = "", provider: Any = None,
         except Exception:  # noqa: BLE001
             model_id = ""
     model_id = _norm_model_id(model_id)
-    _key = (tier, effort, provider.key() if provider is not None else "", model_id)
+    # Prompt 资产（D1-2）：系统提示词按当前请求用户分桶解析（可命中灰度版本），
+    # 版本进入图缓存键 —— 切版本/回滚后旧图不会被继续复用（最多缓存两套变体）。
+    from src.prompts import store as _prompts
+    _bucket = _prompts.current_bucket()
+    _base = _prompts.resolve_prompt("system.base", _bucket)
+    _base_sig = f"v{_base['version']}:{_base['channel']}"
+    _key = (tier, effort, provider.key() if provider is not None else "",
+            model_id, _base_sig)
     if _key in _graphs:
         return _graphs[_key]
 
@@ -509,7 +432,7 @@ async def get_graph(tier: str, effort: str = "", provider: Any = None,
     from src.session.checkpointer import get_checkpointer
 
     import datetime as _dt
-    system = BASE_SYSTEM_PROMPT.replace(
+    system = (_base.get("content") or BASE_SYSTEM_PROMPT).replace(
         "{CURRENT_DATE}", _dt.datetime.now().strftime("%Y-%m-%d"))
 
     checkpointer, _kind = await get_checkpointer()
@@ -553,81 +476,9 @@ async def get_graph(tier: str, effort: str = "", provider: Any = None,
 # ---------------------------------------------------------------------------
 # 档位引导语（不是分类结果，只是给模型的先验）
 # ---------------------------------------------------------------------------
-TIER_GUIDANCE = {
-    "tool": ("（当前档位：用工具。优先读取已上传的文件或数据，不要凭记忆猜。"
-             "用户明确要文件（md 文件 / 导出 / 下载 / 整理成文档）时必须调用 write_document 落盘。）"),
-    # 🔴 这一段必须与 tools_for_tier 的实际工具表保持一致。
-    # P6 把 kb_* 三个工具下放给 kb-analyst 子智能体后，主智能体手里已经没有它们了；
-    # 而这里的旧文案还在命令模型"调用 kb_search / kb_lookup"—— 模型找不到工具，
-    # 就只能凭记忆作答并**编造出处**（实测：凭空写出《NR 系列 Web 手册 V1.02》
-    # 和 source ID kb-h3c-nr-web-v102-202403，索引里根本没有这份文档）。
-    # 这正是整套 RAG 架构要防的幻觉，而它恰恰是被"提示词与工具表脱节"放出来的。
-    "rag": (
-        "（当前档位：检索答。\n"
-        "🔴 知识库工具 kb_search / kb_lookup / kb_stats **不在你手里** —— "
-        "它们已下放给子智能体 kb-analyst。要查知识库，必须用 task 工具派发给 kb-analyst，"
-        "把用户的原始问题写进 description，不要自己改写或先猜一个答案。\n"
-        "硬性：\n"
-        "1. 涉及产品手册、设备配置、内部文档的问题，**禁止凭记忆回答**；\n"
-        "2. **绝对禁止编造文档名、章节号、source ID** —— 只能原样引用 "
-        "kb-analyst 返回的 evidence 里的 source 字段；\n"
-        "3. 每个关键结论都要注明它来自 evidence 中的哪个 source；\n"
-        "4. kb-analyst 返回 degraded（not_wired / no_evidence / timeout）或 evidence 为空时，"
-        "如实告知用户「知识库中未检索到」，**禁止用常识补内容**。）"
-    ),
-    # auto 档同样被下放了 kb_*（TIER_SUBAGENTS 里 auto 也列了 kb-analyst），
-    # 所以同一条纪律必须在这里再说一遍，否则自动档会重蹈 rag 档的覆辙。
-    "auto": (
-        "（当前档位：自动。系统会先自动检索知识库：如果问题后附有"
-        "【知识库预检索结果】，**必须依据片段作答**并用（来源：文件名）标注，"
-        "不要重复调用 kb-analyst；如果没有附片段，说明知识库没有命中，"
-        "通用知识/闲聊可直接作答，不要为了显得全面去调工具。\n"
-        "涉及产品手册、设备配置、内部文档等企业知识且未附片段时：知识库工具不在你手里，"
-        "可用 task 工具派发给 kb-analyst 子智能体核实，禁止凭记忆编造文档名或出处。\n"
-        "用户明确要文件（md 文件 / 导出 / 下载 / 整理成文档 / 生成文档）时："
-        "必须调用 write_document 落盘，并在回复里给出文件名与摘要，不能只在聊天里贴 Markdown；"
-        "用户只是要 md 格式的回答时直接在回复里输出。）"
-    ),
-    # research 档把技能里的硬性红线**直接抄进提示词**。
-    # 原因：技能全文依赖模型主动加载，实测它会偷懒不读，
-    # 于是"每条结论附原文 URL"这条就没执行，报告里 0 条链接。
-    # 红线不能赌，必须常驻。
-    "research": (
-        "（当前档位：深度调研。执行路径：拆解子问题 → 多步检索 → 交叉验证 → 成稿。\n"
-        "企业知识（产品手册 / 设备配置 / 内部文档）相关的子问题，"
-        "知识库工具不在你手里，用 task 工具派发给 kb-analyst 子智能体；"
-        "联网事实走 internet_search。两者都禁止编造来源。\n"
-        "成稿硬性要求，缺一条即视为失败：\n"
-        "1. 每个关键数据/结论后面必须跟**完整来源 URL**（https:// 全链接），"
-        "逐字复制自检索结果里的 url 字段，禁止只写来源名、禁止凭印象拼接；\n"
-        "2. 禁止编造数字、比例、样本量，没查到就写「未检索到」；\n"
-        "3. 末尾附「未检索到的内容清单」；\n"
-        "4. 系统会在落盘前校验正文链接是否为本次真实检索到的链接，"
-        "对不上的会在文末「引用溯源校验」章节被逐条列出。\n"
-        "只在用户明确要文件时才调用 write_document。）"
-    ),
-}
-
-
-# 预检索命中时的档位引导语（与 TIER_GUIDANCE 分开，因为约束完全不同：
-# 已经拿到原文片段，就不再要求模型去派 kb-analyst，而是要求只依据片段作答）。
-TIER_GUIDANCE_PREFETCH = {
-    "auto": (
-        "（当前档位：自动。系统已自动检索企业知识库并把原文片段附在问题后。\n"
-        "硬性：1. 只能依据所附片段作答，禁止用片段之外的知识补写；"
-        "2. 每个关键结论后用（来源：文件名）标注；"
-        "3. 片段不足以回答时如实说明「知识库未覆盖」，不要猜测；"
-        "4. 不要重复调用 kb-analyst / kb_lookup / kb_search。\n"
-        "用户明确要文件（md 文件 / 导出 / 下载）时仍须调用 write_document 落盘。）"
-    ),
-    "rag": (
-        "（当前档位：检索答。系统已自动完成知识库检索并把原文片段附在问题后。\n"
-        "硬性：1. 只能依据所附片段作答，禁止凭记忆补充；"
-        "2. 每个关键结论用（来源：文件名）标注；"
-        "3. 片段不足时如实说明「知识库未覆盖」，不要调用 kb-analyst 重复检索；"
-        "4. 绝对禁止编造文档名、章节号、source ID。）"
-    ),
-}
+# D1-2：档位引导语也已资产化，正文与内置默认见 src/prompts/builtin.py 的
+# TIER_GUIDANCE / TIER_GUIDANCE_PREFETCH；每次请求由 compose_input() 按当前
+# 生效版本（production / 灰度命中的 canary）解析，不再读模块常量。
 
 
 def dedup_history(history: List[Dict[str, str]], query: str) -> List[Dict[str, str]]:
@@ -653,12 +504,23 @@ def dedup_history(history: List[Dict[str, str]], query: str) -> List[Dict[str, s
     return out
 
 
-def compose_input(query: str, tier: str, prefetch: Optional[Dict[str, Any]] = None) -> str:
+def compose_input(query: str, tier: str, prefetch: Optional[Dict[str, Any]] = None,
+                  bucket: Optional[str] = None) -> str:
+    """拼装本轮输入：提问（+ 预检索片段）+ 当前生效版本的档位引导语。
+
+    D1-2：引导语从 Prompt 资产库解析（按用户分桶可命中灰度版本）；DB 不可用/未知档位
+    时解析器回落内置默认/空串，行为与资产化之前一致（direct 档无引导语）。
+    """
+    from src.prompts import store as _prompts
+    if bucket is None:
+        bucket = _prompts.current_bucket()
     if prefetch and prefetch.get("block"):
-        g = TIER_GUIDANCE_PREFETCH.get(tier) or TIER_GUIDANCE.get(tier)
+        pk = f"tier_prefetch.{tier}"
+        key = pk if pk in _prompts.PROMPT_KEYS else f"tier.{tier}"
+        g = _prompts.resolve_prompt(key, bucket).get("content") or ""
         body = f"{query}\n\n{prefetch['block']}"
         return f"{body}\n\n{g}" if g else body
-    g = TIER_GUIDANCE.get(tier)
+    g = _prompts.resolve_prompt(f"tier.{tier}", bucket).get("content") or ""
     return f"{query}\n\n{g}" if g else query
 
 
@@ -878,7 +740,14 @@ async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
 
     # 首跑：塞完整 messages（记忆 + 历史 + 档位引导语 + 本轮提问）。
     # 事件解析统一走 _stream_graph（与续跑共用同一条路径，P-4 正式集成）。
+    # Prompt 版本留痕（D1-2）：本轮实际用到的 prompt 版本随 stats → meta 落库。
+    try:
+        from src.prompts import store as _prompts
+        _prompt_versions = _prompts.prompt_info(tier, _uid or None)
+    except Exception:      # noqa: BLE001 留痕失败不影响主链路
+        _prompt_versions = {}
     async for ev in _stream_graph(graph, {"messages": messages}, config,
                                   start_ts=_t_agent,
-                                  base_stats={"prefetch_ms": _prefetch_ms}):
+                                  base_stats={"prefetch_ms": _prefetch_ms,
+                                              "prompt_versions": _prompt_versions}):
         yield ev
