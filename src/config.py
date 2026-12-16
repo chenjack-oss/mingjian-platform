@@ -227,6 +227,8 @@ class Settings:
     kb_prefetch: bool = True
     # dense_score 阈值：实测相关问句 0.70+、无关问句 0.48~0.52，取 0.60
     kb_prefetch_min_score: float = 0.60
+    # 单次预检索超时（秒）：MCP 卡住/会话损坏时最多拖这么久，绝不拖到 120s 的 MCP 默认超时
+    kb_prefetch_timeout: float = 6.0
 
     # ---------- MCP（P5：业务系统集成）----------
     # 关闭时工具集为空，主链路不受影响（/health 如实报 mcp=off）。
@@ -378,6 +380,7 @@ class Settings:
             plan_confirm=_env_bool("MJ_PLAN_CONFIRM", False),
             kb_prefetch=_env_bool("MJ_KB_PREFETCH", True),
             kb_prefetch_min_score=float(_env("MJ_KB_PREFETCH_MIN_SCORE", "0.60")),
+            kb_prefetch_timeout=float(_env("MJ_KB_PREFETCH_TIMEOUT", "6.0")),
             mcp_enabled=_env_bool("MJ_MCP_ENABLED", True),
             mcp_servers=_env("MJ_MCP_SERVERS", "business"),
             mcp_tools=_env("MJ_MCP_TOOLS", ""),

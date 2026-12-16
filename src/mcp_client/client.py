@@ -254,15 +254,50 @@ class _Runner:
 
         fut: concurrent.futures.Future = asyncio.run_coroutine_threadsafe(
             _wrapped(), self._loop)
+        # 吞掉被丢弃 future 的异常，避免 "exception was never retrieved" 噪声
+        fut.add_done_callback(lambda f: (f.exception() if not f.cancelled() and f.done() else None))
+        waiter = asyncio.wrap_future(fut)
         try:
-            # wrap_future 把 concurrent Future 变成当前 loop 可 await 的对象，
-            # 关键点：等待期间**不占调用方线程**，不会把 FastAPI 的 loop 卡住
-            return await asyncio.wait_for(asyncio.wrap_future(fut),
+            # 🔴 必须 shield：调用方被取消（用户点停止 / 客户端断开 / 请求超时）时，
+            #    wait_for/wrap_future 的取消会传播到 runner loop 里正在执行的
+            #    MCP call_tool —— 实测取消一次 in-flight 请求后，stdio 会话的
+            #    请求/响应流错位，**之后所有 kb 调用都挂到 120s 超时**，
+            #    整个进程需要重启才恢复。shield 让底层调用在 runner loop 里自然跑完
+            #    （锁正常释放、响应正常被消费），调用方立即拿到取消即可。
+            # 外层超时同理：这里只返回 timeout 错误，不取消底层调用。
+            return await asyncio.wait_for(asyncio.shield(waiter),
                                           timeout=settings.mcp_timeout + 5)
         except asyncio.TimeoutError:
-            fut.cancel()
             return {"error": True, "kind": "timeout",
                     "message": f"MCP 调用超时（>{settings.mcp_timeout + 5}s）"}
+        except asyncio.CancelledError:
+            # 调用方取消：底层调用被 shield 保护，继续跑完；直接向上传播取消
+            raise
+
+    def _recover(self, reason: str) -> None:
+        """会话级故障后重建连接（超时/断线后调用，避免后续请求永久挂死）。"""
+        if self._loop is None or self._loop.is_closed():
+            return
+
+        async def _do():
+            logger.warning("[mcp] server %s 会话异常（%s），重建连接", self.name, reason)
+            old = self._conn
+            try:
+                await asyncio.wait_for(old.close(), timeout=3)
+            except Exception:  # noqa: BLE001
+                pass
+            self._conn = _Connection(name=self.name, args=self._args, cwd=self._cwd)
+            try:
+                await self._conn.ensure()
+                logger.info("[mcp] server %s 重连成功", self.name)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("[mcp] server %s 重连失败: %s: %s",
+                               self.name, type(e).__name__, e)
+
+        try:
+            asyncio.run_coroutine_threadsafe(_do(), self._loop)
+        except Exception:  # noqa: BLE001
+            pass
 
     async def call(self, tool: str, args: Dict[str, Any]) -> Any:
         import time as _time
@@ -272,6 +307,10 @@ class _Runner:
         if ms >= 1000:
             # 慢工具调用留痕：排查「用户为啥等了 100 秒」时能直接看到是哪次 MCP 调用
             logger.info("[mcp] %s.%s %.0fms", self.name, tool, ms)
+        if isinstance(res, dict) and res.get("error") and \
+                res.get("kind") in ("timeout", "transport"):
+            # 单次调用超时/断线后 stdio 会话可能已错位，主动重建连接再让后续请求用
+            self._recover(f"{tool}:{res.get('kind')}")
         return res
 
     async def list_tools(self) -> List[ToolSpec]:
