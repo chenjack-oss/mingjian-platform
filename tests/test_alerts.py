@@ -26,9 +26,11 @@ def test_alert_rules_contract():
     assert names == {
         "BudgetWarn80", "BudgetExceeded100", "QuotaDeniedSpike",
         "Http5xxRateHigh", "LlmCallErrorRateHigh", "ChatLatencyP95High",
+        # D8-9 内容闸门新增安全类 2 条
+        "ContentGateBlockedSpike", "ModerationErrorSpike",
     }, names
     cats = {r["labels"]["category"] for r in rules}
-    assert cats == {"budget", "quota", "availability", "latency"}, cats
+    assert cats == {"budget", "quota", "availability", "latency", "safety"}, cats
 
     # 已注册指标名集合（以 prometheus_client registry 为准：样本名 + 指标名）
     from src.observe import metrics as M

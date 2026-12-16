@@ -150,6 +150,25 @@ class Settings:
     app_quota_searches_per_day: int = 100
     app_quota_messages_per_day: int = 500
 
+    # ---------- 内容安全与 PII 双向闸门（D8-9）----------
+    # 门控管「做不到」（权限/档位/配额），闸门管「不该带出去 / 不该说」。
+    # PII 动作：off（不检测）/ mask（占位符脱敏）/ block（直接拒绝）。
+    # 默认 input=mask：外部模型调用前脱敏、落库也是脱敏后的文本；output=mask 防模型泄漏。
+    pii_input_action: str = "mask"
+    pii_output_action: str = "mask"
+    # 违规词表（逗号/换行分隔，大小写不敏感子串匹配）；默认空 = 不启用词表。
+    content_blocklist: str = ""
+    # 词表命中时的动作：block（拒绝）/ off（不启用）。输入拦截返回 400，输出拦截替换为固定文案。
+    content_input_action: str = "block"
+    content_output_action: str = "block"
+    # 可选外部内容审核网关：POST {"content": ...}，校验 URL 非空才启用；
+    # 返回 {"flagged": bool, "categories": [...]} 或 OpenAI-Moderation 风格 results[0]。
+    # 超时/不可用时：fail_open=true 放行并记 error 指标（可用性优先）；false 则拦截（合规优先）。
+    moderation_url: str = ""
+    moderation_api_key: str = ""
+    moderation_timeout: float = 3.0
+    moderation_fail_open: bool = True
+
     # ---------- 成本核算（P-4）----------
     # 模型单价：每 100 万 token 的价格（元）。留空 = 不做金额换算，只报 token 数。
     # 为什么是"每百万 token"：token 数量级是百万级，按百万计价避免浮点误差。
@@ -356,6 +375,15 @@ class Settings:
             org_quota_messages_per_day=_env_int("MJ_ORG_QUOTA_MESSAGES_PER_DAY", 2000),
             app_quota_searches_per_day=_env_int("MJ_APP_QUOTA_SEARCHES_PER_DAY", 100),
             app_quota_messages_per_day=_env_int("MJ_APP_QUOTA_MESSAGES_PER_DAY", 500),
+            pii_input_action=_env("MJ_PII_INPUT_ACTION", "mask"),
+            pii_output_action=_env("MJ_PII_OUTPUT_ACTION", "mask"),
+            content_blocklist=_env("MJ_CONTENT_BLOCKLIST", ""),
+            content_input_action=_env("MJ_CONTENT_INPUT_ACTION", "block"),
+            content_output_action=_env("MJ_CONTENT_OUTPUT_ACTION", "block"),
+            moderation_url=_env("MJ_MODERATION_URL", ""),
+            moderation_api_key=_env("MJ_MODERATION_API_KEY", ""),
+            moderation_timeout=float(_env("MJ_MODERATION_TIMEOUT", "3")),
+            moderation_fail_open=_env_bool("MJ_MODERATION_FAIL_OPEN", True),
             llm_price_input_per_million=float(_env("MJ_LLM_PRICE_INPUT_PER_MILLION", "4.5")),
             llm_price_output_per_million=float(_env("MJ_LLM_PRICE_OUTPUT_PER_MILLION", "13.5")),
             storage_root=_env("MJ_STORAGE_ROOT", "./.data/files"),

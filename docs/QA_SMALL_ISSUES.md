@@ -4,6 +4,17 @@
 
 ## 已修复
 
+### 2026-12-16 · 第二十七轮：内容安全与 PII 双向闸门（D8-9，已修）
+- **问题核实**：平台只有「能力门控」（权限/档位/配额决定模型能不能做），没有「内容闸门」——用户把手机号/身份证/银行卡/邮箱直接贴进对话，原文会被送进外部模型、写入 `messages`、进入 trace 与日志；模型/RAG/记忆输出里的 PII 也原样返回；没有违规词表/外部审核接入点。
+- **PII 检测** `src/governance/content.py`：确定性规则 + 校验位（身份证 18 位 GB 11643 校验码 + 日期合法；银行卡 16~19 位 Luhn 校验、支持空格/连字符分组；手机号 ASCII 字母数字边界、可带 `+86` 前缀；邮箱优先于手机号整段匹配；座机须带连字符）。宁漏不误伤：订单号/日期/金额/20 位编号/随机 16 位均不命中。`scan_pii` / `mask_pii` / `GateResult.to_meta` 纯函数可单测。
+- **策略动作**：`MJ_PII_INPUT_ACTION` / `MJ_PII_OUTPUT_ACTION` = `off|mask|block`（默认 mask，非法值回落 mask）；`MJ_CONTENT_BLOCKLIST`（中英文逗号/换行分隔、大小写不敏感、去重，默认空）+ `MJ_CONTENT_INPUT_ACTION` / `MJ_CONTENT_OUTPUT_ACTION` = `block|off`；可选外部审核 `MJ_MODERATION_URL/KEY/TIMEOUT/FAIL_OPEN`（POST `{"content": ...}`，兼容 `{"flagged","categories"}` 与 OpenAI-Moderation `results[0]`；**先本地脱敏再送审**，原始 PII 不出网；故障 fail-open 记 `action="error"` 指标 / fail-closed 拦截）。
+- **输入闸门**：`_prepare_message_request`（同步/流式/重新生成/编辑重问共用）与 `/v1/tasks` 在落库、删历史、调模型之前判定；`block` → 400 + `X-Content-Gate: blocked`，不写消息、不删历史、不建任务；`mask` → 脱敏后的 query 才进 messages/标题/历史/模型/trace。审计 `content_blocked` 只写 `direction/reason/hits`，绝不写原文。
+- **输出闸门**：`service.send_message`、`stream.send_message_stream`（含缓存命中）、`service._finish_cached`、`resume.runner.resume_task`（断点续跑直连 checkpoint 的第三通道）统一过闸门；`block` 替换为固定文案且不写缓存；缓存里存的已是脱敏结果，命中时按当前策略重判；`meta.safety` 仅在有命中时出现（input/output 的 action/hits/masked_chars/reason，无原文）。
+- **流式脱敏**：`StreamMasker` 按「未结束 ASCII token」增量脱敏（跨空格分组数字 + `+86 ` 前缀合并、长邮箱整段扣住），中文即时流式不牺牲打字机，跨 chunk 不泄漏手机号/银行卡/邮箱；需拦截（词表 / PII=block / 外部审核）时 `stream_requires_buffering()` 切换整段缓冲后分块推送（已发 token 收不回，安全优先）。
+- **留痕与运营**：指标 `mj_content_gate_total{direction,action,kind}`；管理只读视图 `GET /v1/content-gate/config`（策略快照，不回显词表/网关地址）、`GET /v1/content-gate/audit?limit=`（`X-Admin-Token`）；`deploy/observability/alerts.yml` 扩到 **5 类 8 条**（新增安全类 `ContentGateBlockedSpike` / `ModerationErrorSpike` + 两条 runbook `#runbook-contentgateblockedspike` / `#runbook-moderationerrorspike`）。
+- **测试**：新增 `tests/test_content_gate.py` 11 条（校验位与误伤边界 / 策略动作 / 输入脱敏进模型与库 / block 不落库不删历史 + 审计无原文 + 任务入口 / 输出脱敏与词表拦截 / 缓存命中重判 / env 配置 / StreamMasker 逐字切分与长邮箱 / SSE 端到端两种模式 / 外部审核 flagged+故障降级 / 管理视图权限与脱敏）；`test_alerts.py` 更新为 8 条规则/5 类（新增 expr 指标真实注册与 runbook 锚点校验自动覆盖新规则）；全量 **386 项**（本地 385 passed + 1 skipped）+ 13 脚本自检。
+- **诚实边界**：规则不是语义分类器（全角数字、插符号拆写、图片/PDF 内 PII、尾号片段会漏检；语义审核需接外部网关）；词表是字面子串匹配；上传文件解析文本/反馈备注/记忆历史/任务结果重放未过闸门；输入脱敏会改变语义可读性；异步 worker 输出闸门生效但 `meta.safety.input` 不跨进程；外部审核同步调用（默认 3s 超时）叠加延迟、无独立熔断。
+
 ### 2026-12-16 · 第二十六轮：告警规则 + Alertmanager + Runbook + SLO（D7，已修）
 - **问题核实**：`deploy/observability/` 只有 prometheus.yml + 1 个 dashboard，**0 条 alert rules**（observability/README 自己写着「没有告警，下一步再做」）；SLO/runbook 空白 —— 面板只是观测，没有「叫得醒」的承诺。深挖还发现 `mj_llm_calls_total` 指标定义已久却**从未打点**（模型面板/基于它的告警恒为 0 的幽灵指标；D2 早先的 `mj_authz_denied_total` 也有同类历史）。
 - **告警规则** `deploy/observability/alerts.yml`（4 类 6 条）：预算 `BudgetWarn80`（[80%,100%) 10m warning）/`BudgetExceeded100`（≥100% 5m critical）；配额 `QuotaDeniedSpike`（`sum by(scope)(increase(mj_quota_exceeded_total[10m])) > 5` for 5m）；可用性 `Http5xxRateHigh`（5xx 占比 >2% 且总流量 >3 req/min，for 5m critical）/`LlmCallErrorRateHigh`（LLM 错误率 >10% 且流量条件 for 5m）；延迟 `ChatLatencyP95High`（非流式消息接口 histogram_quantile(0.95) >30s 且流量条件 for 10m）。比率/分位类一律带最小流量条件防 0/0 与单请求误报。

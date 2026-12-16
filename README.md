@@ -142,7 +142,75 @@
 - 部门口径按 `users.dept_id` **当前归属**统计（成员调岗后历史消耗随新部门口径变化）；每请求最多 1~2 次小聚合查询，未做汇总表/缓存；
 - 预算动作对异步任务在**派发时**生效（block → 429；downgrade → 任务按 direct 廉价执行并记 tier=direct），异步结果 `meta` 不写 `budget` 字段。
 
-## 多用户隔离（旧项目为 0）
+## 内容安全与 PII 双向闸门（D8-9，2026-12-16）
+
+> **门控管「做不到」，闸门管「不该带出去 / 不该说」**：档位/工具白名单/权限决定模型「能不能做」，
+> 内容闸门决定「哪些数据不能进模型、不能进库、不能回给用户」。此前只有门控：
+> 用户把身份证/手机号直接贴进对话，原文会被送进外部模型、落进 messages 表、进 trace；
+> 模型/RAG/记忆带出的 PII 也原样返回。现在输入、输出两个方向统一过闸门。
+
+### 动作矩阵
+
+| 方向 | 检查 | 动作（`MJ_PII_INPUT_ACTION` / `MJ_PII_OUTPUT_ACTION`） | 默认 |
+|---|---|---|---|
+| 输入（`POST /v1/sessions/{id}/messages`、`/messages/stream`、`/v1/tasks`，在落库与调模型之前） | 手机号 / 身份证号 / 银行卡号 / 邮箱 / 座机号 | `off` 不检测 / `mask` 占位符脱敏（`[手机号已脱敏]` 等）后继续 / `block` 直接 **400**（`X-Content-Gate: blocked`，不落消息、不删历史、不建任务） | `mask` |
+| 输入 / 输出 | 违规词表（`MJ_CONTENT_BLOCKLIST`，中英文逗号/换行分隔，大小写不敏感，默认空） | 命中 `block`（输入 400 / 输出替换为固定文案）/ `off` | `block`（词表为空时不生效） |
+| 输入 / 输出 | 外部审核网关（`MJ_MODERATION_URL`，可选） | 审核 `flagged` → 拦截；故障时 `MJ_MODERATION_FAIL_OPEN` 决定放行（记 `error` 指标）或拦截（fail-closed） | 未配 URL 不启用；fail-open |
+| 输出（同步返回 / SSE 流式 / 缓存命中 / 断点续跑 `resume`） | 与输入同一套 PII + 词表 + 审核 | 脱敏后返回与落库；词表/审核命中 → 内容替换为「抱歉，该回答未通过内容安全审核，已被拦截。」（不写缓存） | `mask` / 词表 `block` |
+
+### PII 检测（确定性规则 + 校验位，零外部依赖）
+
+| 类型 | 规则 | 防误伤 |
+|---|---|---|
+| 身份证号 | 18 位，出生日期合法 + GB 11643 校验码（末位 X） | 校验码/日期不合法不识别 |
+| 银行卡号 | 16~19 位（支持空格/连字符分组） | **Luhn 校验**不通过不识别（随机 16 位数字、20 位编号不命中） |
+| 手机号 | `1[3-9]\d{9}`，可带 `+86`/`86 `前缀 | ASCII 字母数字边界，嵌在长编号里不误伤 |
+| 邮箱 | 标准 local@domain.tld | 优先于手机号整段匹配（`138…@qq.com` 整段按邮箱脱敏） |
+| 座机号 | `0xx(x)-xxxxxxx(x)` **必须带连字符** | 裸 10~12 位数字（订单号/流水号）不误伤 |
+
+命中顺序与去重：身份证 → 邮箱 → 银行卡 → 手机号 → 座机号，按位置不重叠合并。
+
+### 响应契约与留痕
+
+- `meta.safety`：仅在有命中时出现，**不含原文**：`{"input": {"action": "mask", "hits": {"mobile": 1}, "masked_chars": 11}, "output": {"action": "block", "hits": {"blocklist": 1}, "reason": "blocklist"}}`；输入侧的 `mask` 体现在**落库的用户消息、会话标题、传给模型的历史与 trace input 全部已是脱敏文本**。
+- 指标：`mj_content_gate_total{direction="input|output", action="mask|block|error", kind="mobile|idcard|bankcard|email|landline|blocklist|moderation"}`（`error` = 外部审核故障按 fail-open 放行）。
+- 审计：拦截（`block`）写 `content_blocked`（detail 只含 `direction / reason / hits` 计数，**绝不写原文或命中词**）；脱敏只走指标与 `meta.safety`，不写审计（避免审计表被高频脱敏事件淹没）。
+- 缓存：写入的是已脱敏/已拦截后的内容；**命中缓存时按当前策略重新判定**（策略从 `mask` 收紧到 `block` 后，旧缓存同样会被拦截）；`block` 的回答不写缓存。
+
+### 流式输出的两种模式（`src/governance/content.py: StreamMasker`）
+
+| 输出策略 | 流式行为 |
+|---|---|
+| 仅 PII 脱敏（默认） | **增量脱敏**：只扣住末尾「尚未结束的 ASCII token」（数字/邮箱/连字符；跨空格分组的银行卡与 `+86 ` 前缀按数字分隔规则合并），等分隔符到齐后扫描脱敏再发；中文内容即时发出，不牺牲打字机；长邮箱/长号码延迟到 token 结束，绝不会把号码劈成两半流出去 |
+| 词表输出拦截 / `PII=block` / 外部审核 | **整段缓冲**：先攒完整段再判定，再分块推送（已发出的 token 无法收回，安全优先于打字机）——此时 SSE 的 token 事件会整段到达，而非逐字 |
+
+### 配置（`.env.example`）
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `MJ_PII_INPUT_ACTION` / `MJ_PII_OUTPUT_ACTION` | `mask` | `off` / `mask` / `block`（非法值回落 `mask`，不会因写错变成不设防） |
+| `MJ_CONTENT_BLOCKLIST` | 空 | 违规词表（逗号/换行分隔） |
+| `MJ_CONTENT_INPUT_ACTION` / `MJ_CONTENT_OUTPUT_ACTION` | `block` | 词表命中动作：`block` / `off` |
+| `MJ_MODERATION_URL` / `MJ_MODERATION_API_KEY` | 空 | 外部审核网关：`POST {"content": ...}`，兼容 `{"flagged","categories"}` 与 OpenAI-Moderation `results[0]`；**送审的是本地脱敏后的文本**，原始 PII 不出网 |
+| `MJ_MODERATION_TIMEOUT` / `MJ_MODERATION_FAIL_OPEN` | `3` / `1` | 超时秒数 / 故障时放行（`1`）或拦截（`0`，合规优先） |
+
+### 管理接口（`X-Admin-Token`）
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| GET | `/v1/content-gate/config` | 当前生效策略快照（动作、词表条数、是否启用外部审核/fail-open，**不返回词表明文**） |
+| GET | `/v1/content-gate/audit?limit=50` | 最近的 `content_blocked` 拦截记录（direction / reason / hits，无原文） |
+
+### 诚实边界
+
+- **规则不是语义分类器**：只认「格式上能确认」的号码，对全角数字、中间加空格/符号拆写的手机号、图片/PDF 里的 PII、只说「我的身份证尾号 1234」的片段会漏检；语义级审核需接外部网关（`MJ_MODERATION_URL`）；
+- **词表是字面子串匹配**：不会理解同义改写/谐音/拼音；默认空，需要按业务配置并对误伤负责（命中即拒答，不回显命中词）；
+- **尚未覆盖的入口**：上传文件内容（`/v1/files` 解析后进上下文的文本）、反馈备注、记忆写入/记忆库历史、异步任务已有结果重放、`/v1/memories` 返回值；这些路径目前未过闸门，属于后续补齐项；
+- 输入脱敏会**改变语义可读性**（模型只能看到 `[手机号已脱敏]`），依赖原始 PII 的任务（如让模型校验身份证号）需把动作设为 `off` 或 `block` 后在业务层处理；
+- 异步任务（Celery worker）执行时 `meta.safety.input` 不会带过去（输入在派发时已脱敏落 task 历史，worker 只做输出闸门）；`meta.safety.output` 正常写入；
+- 外部审核是**同步调用**（输入/输出各最多 1 次、超时默认 3s），会叠加到请求延迟上；恢复/熔断未单独实现，只有超时 + fail-open/fail-closed 两种降级。
+
+
 
 | 项 | 旧项目 | 本平台 |
 |---|---|---|
@@ -271,6 +339,7 @@
 | 12-16 | 运营看板（数据总览升级为真实运营视图） | 新增 `src/capabilities/ops_stats.py` + `GET /v1/stats/overview?days=7&scope=self\|all`：聚合 `messages.meta`/`usage`/`feedback` 客观记录——请求数、活跃用户、成功率、降级率与降级原因分布、平均/P50/P95 耗时（最近秩）、来源覆盖率、缓存命中、token 入出、反馈好评率、按天趋势（北京时间日桶）、档位表现、高频工具、模型分布；`scope=all` 仅 role=admin 可看（非管理员 403 不静默降级），非法 scope 400。前端「运营看板」页：天数 7/14/30 切换 + 管理员全平台/仅我切换 + 8 张 KPI 卡 + 每日请求趋势柱状图（橙色标降级）+ 降级原因/档位表/高频工具 + 保留成本/累计用量/配额。新增 `tests/test_ops_stats.py` 3 条，全量 **345 passed** |
 | 12-16 | 延迟优化：MCP 取消保护 + 预检索超时/查询清洗 + 延迟口径分离 | 定位 P95 过高的三层根因：①**MCP stdio 会话被取消污染**——客户端断开/用户点停止会取消 `wait_for(wrap_future)` → 取消到 runner loop 里 in-flight 的 `call_tool`，实测一次取消后请求/响应流错位，后续所有 kb 调用挂到 120s 超时（`prefetch_ms=120027`），需重启进程才恢复；修复：`asyncio.shield` 保护底层调用（调用方立即拿到取消，底层自然跑完、锁正常释放），并在单次 timeout/transport 错误后 `_recover()` 重建 MCP 连接。②**预检索无短超时**：原来走 MCP 默认 120s 超时 → 新增 `MJ_KB_PREFETCH_TIMEOUT=6s`，MCP 卡住最多拖 6s。③**查询包装词拉低向量分**：`每日回归：知识库里万用表…简答。` 的 dense 分被拉到阈值下 → 预检索落空 → 改派 kb-analyst（实测 31s）；新增 `clean_query()` 去除「每日回归：/知识库里/简答。」等包装，未命中时用清洗后查询重试一次。④**看板延迟口径**：P50/P95 只统计成功且非深度调研的回复（中断/失败不算「慢」；调研异步单列 `research` 块与卡片），并展示样本数。实测：rag 带前缀问句 31.4s → **3.2s**（预检索命中、0 工具）；rag 干净问句 **4.3s**；auto 1+1 → **1.0~2.4s**；客户端中途断开后再问 **3.5s 正常**（旧行为 120s 挂死）。新增 `tests/test_mcp_cancel.py` 2 条 + 预检索/看板测试扩展，全量 **345 passed** |
 | 12-16 | 延迟优化二期：启动预热 + auto 简单快路径 + 预检索直连 | ①**启动后台预热**：`embedding.warm()` 预加载 BGE-M3 并真编码一句，+ 预构 `direct` / `auto` / `auto(__fast__)` 三张图（`server.on_startup` 后台 task，不阻塞监听；`MJ_WARMUP=0` 或 pytest 下跳过），把容器重启后首问 3~6s 冷启动成本前移。②**auto 简单问题快路径**（P3 backlog）：`resolve_effective_model()` 纯规则判 simple（`complexity.judge`）且用户未显式选模型时自动用快模型 `deepseek-flash`，复杂问题/显式选模型/备用链路不动；`_model_label(tier, model, query)` 同步按有效模型记账，缓存键/usage/meta.model 全部一致。③**预检索直连**：`kb_prefetch._lookup` 改走 `mcp_client.raw_call('kb_lookup', server='rag')`，不再每次 list_tools + 重建 StructuredTool（省 100~400ms/次）；无 rag server 自动回落旧路径。实测：本地预热后首问 direct 1+1 3.8s→**1.4s**；auto 1+1 2.3s（快模型）、auto 电池 KB **2.9s/5 来源**（快模型+预检索 107ms）、复杂分析仍走 v4-pro；prefetch 热态 ~100ms。新增 `tests/test_latency_fastpath.py` 5 条，全量 **345 passed** |
+| 12-16 | 内容安全与 PII 双向闸门（D8-9，门控管「做不到」，闸门管「不该说」） | 此前只有权限/档位/配额等「能力门控」：用户把手机号/身份证/银行卡/邮箱贴进对话会**原文**外发模型、落 messages、进 trace，模型/RAG/记忆带出的 PII 也原样返回。①**PII 检测** `src/governance/content.py`：确定性规则 + 校验位（身份证 GB 11643 校验码 + 日期合法、银行卡 Luhn + 空格分组、手机号 ASCII 边界可带 +86、邮箱优先于手机号、座机须连字符；宁漏不误伤：订单号/流水号/20 位编号/随机 16 位不命中）；动作 off/mask/block，默认输入输出均 mask。②**输入闸门**（`_prepare_message_request` 覆盖发消息/流式/编辑重问，`create_task` 同口径）：在任何落库与调模型之前判定 — block → 400 `X-Content-Gate: blocked` 且不落消息、不删历史、不建任务；mask → 脱敏后的文本才进 query/messages/会话标题/trace；`meta.safety.input`。③**输出闸门**（service / stream / 缓存命中 / resume 四通道）：PII 脱敏或词表命中替换固定拒答文案，block 不写缓存，**缓存命中按当前策略重判**（策略收紧后旧缓存同样拦截）；`meta.safety.output`。④**违规词表**（`MJ_CONTENT_BLOCKLIST`，大小写不敏感、不回显命中词）+ **可选外部审核网关**（`MJ_MODERATION_URL`，兼容 flagged/categories 与 OpenAI-Moderation；**本地脱敏后才送审**，原始 PII 不出网；超时/故障 fail-open 记 error 指标或 fail-closed 拦截可配）。⑤**流式**：纯脱敏走 `StreamMasker` 增量脱敏（只扣末尾未结束 ASCII token + 跨空格数字组，中文即时流式、跨 chunk 绝不劈开手机号/长邮箱）；需拦截（词表 / output block / 外部审核）时退化为整段缓冲后分块（安全优先于打字机）。⑥**留痕与运营**：指标 `mj_content_gate_total{direction,action,kind}`；拦截审计 `content_blocked`（只含 direction/reason/hits 计数，绝不写原文）；管理只读视图 `GET /v1/content-gate/config`、`/v1/content-gate/audit`；告警扩到 **5 类 8 条**（新增 `ContentGateBlockedSpike` / `ModerationErrorSpike` + runbook）。⑦新增 `tests/test_content_gate.py` 11 条，`test_alerts.py` 更新；全量 **386 项**（本地 385 passed + 1 skipped）。诚实边界：规则非语义分类器（全角/拆写/图片 PII 漏检）、上传文件/反馈/记忆等入口未覆盖，详见 README D8-9 章节与 SECURITY.md。 |
 | 12-16 | 告警规则 + Alertmanager + Runbook + SLO（D7，交付面第二刀：从「能跑」到「能承诺」） | 此前 `deploy/observability` 只有 prometheus.yml + 1 个 dashboard、**0 条 alert rules**（文档自己写着「没有告警，下一步再做」）；且深挖发现 `mj_llm_calls_total` 指标定义已久却**从未打点**（模型面板/任何基于它的告警恒为 0 的幽灵指标）。①**告警规则** `deploy/observability/alerts.yml`：4 类 6 条 —— 预算类 `BudgetWarn80`（[80%,100%) 10m warning）/`BudgetExceeded100`（≥100% 5m critical）；配额类 `QuotaDeniedSpike`（10m 配额拒绝 >5 且持续 5m，按 scope=user\|org\|app）；可用性类 `Http5xxRateHigh`（5xx >2% 5m 且流量 >3 req/min，critical）/`LlmCallErrorRateHigh`（LLM 调用错误率 >10% 5m 且流量条件）；延迟类 `ChatLatencyP95High`（非流式消息接口 P95 >30s 10m 且流量条件）。比率/分位类都带最小流量条件防 0/0 与单请求误报。②**幽灵指标修复**：`src/observe/metrics.py` 新增 `record_llm_call`；`src/llm/resilience.py` 的 `ResilientAsyncClient/ResilientClient` 接收 `model_name` 并在 `send` 最终结果记 `mj_llm_calls_total{model,status=ok\|error}`（重试耗尽/熔断短路记 error），`build_http_clients` 透传。③**Alertmanager**：新增 `deploy/observability/alertmanager.yml`（route/分组/重复间隔、critical 1h 加班、`BudgetExceeded100` 抑制同主体 `BudgetWarn80`、默认 receiver 不接外部通道并附飞书/钉钉 webhook 接入注释）；`prometheus.yml` 加 `rule_files` + `alerting` 指向 `alertmanager:9093`；`docker-compose.observability.yml` 挂载 alerts.yml + 新增 `mj-alertmanager`（v0.27.0，9093，alertdata 卷）。④**SLO + Runbook**：README 新增「告警、Runbook 与 SLO（D7）」—— 4 条 SLO（API 可用性 ≥99.5%/月、对话 P95 ≤30s、模型调用可靠性 ≥99%、成本预算 0 击穿）各配 SLI 口径/数据源/告警；4 类告警表 + 6 份逐条 Runbook（看什么/常见根因/处置/恢复判据，锚点 `#runbook-*`）+ 启用与 promtool/amtool 校验命令 + 诚实边界。⑤新增 `tests/test_alerts.py` 2 条（规则契约：YAML 结构/severity/runbook 锚点/规则引用的指标必须在 metrics 注册表存在/prometheus.yml+compose+alertmanager 接线/README SLO 与 runbook 锚点；LLM 指标打点：MockTransport 成功记 ok、503 记 error）。全量 **375 项**（本地 374 passed + 1 skipped） |
 | 12-16 | 成本中心：部门/应用月度预算 + 80%/100% 告警 + 超预算动作（D5-6，交付面第一刀） | 配额只有 messages/searches 每日计数，没有 token/成本维度的部门/应用月度预算与超预算动作 —— 答不了「研发部这个月光 API 花了多少、超了谁负责」。①**数据**：`apps` / `departments` 加 `budget_cny`（¥）/`budget_tokens`/`budget_action`（alert/downgrade/block，默认 alert 安全默认）；迁移自动补列；repo 新增 `dept_month_tokens`（部门当前成员全部 token，含名下应用 Key）/`app_month_tokens`/`list_all_departments`/`get_department_by_id`。②**判定模块** `src/governance/budget.py`：UTC 自然月窗口、`build_state` 纯函数（用量/比例/level ok|warn|over/effect/剩余/阈值）、成本按 `MJ_LLM_PRICE_*` 估算；`evaluate_request` 仅对**配置了预算**的主体查库（未配预算零额外开销）；多主体取最严动作。③**阈值与动作**：≥80% warn 只告警（节流日志 + Gauge `mj_budget_used_ratio{subject,id,dimension}` + 回答 `meta.budget`）；≥100% over 按 `budget_action`：alert 仅告警 / **downgrade 强制 direct 档 + 清空模型/effort（廉价快模型零工具）+ 跳过语义缓存读写 + meta.budget** / **block 429**（`Retry-After` 到次月 1 日、`X-Budget-Status: exceeded`、`X-Budget-Scope: app|department`，不落用户消息不调模型）；`mj_budget_action_total{subject,action}` 计数。④**接线**：send_message / stream（SSE `_gen` 内绑定决策上下文）/ create_task 三个入口统一 `_apply_budget`；service/stream 把 `meta.budget` 写入答案 meta（缓存命中路径也标注），downgrade 跳过缓存读写防污染。⑤**配置与运营面**：应用预算走 `/v1/apps` create/PATCH（校验/显式 null 清除）；部门预算走 `PATCH /v1/orgs/{org_id}/departments/{dept_id}`（owner/admin，审计 dept_update）；`GET /v1/budgets`（管理员总览）/`GET /v1/orgs/{org_id}/budgets`（owner/admin）；应用 detail/usage 返回 `budget` 快照；管理后台新增「预算与成本中心」面板、应用详情预算输入（成本/token/动作）、组织页部门行「月预算」列与预算编辑。⑥新增 `tests/test_budget.py` 5 条（纯函数阈值/配置校验与权限/应用 warn→downgrade→block 与成本维度/部门预算与成员应用流量/UI 契约），全量 **373 项**（本地 372 passed + 1 skipped） |
 | 12-16 | 接入方应用 apps + 应用 Key / scope / 配额（D3-4，接入面第二刀） | 中台接入单位是应用而非人：没有 apps 时答不了「财务系统用的哪把 Key、这个月调了多少、花了多少」。①**数据模型**：`apps`（a_xxx：name/description/owner_id/可选 org_id/scopes/status/应用级配额）+ `app_keys`（ak_xxx：label/key_hash/key_prefix/status/expires_at/prev_key_hash 宽限期轮换/last_used_at）；`usage.app_id`、`tasks.app_id`（写入时归属；迁移自动补列）；`keys.new_app_key()` 生成 `mj_app_` 前缀独立凭证。②**认证与 scope**：`auth.current_user` 按前缀分流应用 Key → 查 active 且未过期/宽限期内的 key + active 应用 + active owner → 以 owner 身份访问工作区并注入 `_app`；新增 `src/identity/app_scope.py`（`chat/files/usage/memory` 目录 + 路径→scope 判定：缺 scope 403、**管理类接口对应用凭证默认拒 403**、仅 `/v1/me` 等元信息豁免；`/v1/me` 返回应用身份与 scopes）；`_public_user` 剥离 `_` 开头内部键防泄漏。③**三层配额**：新增应用配额（默认 500 消息/100 检索/日 `MJ_APP_QUOTA_*`，可按应用覆盖）→ `quota_state` 加 app 块；应用 Key 请求只看应用层（+ 绑定组织的共享池），不再受 owner 个人配额限制；`usage_today` 过滤 `app_id IS NULL` 让人/应用两本账互不污染；429 新增 `X-App-Quota-*` 头、`X-Quota-Scope` 可含 `app`、指标 `mj_quota_exceeded_total{scope="app"}`。④**租户联动**：App 绑定 `org_id` 且未显式传 `X-Org-Id` 时自动进入该组织租户上下文（`usage.org_id` 计组织共享池）；`tenant_scope` 同时绑定 org_id/app_id ContextVar，`repo.add_usage` 默认读上下文归属，service/stream 零签名改动；异步任务 `app_id` 透传 `_dispatch_async → tasks → _arun(org_id,app_id) 重绑 → retry/resume`。⑤**管理运营面**：`/v1/apps`（列表/创建）、`/v1/apps/{id}`（详情含 keys+配额+30 天用量成本/PATCH/DELETE）、`/v1/apps/{id}/keys`（列表/签发）、`.../keys/{kid}/rotate`（宽限期轮换）、`.../keys/{kid}`（吊销）、`/v1/apps/{id}/usage`（调用次数+token 按模型+估算成本+配额快照）；审计 `app_create/app_update/app_delete/app_key_create/app_key_rotate/app_key_revoke`；管理后台新增「应用管理（接入方）」面板（创建/查看/签发 Key 只显示一次/轮换/吊销/编辑 scope 配额 启停/删除/用量成本）。⑥新增 `tests/test_apps.py` 6 条（scope 纯规则 / CRUD 与审计 / Key 生命周期与 scope 守卫 / 用量配额与个人隔离 / 组织绑定与异步行 / UI 契约），全量 **368 项**（本地 367 passed + 1 skipped） |
@@ -281,7 +350,7 @@
 
 ### 可观测性与 CI
 
-- **`/metrics`**（Prometheus exposition）：HTTP 请求数/延迟、工具 allow-deny、分层拒绝、记忆注入模式、LLM 调用。label 只放可枚举维度，`user_id`/`query`/`doc_id` 绝不进 label。
+- **`/metrics`**（Prometheus exposition）：HTTP 请求数/延迟、工具 allow-deny、分层拒绝、配额拒绝、预算使用率、内容安全闸门动作、记忆注入模式、LLM 调用。label 只放可枚举维度，`user_id`/`query`/`doc_id` 绝不进 label。
 - **Grafana 面板**：`docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d` → http://localhost:3000。面板 JSON 在仓库里，容器重建不丢。详见 [`deploy/observability/README.md`](deploy/observability/README.md)。
 - **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 13 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（375 项）+ `python -m tests.run_scripts`（13 文件，含 5 个此前未被执行的脚本式自检共 147 条断言：权限 18 / 密钥过期 23 / 熔断 46 / 平台加固 43 / Agentic RAG 桥 17）。
 
@@ -399,8 +468,8 @@ Agent 只能「请求」，不能「授权」。LLM 会被 prompt 注入骗着�
 
 ## 告警、Runbook 与 SLO（D7，2026-12-16）
 
-> 面板是观测，**告警才是承诺**。D7 把「看得见」补成「叫得醒」：4 类告警（6 条规则，`deploy/observability/alerts.yml`）
-> + Alertmanager 分组/去重/抑制 + 每条告警的可执行 Runbook + 4 条 SLO 量化承诺。
+> 面板是观测，**告警才是承诺**。D7 把「看得见」补成「叫得醒」：告警规则（`deploy/observability/alerts.yml`，
+> D8-9 扩充到 5 类 8 条）+ Alertmanager 分组/去重/抑制 + 每条告警的可执行 Runbook + 4 条 SLO 量化承诺。
 
 ### SLO（服务等级目标）
 
@@ -411,7 +480,7 @@ Agent 只能「请求」，不能「授权」。LLM 会被 prompt 注入骗着�
 | **模型调用可靠性** | `1 − error / total`（`mj_llm_calls_total{status}`，每次模型 HTTP 调用最终结果；熔断短路计 error） | **≥ 99%/5min 稳态**（告警阈值 10% 用于提前发现熔断前兆） | `mj_llm_calls_total` | `LlmCallErrorRateHigh` |
 | **成本预算达成** | 已配置月度预算的部门/应用，月末使用率 ≤ 100% | **0 个主体击穿预算**（≥80% 提前预警） | `mj_budget_used_ratio` / `/v1/budgets` | `BudgetWarn80` / `BudgetExceeded100` |
 
-### 4 类告警（6 条规则）
+### 5 类告警（8 条规则）
 
 | 类别 | 告警 | 级别 | 触发条件 | 首查入口 |
 |---|---|---|---|---|
@@ -421,6 +490,8 @@ Agent 只能「请求」，不能「授权」。LLM 会被 prompt 注入骗着�
 | 可用性 | `Http5xxRateHigh` | critical | 5xx 占比 >2% 持续 5m（且总流量 >3 req/min） | Prometheus 按 `path` 拆 / api 容器日志 / `/health` |
 | 可用性 | `LlmCallErrorRateHigh` | warning | LLM 调用错误率 >10% 持续 5m（且调用速率 >1.2 req/min） | `/health` 的 `llm_circuit` 状态、供应商限流/额度 |
 | 延迟 | `ChatLatencyP95High` | warning | 非流式消息接口 P95 >30s 持续 10m（且流量 >1.2 req/min） | Grafana 延迟分位 / 回答 `meta.timing` / 预检索与工具日志 |
+| 安全（D8-9） | `ContentGateBlockedSpike` | warning | 10 分钟内内容闸门拦截 (`mj_content_gate_total{action="block"}`) >10 次且持续 5m（label `direction=input|output`） | `/v1/content-gate/config`、`/v1/content-gate/audit`、`X-Content-Gate` 400 |
+| 安全（D8-9） | `ModerationErrorSpike` | warning | 外部审核网关故障降级 (`action="error",kind="moderation"`) 10 分钟 >3 次且持续 5m | `/v1/content-gate/config` 的 `moderation`、api 日志 `[content_gate] 外部审核不可用` |
 
 **纪律**：所有 `expr` 只引用真实打点的指标 —— `tests/test_alerts.py` 会解析规则并校验每个 `mj_*` 指标都存在于 `src/observe/metrics.py`（D7 顺带修复了 `mj_llm_calls_total` 定义已久却**从未打点**的幽灵指标）；比率/分位类告警带最小流量条件，避免 0/0 与单条请求误报。
 
@@ -460,6 +531,20 @@ Agent 只能「请求」，不能「授权」。LLM 会被 prompt 注入骗着�
 - **常见根因**：供应商限流/额度用尽/密钥失效/网络抖动；模型名下线。
 - **处置**：① 备用链（百炼 qwen-max）由 resilience 自动接管，观察是否恢复；② 备链也挂 → 检查 `.env` 中主备 `MJ_LLM_*` 配置与余额，必要时切换 `MJ_DEFAULT_MODEL` 或临时下线故障模型；③ 熔断冷却后会半开探测，不要手动频改触发点；④ 若已出现 `llm_unavailable` 降级回答，属预期降级而非 500。
 - **恢复判据**：错误率 <10% 持续 5m 且 `/health llm_circuit` 各模型回到 `closed`。
+
+<a id="runbook-contentgateblockedspike"></a>
+#### `ContentGateBlockedSpike`（内容闸门拦截激增）
+- **看什么**：`GET /v1/content-gate/config`（当前生效的 PII 动作/词表条数/是否启用外部审核）、`GET /v1/content-gate/audit?limit=50`（最近 `content_blocked`：direction / reason / hits 计数，无原文）；Prometheus 里 `sum by (direction, kind) (rate(mj_content_gate_total{action="block"}[10m]))` 看是输入还是输出、是 PII 还是词表还是审核。
+- **常见根因**：① 业务方批量把含身份证/银行卡的原文发给模型（`PII=block` 或词表被触发）；② 词表误伤业务常用词；③ 外部审核把正常业务判为违规；④ 异常流量 / 恶意灌违规内容。
+- **处置**：① 误伤 → 调整词表或把对应方向动作改为 `mask`（改 env 重启生效；`/v1/content-gate/config` 复核）；② 业务确有 PII 需求 → 确认合规后再决定 `mask`/`block`；③ 恶意流量 → 停用对应应用 Key（`DELETE /v1/apps/{id}/keys/{kid}`）或收紧应用/租户配额；④ 审计视图确认无原文泄漏（detail 只含计数）。
+- **恢复判据**：10 分钟拦截增量回落 ≤10 且持续 5m；若为策略调整后预期拦截，可静默对应 `direction`。
+
+<a id="runbook-moderationerrorspike"></a>
+#### `ModerationErrorSpike`（外部审核网关故障降级）
+- **看什么**：`GET /v1/content-gate/config` 的 `moderation`（enabled / timeout / fail_open）、`mj_content_gate_total{action="error",kind="moderation"}` 趋势、api 日志 `[content_gate] 外部审核不可用: ...`、网关自身健康与鉴权。
+- **常见根因**：审核网关宕机 / 网络不通 / 超时（默认 3s 过短）/ `MJ_MODERATION_API_KEY` 失效或轮换未更新 / 网关限流。
+- **处置**：① 确认当前降级方向：`fail_open=true` → 请求照常放行但**内容审核实际失效**，优先恢复网关；`fail_open=false` → 所有请求被拦（`moderation_unavailable`），可用性受损；② 恢复网关或修正 URL/KEY/超时；③ 长时间不可用时按合规要求决定临时清空 `MJ_MODERATION_URL`（明示关闭外部审核）或保持 fail-closed；④ 确认恢复后 `action="error"` 归零再关闭告警。
+- **恢复判据**：10 分钟窗口内 `error` 计数为 0 且有一次 `flagged=false` 的正常审核响应。
 
 <a id="runbook-chatlatencyp95high"></a>
 #### `ChatLatencyP95High`（对话 P95 延迟高）

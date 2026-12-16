@@ -142,8 +142,8 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
             ck = ""
         hit = cache_get(ck) if ck else None
         if isinstance(hit, dict) and hit.get("content"):
-            out = _finish_cached(user_id, session_id, query, tier, decision, hit,
-                                 user_message_id=user_msg_id)
+            out = await _finish_cached(user_id, session_id, query, tier, decision, hit,
+                                       user_message_id=user_msg_id)
             tr.span("cache.hit", metadata={"key": ck}).end(output="命中")
             tracing.end_trace(tr, output=out["content"],
                               metadata={"cached": True, "tier": tier, "elapsed_sec": 0.0})
@@ -161,7 +161,17 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
         ctx.reset()
 
     elapsed = round(time.time() - t0, 3)
-    content = result.get("content", "")
+    # D8-9 输出闸门：回答返回/落库前做 PII 脱敏或违规拦截（模型 / RAG / 记忆带出的内容都要过）
+    from src.governance import content as content_gate
+    raw_content = result.get("content", "")
+    gate_out = await content_gate.gate_output(raw_content, user_id=user_id,
+                                              session_id=session_id)
+    if gate_out.action == "block":
+        content = content_gate.BLOCKED_OUTPUT_TEXT
+    elif gate_out.action == "mask":
+        content = gate_out.text
+    else:
+        content = raw_content
     meta = dict(result.get("meta", {}))
     search_used = search.usage(user_id) - search_before
     usage = result.get("usage") or {}
@@ -177,6 +187,9 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
         meta["budget"] = _bdec
     if usage:
         meta["usage"] = usage
+    _safety = content_gate.meta_for(gate_out)
+    if _safety:
+        meta["safety"] = _safety
     # 轻量运行摘要统一用服务层计时（覆盖 executor 内部计时，避免两套 elapsed 不一致）
     try:
         executor.attach_run_summary(meta, elapsed, result.get("tools_used", []),
@@ -194,8 +207,8 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
     # ---- 缓存写：只写"零工具"的回答 ----
     # 本轮只要调用过任何工具（联网检索 / 读文件 / 写文档），结果就带时效性或副作用，
     # 缓存住等于把一次性的结果当成永久答案。宁可少缓存，也不能答错。
-    if ck and meta.get("ok") and not (settings.cache_zero_tool_only
-                                      and result.get("tools_used")):
+    if ck and meta.get("ok") and gate_out.action != "block" and not (
+            settings.cache_zero_tool_only and result.get("tools_used")):
         # 调用了工具的回答带时效性（检索结果、文件内容会变），
         # 用**更短的 TTL**而不是一刀切 1 小时：既吃到缓存的收益，
         # 又不至于把一次性的检索结果当成长期有效的答案喂给用户。
@@ -203,8 +216,9 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
                else settings.cache_ttl)
         cache_set(ck, {"content": content, "tools_used": result.get("tools_used", []),
                        "artifacts": result.get("artifacts", []),
+                       # safety 每次读缓存时按当时策略重算，不固化旧策略的判定
                        "meta": {k: v for k, v in meta.items()
-                                if k not in ("elapsed_sec", "timing", "run_stats")}},
+                                if k not in ("elapsed_sec", "timing", "run_stats", "safety")}},
                   ttl)
 
     msg_id = repo.add_message(session_id, user_id, "assistant", content,
@@ -283,19 +297,29 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
     }
 
 
-def _finish_cached(user_id: str, session_id: str, query: str, tier: str,
-                   decision, hit: Dict[str, Any],
-                   user_message_id: int = 0) -> Dict[str, Any]:
+async def _finish_cached(user_id: str, session_id: str, query: str, tier: str,
+                         decision, hit: Dict[str, Any],
+                         user_message_id: int = 0) -> Dict[str, Any]:
     """
     缓存命中路径。
 
-    两条不能省的收尾：
+    三条不能省的收尾：
     1. **命中也要落库**。缓存只在 Redis 里，不写 messages 表的话
        刷新页面这条回答就没了，而且下一轮拿不到上文 —— 缓存就变成了数据丢失。
     2. **记一笔 cache_hit 用量**。没有这个计数，"缓存到底有没有用"永远只能靠感觉，
        命中率是调 TTL 与桶大小的唯一依据。
+    3. **命中也要过输出闸门**（D8-9）。缓存里的答案是写入时脱敏过的，但策略可能
+       在之后收紧（改 block / 加词表），读缓存时按当前策略重判，不拿旧策略的结论。
     """
-    content = hit.get("content", "")
+    from src.governance import content as content_gate
+    raw = hit.get("content", "")
+    gate_out = await content_gate.gate_output(raw, user_id=user_id, session_id=session_id)
+    if gate_out.action == "block":
+        content = content_gate.BLOCKED_OUTPUT_TEXT
+    elif gate_out.action == "mask":
+        content = gate_out.text
+    else:
+        content = raw
     meta = dict(hit.get("meta", {}))
     meta.update({"cached": True, "elapsed_sec": 0.0,
                  "decision": decision.to_dict()})
@@ -306,6 +330,9 @@ def _finish_cached(user_id: str, session_id: str, query: str, tier: str,
             meta["budget"] = _bd
     except Exception:      # noqa: BLE001 留痕失败不影响主流程
         pass
+    _safety = content_gate.meta_for(gate_out)
+    if _safety:
+        meta["safety"] = _safety
     msg_id = repo.add_message(session_id, user_id, "assistant", content,
                               tier=tier, meta=meta)
     repo.add_usage(user_id, "message", 1, session_id=session_id)

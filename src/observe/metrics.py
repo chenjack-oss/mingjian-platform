@@ -73,6 +73,14 @@ BUDGET_USED_RATIO = Gauge(
 BUDGET_ACTION = Counter(
     "mj_budget_action_total",
     "超预算动作触发次数", ["subject", "action"])
+# 内容安全 / PII 闸门动作次数（D8-9）：
+#   direction=input|output（哪一侧）、action=mask|block|error（脱敏/拦截/外部审核降级）、
+#   kind=mobile|idcard|bankcard|email|landline|blocklist|moderation（命中类型）。
+# label 全部可枚举（3×3×7），低基数安全；不记录任何原文。
+CONTENT_GATE = Counter(
+    "mj_content_gate_total",
+    "内容安全与 PII 双向闸门动作次数（输入/输出 × 动作 × 命中类型）",
+    ["direction", "action", "kind"])
 
 
 def record_tool_call(tool: str, allowed: bool) -> None:
@@ -126,6 +134,15 @@ def record_kb_prefetch_redundant(channel: str) -> None:
     try:
         KB_PREFETCH_REDUNDANT.labels(channel or "kb_prefetch").inc()
     except Exception:      # noqa: BLE001
+        pass
+
+
+def record_content_gate(direction: str, action: str, kind: str, count: int = 1) -> None:
+    """内容闸门埋点（D8-9）：direction=input/output；action=mask/block/error；kind=命中类型。"""
+    try:
+        CONTENT_GATE.labels(direction or "unknown", action or "unknown",
+                            kind or "unknown").inc(max(1, int(count or 1)))
+    except Exception:      # noqa: BLE001 埋点失败不影响主链路
         pass
 
 

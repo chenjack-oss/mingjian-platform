@@ -959,6 +959,41 @@ async def org_budgets(org_id: str, user: Dict = Depends(auth.current_user)):
 
 
 # ---------------------------------------------------------------------------
+# 内容安全与 PII 双向闸门运营视图（D8-9，仅管理员）
+# 策略本身走环境变量（MJ_PII_* / MJ_CONTENT_* / MJ_MODERATION_*），这里只读：
+# 让管理员能确认「线上现在到底生效的是什么策略、最近拦了什么」，且不回显词表明文。
+# ---------------------------------------------------------------------------
+@app.get("/v1/content-gate/config", dependencies=[Depends(auth.require_admin)])
+async def content_gate_config():
+    from src.governance import content as content_gate
+    dirs = {}
+    for d in ("input", "output"):
+        pol = content_gate.policy(d)
+        dirs[d] = {
+            "pii_action": pol["pii"],
+            "blocklist_terms": len(pol["blocklist"]),
+            "blocklist_action": pol["blocklist_action"],
+            "moderation_enabled": pol["moderation"],
+        }
+    return {
+        "directions": dirs,
+        "moderation": {
+            "enabled": bool(settings.moderation_url),
+            "timeout_sec": settings.moderation_timeout,
+            "fail_open": settings.moderation_fail_open,
+        },
+        "note": "词表明文不回显；修改策略通过环境变量 MJ_PII_* / MJ_CONTENT_* / MJ_MODERATION_*",
+    }
+
+
+@app.get("/v1/content-gate/audit", dependencies=[Depends(auth.require_admin)])
+async def content_gate_audit(limit: int = 50):
+    """最近的闸门拦截记录（content_blocked：direction / reason / hits，无原文）。"""
+    rows = repo.list_audit(action="content_blocked", limit=min(max(limit, 1), 500))
+    return {"count": len(rows), "items": rows}
+
+
+# ---------------------------------------------------------------------------
 # Prompt 资产与发布（D1-2）：版本 / 灰度 / 回滚 + 审计
 #
 # 为什么是「资产」：提示词改一个词就影响全量回答；放进代码=每次变更都要发版，
@@ -1095,12 +1130,13 @@ class SendMessageIn(BaseModel):
     model_config = {"populate_by_name": True}
 
 
-def _prepare_message_request(user: Dict, session_id: str, body: SendMessageIn):
-    """校验会话归属 → 解析实际提问（普通/重新生成/编辑重问）→ 校验档位模型 → 落库变更。
+async def _prepare_message_request(user: Dict, session_id: str, body: SendMessageIn):
+    """校验会话归属 → 解析实际提问（普通/重新生成/编辑重问）→ 校验档位模型 →
+    输入闸门（D8-9：PII 脱敏 / 违规词表 / 外部审核）→ 落库变更。
 
-    顺序很重要：档位/effort/model 校验必须在删除旧消息之前完成，
-    否则一个非法档位名会把用户的历史回答删掉再返回 400。
-    返回 (sess, tier, query, effort, model, replay_message_id)。
+    顺序很重要：档位/effort/model 校验与内容闸门必须在删除旧消息之前完成，
+    否则一个非法档位名或一条会被拦截的输入会把用户的历史回答删掉再报错。
+    返回 (sess, tier, query, effort, model, replay_message_id, gate_in)。
     replay_message_id 为 None 表示普通发送；否则表示复用该 user 消息（不重复落库）。
     """
     try:
@@ -1156,6 +1192,19 @@ def _prepare_message_request(user: Dict, session_id: str, body: SendMessageIn):
                             "effort 必须是 low / high / max 之一")
     model = _check_model(body.model)
 
+    # D8-9 输入闸门：PII 脱敏 / 违规词表 / 外部内容审核。
+    # 拦截（block）直接 400 且不落消息、不改历史；脱敏（mask）后的文本才是落库与调模型用的 query。
+    from src.governance import content as content_gate
+    gate_in = await content_gate.gate_input(query, user_id=user["id"], session_id=session_id)
+    if gate_in.action == "block":
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            detail=content_gate.block_message("input", gate_in),
+                            headers={"X-Content-Gate": "blocked"})
+    if gate_in.action == "mask":
+        query = gate_in.text
+        if edit_content is not None:
+            edit_content = query
+
     # 校验全部通过后才做破坏性变更（编辑正文 + 截断旧回答/后续轮次）
     if replay_id is not None:
         try:
@@ -1167,7 +1216,7 @@ def _prepare_message_request(user: Dict, session_id: str, body: SendMessageIn):
         except ValueError as e:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
 
-    return sess, tier, query, effort, model, replay_id
+    return sess, tier, query, effort, model, replay_id, gate_in
 
 
 BUDGET_ACTIONS = budget_mod.ACTIONS
@@ -1351,13 +1400,14 @@ async def send_message(session_id: str, body: SendMessageIn,
                        user: Dict = Depends(rate_limit),
                        tenant: Dict = Depends(tenant_scope),
                        _quota: Dict = Depends(check_quota)):
-    sess, tier, query, effort, model, replay_id = _prepare_message_request(
-        user, session_id, body)
+    (sess, tier, query, effort, model, replay_id, gate_in
+     ) = await _prepare_message_request(user, session_id, body)
     # D5-6 成本中心：预算守卫（block → 429；downgrade → 强制 direct + 廉价模型）
     tier, model, effort, _bdec = _apply_budget(user, tier, model, effort)
     requested_tier = "direct" if _bdec.get("downgrade") else body.tier
     org_id = tenant.get("org_id") or ""
     app_id = (user.get("_app") or {}).get("id") or ""
+    from src.governance import content as content_gate
 
     # 何时自动转异步：research 档实测 125 秒，远超网关与浏览器超时，同步必死。
     # 手动 async=true 则任何档都能转。
@@ -1367,15 +1417,17 @@ async def send_message(session_id: str, body: SendMessageIn,
         # 报 ValueError: 'coroutine' object is not iterable，接口 500。
         # （这个 bug 只在"发消息走异步"这条路径上出现 —— /v1/tasks 那条路径当时写了 await 所以没暴露，
         #   说明**每条分支都要有自己的测试**，靠一条路径通过不能推断另一条也对。）
-        if replay_id is not None:
+        with content_gate.bind_input(gate_in.to_meta()):
+            if replay_id is not None:
+                return await _dispatch_async(user, session_id, query, tier, model,
+                                             reuse_user_message=True, force_new=True,
+                                             org_id=org_id, app_id=app_id)
             return await _dispatch_async(user, session_id, query, tier, model,
-                                         reuse_user_message=True, force_new=True,
                                          org_id=org_id, app_id=app_id)
-        return await _dispatch_async(user, session_id, query, tier, model,
-                                     org_id=org_id, app_id=app_id)
 
     try:
-        with budget_mod.bind_decision(_bdec.get("meta")):
+        with budget_mod.bind_decision(_bdec.get("meta")), \
+                content_gate.bind_input(gate_in.to_meta()):
             if replay_id is not None:
                 res = await service.send_message(user, session_id, query, requested_tier,
                                                  effort, model,
@@ -1412,12 +1464,14 @@ async def stream_message(session_id: str, body: SendMessageIn,
                                  打字机直接退化成"等半天然后整段出现"
         Cache-Control: no-cache
     """
-    sess, tier, query, effort, model, replay_id = _prepare_message_request(
-        user, session_id, body)
+    (sess, tier, query, effort, model, replay_id, gate_in
+     ) = await _prepare_message_request(user, session_id, body)
     # D5-6 成本中心：预算守卫（与 send_message 同一口径）
     tier, model, effort, _bdec = _apply_budget(user, tier, model, effort)
     requested_tier = "direct" if _bdec.get("downgrade") else body.tier
     _bmeta = _bdec.get("meta")
+    _inmeta = gate_in.to_meta()
+    from src.governance import content as content_gate
 
     # 🔴 流式接口的 research 异步分流（与非流式 send_message 对齐）。
     # research 档实测 125s，且它的"慢"是方法论的慢（拆解→多步检索→交叉验证），
@@ -1428,13 +1482,14 @@ async def stream_message(session_id: str, body: SendMessageIn,
         import json as _json
         org_id = tenant.get("org_id") or ""
         app_id = (user.get("_app") or {}).get("id") or ""
-        if replay_id is not None:
-            resp = await _dispatch_async(user, session_id, query, tier, model,
-                                         reuse_user_message=True, force_new=True,
-                                         org_id=org_id, app_id=app_id)
-        else:
-            resp = await _dispatch_async(user, session_id, query, tier, model,
-                                         org_id=org_id, app_id=app_id)
+        with content_gate.bind_input(_inmeta):
+            if replay_id is not None:
+                resp = await _dispatch_async(user, session_id, query, tier, model,
+                                             reuse_user_message=True, force_new=True,
+                                             org_id=org_id, app_id=app_id)
+            else:
+                resp = await _dispatch_async(user, session_id, query, tier, model,
+                                             org_id=org_id, app_id=app_id)
         payload = _json.loads(resp.body.decode("utf-8"))
         async def _task_stream():
             yield ("event: task\n"
@@ -1449,7 +1504,7 @@ async def stream_message(session_id: str, body: SendMessageIn,
     async def _gen():
         import json
         try:
-            with budget_mod.bind_decision(_bmeta):
+            with budget_mod.bind_decision(_bmeta), content_gate.bind_input(_inmeta):
                 if replay_id is not None:
                     agen = stream.send_message_stream(
                         user, session_id, query, requested_tier, effort, model,
@@ -1561,11 +1616,21 @@ async def create_task(body: CreateTaskIn, user: Dict = Depends(rate_limit),
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     model = _check_model(body.model)
+    # D8-9 输入闸门：异步任务入口与同步入口同一口径（拦截不建任务，脱敏后的内容才入库/执行）
+    from src.governance import content as content_gate
+    gate_in = await content_gate.gate_input(body.content, user_id=user["id"],
+                                            session_id=body.session_id)
+    if gate_in.action == "block":
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            detail=content_gate.block_message("input", gate_in),
+                            headers={"X-Content-Gate": "blocked"})
+    content = gate_in.text
     # D5-6 成本中心：异步任务同样受预算保护（block → 429；downgrade → 任务按 direct 廉价执行）
     tier, model, _effort, _bdec = _apply_budget(user, tier, model, "")
-    return await _dispatch_async(user, body.session_id, body.content, tier, model,
-                                 org_id=tenant.get("org_id") or "",
-                                 app_id=(user.get("_app") or {}).get("id") or "")
+    with content_gate.bind_input(gate_in.to_meta()):
+        return await _dispatch_async(user, body.session_id, content, tier, model,
+                                     org_id=tenant.get("org_id") or "",
+                                     app_id=(user.get("_app") or {}).get("id") or "")
 
 
 @app.get("/v1/tasks")

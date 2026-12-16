@@ -1,12 +1,14 @@
 # 明辨 AI 中台 · Prometheus 告警规则（D7，2026-12-16）
 #
-# 4 类告警（6 条规则）：把「看得见」变成「叫得醒」——每条告警对应一条可执行 runbook
-# （见仓库 README「告警、Runbook 与 SLO（D7）」）。
+# 5 类告警（8 条规则）：把「看得见」变成「叫得醒」——每条告警对应一条可执行 runbook
+# （见仓库 README「告警、Runbook 与 SLO」）。
 #
 #   预算类（budget）      BudgetWarn80（≥80% warning） / BudgetExceeded100（≥100% critical）
 #   配额类（quota）       QuotaDeniedSpike（10 分钟配额拒绝 >5 次）
 #   可用性类（availability）Http5xxRateHigh（5xx >2%）/ LlmCallErrorRateHigh（LLM 调用错误 >10%）
 #   延迟类（latency）     ChatLatencyP95High（非流式消息接口 P95 >30s）
+#   安全类（safety，D8-9）ContentGateBlockedSpike（10 分钟内容闸门拦截 >10）/
+#                        ModerationErrorSpike（外部审核网关故障降级 >3）
 #
 # 纪律：
 #   - 所有 expr 只引用 src/observe/metrics.py 里**真实打点**的指标（tests/test_alerts.py
@@ -85,6 +87,31 @@ groups:
           summary: "LLM 调用错误率 >10%（5 分钟）"
           description: "错误率 {{ $value | humanizePercentage }}。检查 /health 的 llm_circuit 状态、主备供应商额度/限流/超时；熔断短路也计为 error。"
           runbook: "README.md#runbook-llmcallerrorratehigh"
+
+  - name: mingjian-safety
+    rules:
+      - alert: ContentGateBlockedSpike
+        expr: sum by (direction) (increase(mj_content_gate_total{action="block"}[10m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+          category: safety
+        annotations:
+          summary: "内容安全闸门拦截激增：direction={{ $labels.direction }}（10 分钟 >10 次）"
+          description: "输入或输出侧被内容闸门（违规词表 / PII=block / 外部审核）持续拦截。确认是业务批量携带 PII、词表误伤，还是有人在灌违规内容；看 /v1/content-gate/config 与 /v1/content-gate/audit。"
+          runbook: "README.md#runbook-contentgateblockedspike"
+
+      - alert: ModerationErrorSpike
+        expr: >-
+          sum by (direction) (increase(mj_content_gate_total{action="error",kind="moderation"}[10m])) > 3
+        for: 5m
+        labels:
+          severity: warning
+          category: safety
+        annotations:
+          summary: "外部内容审核网关故障降级：direction={{ $labels.direction }}（10 分钟 >3 次）"
+          description: "配置了 MJ_MODERATION_URL 但审核调用失败（超时/5xx/鉴权）。若 MJ_MODERATION_FAIL_OPEN=1 则当前请求被放行且内容审核实际失效；=0 则请求被拦截影响可用性。"
+          runbook: "README.md#runbook-moderationerrorspike"
 
   - name: mingjian-latency
     rules:
