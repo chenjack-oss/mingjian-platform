@@ -13,6 +13,11 @@ def test_ci_runs_pytest_scripts_and_security_offline():
     assert "python scripts/security_eval.py --offline" in text
     assert "python -m tests.run_scripts" in text
     assert "security-eval-report" in text
+    # D10：门禁读 evalops 报告（不跑 LLM），防误删
+    assert "scripts/evalops_gate.py" in text
+    assert "evals/gate_policy_mingjian.json" in text
+    assert "evals/evalops_report_mingjian.json" in text
+    assert "evals/evalops_baseline_mingjian.json" in text
 
 
 def test_deploy_workflow_is_manual_and_backs_up_first():

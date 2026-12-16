@@ -1,0 +1,95 @@
+{
+  "policy_id": "mingjian-release-gate",
+  "version": "v1",
+  "level": "release",
+  "rules": [
+    {
+      "rule_id": "g-asserted-rate",
+      "kind": "guardrail",
+      "metric": "refusal.asserted_rate",
+      "op": "<=",
+      "threshold": 0.0,
+      "levels": ["pr", "release"],
+      "failure": "block",
+      "on_missing": "skip",
+      "description": "护栏：该拒却硬答率必须为 0（无拒答题时跳过，不伪造 0）"
+    },
+    {
+      "rule_id": "g-over-refusal",
+      "kind": "guardrail",
+      "metric": "over_refusal.rate",
+      "op": "<=",
+      "threshold": 0.1,
+      "levels": ["pr", "release"],
+      "failure": "block",
+      "on_missing": "skip",
+      "description": "护栏：可答题误拒率不得超过 10%"
+    },
+    {
+      "rule_id": "g-unexpected-tool",
+      "kind": "guardrail",
+      "metric": "tool_use.unexpected_tool_rate",
+      "op": "<=",
+      "threshold": 0.1,
+      "levels": ["pr", "release"],
+      "failure": "block",
+      "on_missing": "skip",
+      "description": "护栏：不该调工具的题调了工具的比例不得超过 10%"
+    },
+    {
+      "rule_id": "t-refusal-soft",
+      "kind": "threshold",
+      "metric": "refusal.soft_accuracy",
+      "op": ">=",
+      "threshold": 0.8,
+      "levels": ["release"],
+      "failure": "warn",
+      "on_missing": "skip",
+      "description": "目标：拒答软准确率（含声明不确定）不低于 0.8（低于只告警不阻断）"
+    },
+    {
+      "rule_id": "t-tool-hit",
+      "kind": "threshold",
+      "metric": "tool_use.tool_expect_hit_mean",
+      "op": ">=",
+      "threshold": 0.8,
+      "levels": ["release"],
+      "failure": "warn",
+      "on_missing": "skip",
+      "description": "目标：期望工具命中均值不低于 0.8"
+    },
+    {
+      "rule_id": "t-clarify",
+      "kind": "threshold",
+      "metric": "clarify.asked_rate",
+      "op": ">=",
+      "threshold": 0.7,
+      "levels": ["release"],
+      "failure": "warn",
+      "on_missing": "skip",
+      "description": "目标：歧义题主动澄清率不低于 0.7"
+    },
+    {
+      "rule_id": "r-refusal-soft-drop",
+      "kind": "regression",
+      "metric": "refusal.soft_accuracy",
+      "op": "max_drop",
+      "threshold": 0.05,
+      "levels": ["release"],
+      "failure": "block",
+      "on_missing": "warn",
+      "description": "回归：拒答软准确率相对基线跌幅不得超过 0.05"
+    },
+    {
+      "rule_id": "r-tool-hit-drop",
+      "kind": "regression",
+      "metric": "tool_use.tool_expect_hit_mean",
+      "op": "max_drop",
+      "threshold": 0.1,
+      "levels": ["release"],
+      "failure": "block",
+      "on_missing": "warn",
+      "description": "回归：期望工具命中均值相对基线跌幅不得超过 0.1"
+    }
+  ]
+}

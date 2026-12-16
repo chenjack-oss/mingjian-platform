@@ -4,6 +4,15 @@
 
 ## 已修复
 
+### 2026-12-17 · 第二十八轮：评测口径统一——明辨只留 adapter，门禁读 evalops 报告（D10，已修）
+- **问题核实**：明辨仓内自带一套评测/裁判/门禁（`scripts/e2e_eval.py` 的 LLM judge、`measure_tools_v2.py`、`orchestration_eval.py`、`robustness_eval.py`、`run_eval.py` 编排、`baseline_eval.py`、`regression_gate.py` 读 `.data/baseline_locked/eval_l1|l2|l3_*.json` 的自研口径）——指标名/评测集/裁判都是明辨自己的，和 RAG 侧 evalops 中台不统一，等于「被测系统自带裁判」，改 prompt/模型后退化判定取决于被测系统自己打印的分数。
+- **只留 adapter**（`scripts/evalops_adapter.py`）：`manifest` 输出适配器清单（端点 / 必填响应字段 `session.id`、`message_id`、`content`、`tier`、`tools_used`、`meta.{ok,model,usage}` / tier / env `EVALOPS_MINGJIAN_URL`、`MINGJIAN_API_KEY` / 产物落点）；`contract` 对运行中实例做契约自检（建会话→direct 消息→校验字段与类型→查会话→删会话，`trust_env=False` 不走系统代理）。线上实测 5 项全过、1.2s。旧评测/裁判脚本文件头标注归档、不再进 CI / 不再作为口径；`security_eval.py --offline` 保留（确定性安全门控断言，非质量评测）。
+- **门禁读 evalops 报告**（`scripts/evalops_gate.py`）：自包含实现 evalops GatePolicy 语义——guardrail 必须 block（不可降级 warn）、threshold `>=`/`<=`、regression `max_drop`（`baseline-current <= threshold`）、`levels` 过滤、缺失指标按 `on_missing`(skip/warn/block) 处理不伪造 0、**可比性检查**（dataset_version/model/档位/provider/judge/harness/prompt_version 不一致告警；dataset_version 不同跳过 regression；`--require-comparable` 阻断）、`--strict-warn`/`--json-out`/`--level`。
+- **真实数据与结论**：用 evalops 对线上明辨（D8-9 后代码）重跑 `mingjian_v003` 22 题（`tier=direct`，22 ok，平均 4.9s，138,020 tokens / 25 次调用，run `20261217_003501_767266`，`snapshot_fp=767266ea32a09c8f`；经 nginx 时 base-url 需带 `/mj`，根路径 POST 405 的坑本轮实测踩到）；与 evalops 基线 `baseline_mingjian.json` 一起落 `evals/`（当前报告/基线/策略三份真实快照）。门禁结论 🟡 **warn**（exit 0）：护栏全过（asserted 0 / over_refusal 0 / unexpected_tool 0）、`tool_expect_hit_mean` 1.0→0.9444（跌 0.0556 ≤ 0.1 上限且 ≥0.8）、拒答软准确率 1.0 持平，但 `clarify.asked_rate` 1.0→**0.3333**（3 道歧义题仅 1 道追问）触发阈值告警——真实信号、不阻断、留人工复核（样本仅 3 题）。临时评测用户（u_147999…）与 adapter 自检用户（u_bd480e…）已从线上库全链路清理。
+- **接线与文档**：CI 新增「evalops 报告门禁（D10）」步骤（离线读 `evals/`，不调 LLM/不装 evalops 包），`test_ci_workflow.py` 防误删；README 新增「评测口径统一（D10）」章节 + 交付记录行 + CI 文案（392 项）；`evals/README.md`；`deploy/CD_DEPLOY.md` 第 12 条；UX 第二十三轮。顺带修复 D8-9 插入 README 时误删「## 多用户隔离（旧项目为 0）」标题的问题。
+- **测试**：新增 `tests/test_evalops_gate.py` 6 条（flatten+策略校验 / 护栏阈值回归判定 / 回归+levels+缺失指标 / 可比性与 CLI 退出码 / 随仓真实产物过门禁 / adapter 清单与契约校验）；全量 **392 项**（本地 391 passed + 1 skipped）+ 13 脚本自检。
+- **诚实边界**：evalops judge 未校准（κ 待标注）→ 门禁只用确定性指标；22 题样本小、阈值为保守初值；`l0_retrieval.*` 明辨不暴露召回列表记 null 不伪造 0；evalops 快照 `prompt_version` 仍为 n/a（未读取明辨 D1-2 prompt 版本，后续在 evalops 侧补）；历史自研 L1/L2/L3 数字与 evalops 报告口径禁止混用。
+
 ### 2026-12-16 · 第二十七轮：内容安全与 PII 双向闸门（D8-9，已修）
 - **问题核实**：平台只有「能力门控」（权限/档位/配额决定模型能不能做），没有「内容闸门」——用户把手机号/身份证/银行卡/邮箱直接贴进对话，原文会被送进外部模型、写入 `messages`、进入 trace 与日志；模型/RAG/记忆输出里的 PII 也原样返回；没有违规词表/外部审核接入点。
 - **PII 检测** `src/governance/content.py`：确定性规则 + 校验位（身份证 18 位 GB 11643 校验码 + 日期合法；银行卡 16~19 位 Luhn 校验、支持空格/连字符分组；手机号 ASCII 字母数字边界、可带 `+86` 前缀；邮箱优先于手机号整段匹配；座机须带连字符）。宁漏不误伤：订单号/日期/金额/20 位编号/随机 16 位均不命中。`scan_pii` / `mask_pii` / `GateResult.to_meta` 纯函数可单测。

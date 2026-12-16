@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+# 🔴 D10（2026-12-17）起归档：评测口径/裁判/门禁统一归 evalops 中台（scripts/evalops_gate.py 读 evalops 报告；scripts/evalops_adapter.py 只保留适配器契约）。
+# 本脚本仅保留作历史对照/本地排查，不再作为评测口径来源，也不再进 CI。
 """明辨多智能体编排评测 —— 补上「AI 中台 + 多智能体」这个评测盲区。
 
 背景（为什么需要这一层）
