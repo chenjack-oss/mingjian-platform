@@ -172,6 +172,11 @@
 - **修复**：`PATCH /v1/users/{user_id}` 部分更新 `name/role/status/dept_id/secret_clearance`；校验 role∈{employee,manager,hr,admin}、status∈{active,disabled}、secret_clearance∈1..3、name 非空≤128、dept_id≤64（空串归一 None）；支持显式 `null` 清空部门；无字段变化不写审计；**最后一个活跃管理员不可停用/降级（409）**；审计 `user_update`（含 `by=admin; field:old->new`）与 `user_rotate_key`；管理后台用户表加编辑表单 + 停用/启用按钮（confirm 提示 Key 立即失效）+ 审计标签中文化。
 - **实测**：浏览器（Edge headless）编辑 ui-target 员工→主管/d_qa/密级2 成功并显示变化字段，停用后该用户 Key 调 `/v1/me` 立即 401，再启用恢复；无 console error。新增 `tests/test_user_lifecycle.py` 4 条（字段+审计+非法值 400+停用即 401+最后管理员 409+轮换审计+UI 契约），全量 **326 passed**。
 
+### 2026-12-16 · 第十二轮：部门/组织树管理（已修）
+- **缺口**：`departments` 表有 schema 但无 API/UI；用户 `dept_id` 只能手填，而 ABAC「同部门可见」和文档密级判定都依赖它，权限模型输入无法运营。
+- **实现**：新增 6 个接口（列表/创建/改名移动/删除/分配成员/移出成员），物化路径支持子树前缀判定与移动重写（SQLite/Postgres 通用，不依赖 CTE）；循环保护（不能挂到自己或子孙下）；删除要求无子部门且无成员；分配要求目标用户是组织成员；删除组织级联清理部门；全部写审计（5 个新 action 并加中文标签）。组织页新增部门树 + 新建 + 改名/删除 + 成员归属部门。
+- **实测**：单测 `tests/test_departments.py` 4 条（权限/路径移动/循环/删除约束/分配/级联/UI 契约）；浏览器实测建「技术部」→ 子部门「算法组」→ 分配给成员 → 改名「算法与模型组」→ 成员 `/v1/me` dept_id 正确，成员数变 1，无 console error；全量 **330 passed**。
+
 ## 待办（按优先级）
 - [x] P2 **历史数据清洗**：已修（第九轮，`scripts/clean_artifact_paths.py` dry-run/--apply，幂等剥离旧 `meta.artifacts[].path`）。
 - [x] P2 **同名产物覆盖**：已修（第九轮，同名自动 `_v2/_v3` 后缀 + `versioned` 标记 + 产物探针避免旧版串轮）。
@@ -187,7 +192,7 @@
 - [x] P2 **预检索命中但仍调 kb-analyst 的浪费**：已修（第十四轮，探针 `prefetched` 标记 + `meta.evidence.redundant_task` + Prometheus 指标 + usage `waste:kb_prefetch_task`）。
 - [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。
 - [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。
-- [ ] P1 **部门/组织树管理**：departments 表只有 schema 没有 API/UI；用户 dept_id 目前靠手填（与 ABAC 文档权限强相关），需要部门 CRUD + 成员归部门。
+- [x] P1 **部门/组织树管理**：已修（第十二轮，部门 CRUD/移动子树/成员归部门/审计 + 组织页部门树）。
 - [ ] P1 **运营看板（数据总览升级）**：现在只有消息数/降级次数/token 成本；缺成功率、降级分类分布、P50/P95 耗时、来源覆盖率、好评率等线上质量视图。
 - [ ] P1 **CORS 与安全头**：服务器日志仍警告未配置 MJ_CORS_ORIGINS（放行所有来源）；需显式配置域名 + 安全响应头 + 上传白名单复核。
 - [ ] P2 **知识库文档级权限 / 多租户隔离**：KB 检索路径尚未携带用户身份做 chunk 级过滤；组织目前是成员集合，不完全等于租户数据隔离。
