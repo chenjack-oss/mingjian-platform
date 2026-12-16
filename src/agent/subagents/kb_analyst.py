@@ -61,7 +61,12 @@ def _record_evidence(tool_name: str, res: Any) -> None:
                     "score": _norm_score(c.get("score")),
                     "dense_score": _norm_score(c.get("dense_score")),
                 })
-    evidence_probe.set_evidence({
+    # 保留「本轮已有预检索证据」的事实：kb-analyst 覆盖探针后，
+    # 上层仍需知道本轮是 prefetch 命中后仍派发了慢工具（浪费监控）。
+    prev = evidence_probe.last() or {}
+    prefetched = bool(prev.get("prefetched")
+                      or prev.get("channel") in ("kb_prefetch", "kb_inherited"))
+    payload: Dict[str, Any] = {
         "channel": tool_name,
         "answer_level": str(res.get("answer_level") or ""),
         "confidence": res.get("confidence"),
@@ -70,7 +75,13 @@ def _record_evidence(tool_name: str, res: Any) -> None:
         "route": str(res.get("route") or ""),
         "elapsed_ms": int(res.get("elapsed_ms") or 0),
         "sources": srcs[:6],
-    })
+    }
+    if prefetched:
+        payload["prefetched"] = True
+        payload["prefetch_channel"] = (prev.get("channel")
+                                       if prev.get("channel") in ("kb_prefetch", "kb_inherited")
+                                       else "kb_prefetch")
+    evidence_probe.set_evidence(payload)
 
 
 def _with_evidence_probe(t: Any) -> Any:

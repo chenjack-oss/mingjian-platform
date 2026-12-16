@@ -398,6 +398,24 @@ def apply_quality_gates(tier: str, tools_used: List[str], content: str,
                 ev["inherited"] = True
             if probe.get("followup"):
                 ev["followup"] = True
+            # 预检索已提供证据，模型却仍派发了 kb-analyst（task）→ 冗余慢路径。
+            # 这是「KB-first 预检索是否真的省掉慢工具」的可观测信号：
+            # 记指标 + 写进 meta.evidence，服务层再记一笔 waste usage 供产品统计。
+            prefetched = bool(probe.get("prefetched")
+                              or probe.get("channel") in ("kb_prefetch", "kb_inherited"))
+            prefetch_channel = probe.get("prefetch_channel") or probe.get("channel") or ""
+            if prefetched:
+                ev["prefetched"] = True
+                if prefetch_channel:
+                    ev["prefetch_channel"] = prefetch_channel
+            if prefetched and "task" in (tools_used or []):
+                ev["redundant_task"] = True
+                meta.setdefault("warn", "预检索已提供证据，本轮仍派发了 kb-analyst（冗余慢路径）")
+                try:
+                    from src.observe import metrics
+                    metrics.record_kb_prefetch_redundant(prefetch_channel)
+                except Exception:  # noqa: BLE001 埋点失败不影响主流程
+                    pass
             srcs = probe.get("sources") or []
             if srcs:
                 ev["sources"] = srcs

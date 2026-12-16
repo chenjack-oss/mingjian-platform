@@ -4,6 +4,11 @@
 
 ## 已修复
 
+### 2026-12-16 · 第十四轮：预检索冗余慢路径监控 + 部署文档同步（已修）
+- **预检索仍调 kb-analyst 监控**：`kb_prefetch` 探针写 `prefetched=True`；`kb_analyst._record_evidence` 覆盖探针时保留 `prefetched/prefetch_channel`（否则探针被 kb_lookup 覆盖后丢失"之前做过预检索"的事实）；`apply_quality_gates` 判定「预检索证据存在 + `task` 在 tools_used」→ `meta.evidence.redundant_task=True` + `meta.warn` + Prometheus 指标 `mj_kb_prefetch_redundant_task_total{channel}`；service/stream 记 usage `waste:kb_prefetch_task`。
+- **部署文档同步**：`deploy/CD_DEPLOY.md` 修正过时测试数（182 → 306），新增「服务端环境变量要点」：`LOCAL_INDEX_DIR` 容器内路径（避免 doc_count=0）、`MJ_MCP_RAG_*`、百炼/降级/Judge 变量、`MJ_ASYNC_AUTO_RESEARCH=1`、`MJ_ADMIN_TOKEN`、知识库 MCP 只读边界。
+- 测试：新增 `tests/test_kb_waste_monitor.py` 6 条（探针标记保留 / 冗余检测与指标 / 无 task 不误报 / prefetch 两路径打标 / stream 写 waste usage / 部署文档契约），全量 **306 passed** + 8 脚本自检。
+
 ### 2026-12-16 · 第十三轮：模型选择与推理强度联动（已修）
 - **问题核实**：清单原记「非 DeepSeek 模型隐藏推理强度已做」与源码不符——前端两处推理控件对所有模型都显示，选 Qwen/GLM 等百炼模型后 `effort` 仍会带上但被后端按端点静默忽略（`build_model` 只对 base_url 含 deepseek 发 `extra_body.effort`），用户以为生效实际没生效。
 - **修复**：`effortSupported(id)` 按 `/v1/models` 的 `provider === 'deepseek'` 判定（`auto`/默认主链路视为支持；百炼里的 `deepseek-v4.1-flash-1214` 也正确判为不支持）；`refreshEffortUI()` 不支持时隐藏两处 `.effortctl` 并清空 `curEffort`；模型浮层给非 DeepSeek 模型加「不支持推理强度」说明；选模型后重绘控件，发送时兜底不传无效 effort。
@@ -142,8 +147,8 @@
 - [x] P1 **多轮上下文中的证据继承**：已修（第七轮，追问合并检索 + 沿用上一轮 sources，`evidence.inherited`/`kb_inherited`）。
 - [x] P2 **调研任务进度与结果交付**：已修（第十轮，进度条 + 心跳标签 + 失败原因转义展示 + 报告 md 一键下载）。
 - [x] P2 **模型选择与档位联动**：已修（第十三轮，非 DeepSeek 模型隐藏推理控件并清空 effort + 浮层说明 + 发送兜底；核实此前清单所称「已做」实为未做）。
-- [ ] P2 **.env.example / 部署文档补 LOCAL_INDEX_DIR 与百炼变量说明**：已补 `.env.example`，`docs/` 部署文档需同步。
+- [x] P2 **.env.example / 部署文档补 LOCAL_INDEX_DIR 与百炼变量说明**：已修（第十四轮，`deploy/CD_DEPLOY.md` 新增服务端环境变量要点并修正过时测试数）。
 - [x] P1 **预检索阈值与多语言/短追问**：短追问已支持合并上一轮问题检索 + 继承上一轮证据（第七轮）；阈值 0.60 回归已覆盖电池/无关问题/追问场景，更多问句可继续补。
-- [ ] P2 **预检索命中但仍调 kb-analyst 的浪费**：实测已按引导语不调，但需监控 `tools_used` 里是否出现 kb_prefetch + task 同时存在的浪费（可作为后续指标）。
+- [x] P2 **预检索命中但仍调 kb-analyst 的浪费**：已修（第十四轮，探针 `prefetched` 标记 + `meta.evidence.redundant_task` + Prometheus 指标 + usage `waste:kb_prefetch_task`）。
 - [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。
 - [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。

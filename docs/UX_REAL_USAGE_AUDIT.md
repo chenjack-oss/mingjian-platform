@@ -160,3 +160,4 @@
 - ✅ 第十一轮：知识库来源卡片证据质量——每行显示「相关度 0.xx」（统一 dense_score 口径，缺失回退「检索分」）+ 提问关键词 `<mark>` 高亮（先转义再高亮）；本地真实 KB 提问实测 5 条来源相关度 0.68~0.71、高亮 `电池充电`/`注意事项`、XSS 探针已转义；新增 5 条单测，全量 295 passed。
 - ✅ 第十二轮：管理后台——管理员专属导航，用户列表/新建用户（一次性 key）/轮换 Key（sessionStorage 存管理员令牌），模型配置只读 10/10 可用，知识库状态实时探活 5734 条；修复 `/v1/users` 泄露 `prev_key_hash`；Edge 浏览器全流程实测通过、无 console error；新增 3 条单测，全量 298 passed。
 - ✅ 第十三轮：模型选择与推理强度联动——按 `provider` 判断是否支持 effort，非 DeepSeek 模型隐藏两处推理控件并清空 `curEffort`，浮层标注「不支持推理强度」，发送兜底不传无效 effort；Edge 实测 Qwen Flash 隐藏/DeepSeek V4 Pro 恢复；新增 2 条单测，全量 300 passed。
+- ✅ 第十四轮：预检索冗余慢路径监控（`meta.evidence.redundant_task` + Prometheus `mj_kb_prefetch_redundant_task_total` + usage `waste:kb_prefetch_task`）+ 部署文档同步（`deploy/CD_DEPLOY.md` 环境变量要点与测试数修正）；新增 6 条单测，全量 306 passed。

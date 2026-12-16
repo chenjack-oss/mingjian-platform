@@ -3,7 +3,7 @@
 ## CI（`.github/workflows/ci.yml`）
 每次 push / PR 到 master/main 自动跑：
 1. `compileall` 语法自检
-2. `pytest tests/ -q`（当前 **182** 项，A 类用例）
+2. `pytest tests/ -q`（当前 **300** 项，A 类用例）
 3. **安全离线评测** `python scripts/security_eval.py --offline`
    - danger 走 `capability_gate.preflight`，authz 走 `authz.gateway.check_tool_permission`
    - 零 LLM、秒级；失败即红
@@ -21,6 +21,21 @@
    - 服务端备份：`mingjian-platform_code_backup_<ts>.tar.gz` + `pg_dump` 到 `mingjian_db_backup_<ts>.sql.gz`
    - 解压覆盖代码 → `docker compose build`（除非勾 skip_build）→ `up -d`
    - `curl /health` 断言 `"status":"ok"`
+
+## 服务端环境变量要点（部署前核对）
+
+> 完整模板见仓库根目录 `.env.example`；以下是最容易踩坑的几项，必须在服务器 `.env` 显式确认（`.env`/`docker-compose.yml` 不随 CD tar 覆盖）。
+
+1. **`LOCAL_INDEX_DIR=/opt/agentic-rag/.index/local_norefine`**（api / worker / rag 三个容器统一）
+   - MCP RAG 子进程会加载 agentic-rag 的 `.env`，若里面写的是宿主机路径（如 `/home/ubuntu/agentic_rag/.index/...`），容器内不存在 → `/health` 看起来正常但 `doc_count=0`（2026-12-16 实测踩过，修复后 5734 条）。
+   - 同时确认 `MJ_MCP_RAG_CMD` / `MJ_MCP_RAG_CWD` 指向**容器内**路径（本地开发才用 Windows 路径）。
+2. **百炼 / 多模型目录变量**
+   - `MJ_BAILIAN_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1`、`MJ_BAILIAN_API_KEY=<百炼 Key>`；
+   - `MJ_LLM_BASE_URL/KEY/MODEL` 走 DeepSeek 主链路；`MJ_LLM_FALLBACK_*` 用于跨供应商降级（端点+密钥+型号三件套一起配，缺 Key 时 `/health` 如实显示 `fallback_ready=false`）；
+   - `MJ_JUDGE_*` 评测 Judge 建议独立于业务供应商；`/v1/models` 会按 Key 是否配置标 `ready`，前端管理后台可直接看到「Key 已配置/未配置」。
+3. **异步调研自动路由**：生产需 `MJ_ASYNC_AUTO_RESEARCH=1`（本地为省钱可设 0，此时「深度调研」走同步流式）。
+4. **管理后台**：`MJ_ADMIN_TOKEN` 必配（否则 `/v1/users` 等管理接口 403）；管理员角色用户登录后侧栏才显示「管理后台」。
+5. **知识库 MCP**：`MJ_MCP_SERVERS=…,rag` 且 `kb_lookup/kb_search/kb_stats` 可见；当前 MCP 仅只读检索工具，文档上传/删除/重建索引需在 Agentic RAG 服务侧维护。
 
 ## 回滚
 ```bash

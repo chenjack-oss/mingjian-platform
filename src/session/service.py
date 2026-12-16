@@ -188,6 +188,8 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
     repo.add_usage(user_id, "message", 1, session_id=session_id)
     if meta.get("degradation"):
         repo.add_usage(user_id, f"degraded:{meta['degradation']}", 1, session_id=session_id)
+    if (meta.get("evidence") or {}).get("redundant_task"):
+        repo.add_usage(user_id, "waste:kb_prefetch_task", 1, session_id=session_id)
     for t in set(result.get("tools_used", []) or []):
         repo.add_usage(user_id, f"tool:{t}", 1, session_id=session_id)
 

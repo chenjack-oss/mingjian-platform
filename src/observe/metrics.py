@@ -45,6 +45,11 @@ TOOL_CALLS = Counter("mj_tool_calls_total", "工具调用数", ["tool", "decisio
 AUTHZ_DENIED = Counter("mj_authz_denied_total", "权限拒绝数", ["level"])
 MEMORY_INJECT = Counter("mj_memory_inject_total", "记忆注入次数", ["mode"])
 LLM_CALLS = Counter("mj_llm_calls_total", "LLM 调用数", ["model", "status"])
+# 预检索已经给出证据、模型仍派发了 kb-analyst（慢路径）的冗余任务数。
+# 用于验证「KB-first 预检索 + 强约束引导语」是否真的省掉了慢工具调用。
+KB_PREFETCH_REDUNDANT = Counter(
+    "mj_kb_prefetch_redundant_task_total",
+    "预检索已提供证据但仍派发 kb-analyst 的轮次数", ["channel"])
 
 
 def record_tool_call(tool: str, allowed: bool) -> None:
@@ -81,5 +86,13 @@ def record_memory_inject(mode: str) -> None:
     """记忆注入埋点（mode: semantic / full）。"""
     try:
         MEMORY_INJECT.labels(mode or "unknown").inc()
+    except Exception:      # noqa: BLE001
+        pass
+
+
+def record_kb_prefetch_redundant(channel: str) -> None:
+    """预检索已提供证据却仍派发 kb-analyst 的浪费埋点（channel: kb_prefetch / kb_inherited）。"""
+    try:
+        KB_PREFETCH_REDUNDANT.labels(channel or "kb_prefetch").inc()
     except Exception:      # noqa: BLE001
         pass

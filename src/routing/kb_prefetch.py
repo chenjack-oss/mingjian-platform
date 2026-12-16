@@ -255,6 +255,7 @@ async def prefetch(query: str, tier: str,
             from src.capabilities import evidence_probe
             evidence_probe.set_evidence({
                 "channel": "kb_prefetch",
+                "prefetched": True,
                 "answer_level": "",
                 "confidence": None,
                 "citations": len(sources),
@@ -280,6 +281,7 @@ async def prefetch(query: str, tier: str,
                 from src.capabilities import evidence_probe
                 evidence_probe.set_evidence({
                     "channel": "kb_inherited",
+                    "prefetched": True,
                     "answer_level": "",
                     "confidence": None,
                     "citations": len(inherited),
