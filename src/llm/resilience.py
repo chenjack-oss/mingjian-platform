@@ -440,12 +440,28 @@ def _status_error(resp, request) -> httpx.HTTPStatusError:
         f"{resp.status_code} upstream error", request=request, response=resp)
 
 
-class ResilientAsyncClient(httpx.AsyncClient):
-    """带熔断的 httpx 客户端：每次 send 都过一次熔断器。"""
+def _record_llm(model_name: str, ok: bool) -> None:
+    """LLM 调用结果埋点（D7：让 mj_llm_calls_total 真正有数据；失败不影响主链路）。"""
+    try:
+        from src.observe import metrics as _metrics
+        _metrics.record_llm_call(model_name, ok)
+    except Exception:      # noqa: BLE001 监控是旁路
+        pass
 
-    def __init__(self, *args, breaker: Optional[CircuitBreaker] = None, **kwargs):
+
+class ResilientAsyncClient(httpx.AsyncClient):
+    """带熔断的 httpx 客户端：每次 send 都过一次熔断器。
+
+    model_name 只用于 mj_llm_calls_total{model=...}：每次模型 HTTP 调用最终
+    结果记一次 ok / error（含熔断短路记 error）—— 这是 D7 告警 LlmCallErrorRateHigh
+    与模型面板的数据来源。
+    """
+
+    def __init__(self, *args, breaker: Optional[CircuitBreaker] = None,
+                 model_name: str = "", **kwargs):
         super().__init__(*args, **kwargs)
         self._breaker = breaker or CircuitBreaker("llm:default")
+        self._model_name = model_name or ""
 
     async def send(self, request, **kwargs):        # noqa: D102
         parent = super()
@@ -457,37 +473,50 @@ class ResilientAsyncClient(httpx.AsyncClient):
                 raise _status_error(resp, request)
             return resp
 
-        return await self._breaker.call(_fn)
+        try:
+            resp = await self._breaker.call(_fn)
+        except BaseException:
+            _record_llm(self._model_name, False)
+            raise
+        _record_llm(self._model_name, True)
+        return resp
 
 
 class ResilientClient(httpx.Client):
     """同步版本（deepagents 的同步路径 / 单测会走这里）。"""
 
-    def __init__(self, *args, breaker: Optional[CircuitBreaker] = None, **kwargs):
+    def __init__(self, *args, breaker: Optional[CircuitBreaker] = None,
+                 model_name: str = "", **kwargs):
         super().__init__(*args, **kwargs)
         self._breaker = breaker or CircuitBreaker("llm:default")
+        self._model_name = model_name or ""
 
     def send(self, request, **kwargs):              # noqa: D102
         parent = super()
         # 同步路径没有事件循环可 await，重试退避只能阻塞当前线程 ——
         # 这条路只在"本来就没有 loop 可让"的场景出现，可以接受。
-        for attempt in range(settings.llm_max_retries + 1):
-            if self._breaker.state() == OPEN:
-                raise CircuitOpen(self._breaker.name)
-            try:
-                resp = parent.send(request, **kwargs)
-                if resp.status_code in _RETRYABLE_STATUS:
-                    resp.read()                      # 读完再抛，连接可回收
-                    raise _status_error(resp, request)
-                self._breaker.record_success()
-                return resp
-            except CircuitOpen:
-                raise
-            except BaseException as e:              # noqa: BLE001
-                if attempt >= settings.llm_max_retries or not retryable(e):
-                    self._breaker.record_failure()
+        try:
+            for attempt in range(settings.llm_max_retries + 1):
+                if self._breaker.state() == OPEN:
+                    raise CircuitOpen(self._breaker.name)
+                try:
+                    resp = parent.send(request, **kwargs)
+                    if resp.status_code in _RETRYABLE_STATUS:
+                        resp.read()                      # 读完再抛，连接可回收
+                        raise _status_error(resp, request)
+                    self._breaker.record_success()
+                    _record_llm(self._model_name, True)
+                    return resp
+                except CircuitOpen:
                     raise
-                time.sleep(backoff_delay(attempt))
+                except BaseException as e:              # noqa: BLE001
+                    if attempt >= settings.llm_max_retries or not retryable(e):
+                        self._breaker.record_failure()
+                        raise
+                    time.sleep(backoff_delay(attempt))
+        except BaseException:
+            _record_llm(self._model_name, False)
+            raise
 
 
 def build_http_clients(model_name: str, timeout: float,
@@ -504,8 +533,9 @@ def build_http_clients(model_name: str, timeout: float,
         return None, None
     br = breaker_for(provider, base_url) if provider is not None \
         else breaker_for(model_name, base_url)
-    return (ResilientClient(breaker=br, timeout=timeout),
-            ResilientAsyncClient(breaker=br, timeout=timeout))
+    # model_name 透传给客户端：LLM_CALLS 指标按模型名打 label（D7）
+    return (ResilientClient(breaker=br, timeout=timeout, model_name=model_name),
+            ResilientAsyncClient(breaker=br, timeout=timeout, model_name=model_name))
 
 
 def health() -> Dict[str, Any]:

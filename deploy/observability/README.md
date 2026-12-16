@@ -13,7 +13,10 @@ docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
 |---|---|---|
 | Grafana | http://localhost:3000 | 面板已自动装配，进去直接在「明辨中台」目录里 |
 | Prometheus | http://localhost:9090 | 查原始序列（Graph / Alerts 页） |
+| Alertmanager | http://localhost:9093 | 告警分组 / 静默 / 抑制（默认不接外部通知） |
 | 指标原文 | http://localhost:8080/metrics | API 直接吐的 exposition 格式 |
+
+> 9090 / 9093 / 3000 默认只绑 `127.0.0.1`（D7 收紧，不默认暴露公网）；远程访问用 SSH 隧道，例如 `ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 -L 9093:127.0.0.1:9093 ubuntu@<host>`。
 
 Grafana 口令由 `GRAFANA_ADMIN_PASSWORD` 给，没给时是占位值（`change-me-before-exposing`），
 **对外暴露前必须改**。也可写进 `.env` 一劳永逸。
@@ -22,7 +25,9 @@ Grafana 口令由 `GRAFANA_ADMIN_PASSWORD` 给，没给时是占位值（`change
 
 ```
 deploy/observability/
-├── prometheus.yml                               抓取配置（api:8000/metrics，15s 一次）
+├── prometheus.yml                               抓取配置（api:8000/metrics，15s 一次）+ rule_files + alerting
+├── alerts.yml                                   D7 告警规则：4 类 6 条（预算 / 配额 / 可用性 / 延迟）
+├── alertmanager.yml                             D7 Alertmanager：分组 / 重复间隔 / 抑制 / webhook 接入注释
 └── grafana/
     ├── provisioning/
     │   ├── datasources/prometheus.yml          数据源自动装配（uid 固定为 mj-prom）
@@ -30,6 +35,21 @@ deploy/observability/
     └── dashboards/
         └── mingjian-overview.json              唯一面板：明辨 AI 中台 · 总览
 ```
+
+## 告警（D7，2026-12-16）
+
+| 类别 | 告警 | 级别 | 触发 | Runbook（仓库根 README） |
+|---|---|---|---|---|
+| 预算 | `BudgetWarn80` | warning | 预算使用率 ∈[80%,100%) 10m | `#runbook-budgetwarn80` |
+| 预算 | `BudgetExceeded100` | critical | 预算使用率 ≥100% 5m | `#runbook-budgetexceeded100` |
+| 配额 | `QuotaDeniedSpike` | warning | 10m 配额拒绝 >5 且持续 5m | `#runbook-quotadeniedspike` |
+| 可用性 | `Http5xxRateHigh` | critical | 5xx >2% 5m（流量 >3 req/min） | `#runbook-http5xxratehigh` |
+| 可用性 | `LlmCallErrorRateHigh` | warning | LLM 调用错误率 >10% 5m（流量条件） | `#runbook-llmcallerrorratehigh` |
+| 延迟 | `ChatLatencyP95High` | warning | 非流式消息 P95 >30s 10m（流量条件） | `#runbook-chatlatencyp95high` |
+
+- 告警状态看 Prometheus `http://localhost:9090/alerts`；分组/静默/抑制看 Alertmanager `http://localhost:9093`。
+- 规则校验：`promtool check rules deploy/observability/alerts.yml`（容器命令见根 README）；改完规则务必跑 `pytest tests/test_alerts.py`（校验规则引用的指标真实存在 + runbook 锚点存在）。
+- 默认 receiver 不接外部通知通道：接飞书/钉钉/企微请取消 `alertmanager.yml` 的 `webhook_configs` 注释换成转发器 URL。
 
 面板和投放配置都在版本库里，容器重建不丢；改 JSON 后 30 秒内 Grafana 自动刷新，
 不用重启、也不用手点导入。
@@ -73,7 +93,10 @@ param     只能查自己的数据（hr_query / team_report / order*）
 | `mj_tool_calls_total` | Counter | tool, decision | 工具 allow/deny |
 | `mj_authz_denied_total` | Counter | level | 分层拒绝（auth/tool/resource/param） |
 | `mj_memory_inject_total` | Counter | mode | semantic（装了 BGE-M3）/ full（降级） |
-| `mj_llm_calls_total` | Counter | model, status | 模型调用与主备切换 |
+| `mj_llm_calls_total` | Counter | model, status | 模型调用结果（D7 修复：此前定义但未打点；resilience HTTP 客户端 send 成功=ok / 重试耗尽或熔断短路=error） |
+| `mj_quota_exceeded_total` | Counter | scope, dimension | 每日配额拒绝（scope=user/org/app × messages/searches） |
+| `mj_budget_used_ratio` | Gauge | subject, id, dimension | 部门/应用月度预算使用率（subject=app/department × tokens/cny；请求入口评估或运营查询刷新） |
+| `mj_budget_action_total` | Counter | subject, action | 超预算动作触发（action=downgrade/block） |
 
 **label 铁律**：只放可枚举维度。`user_id`、`query`、`doc_id` 一律不进 label——
 它们会让时间序列数按用户数×查询数爆炸，Prometheus 内存先垮，然后整个监控一起失效。
@@ -84,8 +107,8 @@ param     只能查自己的数据（hr_query / team_report / order*）
   `tasks` 表里；要做成指标得单独起一个 exporter，这一版没做。
 - **Prometheus 是单机**，数据在 `promdata` 卷里，容器没了数据还在；但没做远端存储与高可用。
   真要长期留存应该接 Thanos / VictoriaMetrics，那是另一个量级的工程。
-- **没有告警**。这一版只解决「看得见」，`alerting` 规则与 Alertmanager 未接——
-  看得见和叫得醒是两件事，后者下一步再做。
+- **告警已接入（D7）但没有默认通知通道**。规则 + Alertmanager 已配置（`alerts.yml` / `alertmanager.yml`），告警在 Prometheus/Alertmanager UI 可见；要推送飞书/钉钉/企微需自行配置 webhook 转发器（默认 receiver 为空通道）。
+- **单实例监控**：Prometheus 无 HA/远端存储（保留 15 天）、Alertmanager 单实例；`mj_budget_used_ratio` 是「最近一次请求评估或运营查询」的快照，不是后台定时扫描。
 
 ## 排障
 

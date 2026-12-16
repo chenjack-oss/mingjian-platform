@@ -1,0 +1,41 @@
+# Alertmanager（D7）：告警去重 / 分组 / 静默 / 抑制。
+#
+# 默认 receiver 不接任何外部通道 —— 告警仍会在：
+#   - Prometheus  http://localhost:9090/alerts
+#   - Alertmanager http://localhost:9093
+# 可见（含 Silences / Inhibitions）。要推到飞书/钉钉/企微，取消下方 webhook_configs
+# 注释并换成你的转发器 URL（Alertmanager 原生没有飞书/钉钉协议，通常接一个
+# webhook 适配器，如 prometheus-alert-webhook / 飞书机器人自定义机器人网关）。
+#
+# 验证：docker run --rm -v "$PWD/deploy/observability/alertmanager.yml:/cfg.yml:ro" \
+#         prom/alertmanager:v0.27.0 amtool check-config /cfg.yml
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: default
+  group_by: ['alertname', 'severity', 'subject', 'scope']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    # critical 缩短重复间隔，避免 4 小时才提醒一次
+    - matchers:
+        - severity="critical"
+      receiver: default
+      repeat_interval: 1h
+
+receivers:
+  - name: default
+    # 接入外部通知时取消注释并替换 URL：
+    # webhook_configs:
+    #   - url: 'https://your-alert-webhook.example.com/mingjian'
+    #     send_resolved: true
+
+# 抑制规则：同一预算主体已经 100% 超预算，就不再重复发 80% 预警。
+inhibit_rules:
+  - source_matchers:
+      - alertname="BudgetExceeded100"
+    target_matchers:
+      - alertname="BudgetWarn80"
+    equal: ['subject', 'id', 'dimension']

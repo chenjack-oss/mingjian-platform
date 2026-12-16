@@ -11,6 +11,15 @@ global:
   external_labels:
     env: local
 
+# D7：告警规则（4 类 6 条）+ Alertmanager 接线。规则文件随 overlay 挂载到容器内同路径。
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
 scrape_configs:
   - job_name: mingjian-api
     metrics_path: /metrics

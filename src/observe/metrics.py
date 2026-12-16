@@ -127,3 +127,16 @@ def record_kb_prefetch_redundant(channel: str) -> None:
         KB_PREFETCH_REDUNDANT.labels(channel or "kb_prefetch").inc()
     except Exception:      # noqa: BLE001
         pass
+
+
+def record_llm_call(model: str, ok: bool) -> None:
+    """LLM 调用结果埋点（status: ok / error）。
+
+    D7 发现：`mj_llm_calls_total` 指标定义了很久但**从未打点**（模型面板/告警
+    恒为 0）。现在打点位置在 resilience 的 HTTP 客户端 `send`：每次模型 HTTP
+    调用的最终结果记一次 —— 成功 ok；重试耗尽 / 熔断短路（CircuitOpen）记 error。
+    """
+    try:
+        LLM_CALLS.labels(model or "unknown", "ok" if ok else "error").inc()
+    except Exception:      # noqa: BLE001
+        pass

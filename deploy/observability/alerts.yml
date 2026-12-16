@@ -1,0 +1,104 @@
+# 明辨 AI 中台 · Prometheus 告警规则（D7，2026-12-16）
+#
+# 4 类告警（6 条规则）：把「看得见」变成「叫得醒」——每条告警对应一条可执行 runbook
+# （见仓库 README「告警、Runbook 与 SLO（D7）」）。
+#
+#   预算类（budget）      BudgetWarn80（≥80% warning） / BudgetExceeded100（≥100% critical）
+#   配额类（quota）       QuotaDeniedSpike（10 分钟配额拒绝 >5 次）
+#   可用性类（availability）Http5xxRateHigh（5xx >2%）/ LlmCallErrorRateHigh（LLM 调用错误 >10%）
+#   延迟类（latency）     ChatLatencyP95High（非流式消息接口 P95 >30s）
+#
+# 纪律：
+#   - 所有 expr 只引用 src/observe/metrics.py 里**真实打点**的指标（tests/test_alerts.py
+#     会做「规则引用的指标必须存在」契约校验 —— 防止再出现「指标定义了但从未打点」的幽灵规则）；
+#   - 流量过低的比率/分位类告警带最小流量条件（and sum(rate(...)) > 阈值），避免 0/0 或
+#     单条慢请求误报；
+#   - 阈值是保守初始值，调参在 runbook 里写清依据（改这里 + 跑一遍测试）。
+groups:
+  - name: mingjian-budget
+    rules:
+      - alert: BudgetWarn80
+        expr: |
+          max by (subject, id, dimension) (mj_budget_used_ratio) >= 0.8
+          and max by (subject, id, dimension) (mj_budget_used_ratio) < 1
+        for: 10m
+        labels:
+          severity: warning
+          category: budget
+        annotations:
+          summary: "预算使用率 ≥80%：{{ $labels.subject }} {{ $labels.id }}（{{ $labels.dimension }}）"
+          description: "当前使用率 {{ $value | humanizePercentage }}，本月尚未超过 100%。80% 预警区：核对成本中心面板，评估是否调整预算或优化调用。"
+          runbook: "README.md#runbook-budgetwarn80"
+
+      - alert: BudgetExceeded100
+        expr: max by (subject, id, dimension) (mj_budget_used_ratio) >= 1
+        for: 5m
+        labels:
+          severity: critical
+          category: budget
+        annotations:
+          summary: "预算已超 100%：{{ $labels.subject }} {{ $labels.id }}（{{ $labels.dimension }}）"
+          description: "当前使用率 {{ $value | humanizePercentage }}。超预算动作（alert / downgrade / block）已生效或仅告警；确认动作是否符合预期，并处理成本异常来源。"
+          runbook: "README.md#runbook-budgetexceeded100"
+
+  - name: mingjian-quota
+    rules:
+      - alert: QuotaDeniedSpike
+        expr: sum by (scope) (increase(mj_quota_exceeded_total[10m])) > 5
+        for: 5m
+        labels:
+          severity: warning
+          category: quota
+        annotations:
+          summary: "配额拒绝持续发生：scope={{ $labels.scope }}（10 分钟 >5 次）"
+          description: "scope=user 个人每日配额 / org 租户共享池 / app 应用每日配额。检查对应主体当日用量与配额配置，确认是业务量增长还是异常刷量。"
+          runbook: "README.md#runbook-quotadeniedspike"
+
+  - name: mingjian-availability
+    rules:
+      - alert: Http5xxRateHigh
+        expr: |
+          sum(rate(mj_http_requests_total{status=~"5.."}[5m]))
+          /
+          clamp_min(sum(rate(mj_http_requests_total[5m])), 1e-9) > 0.02
+          and sum(rate(mj_http_requests_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+          category: availability
+        annotations:
+          summary: "API 5xx 比例 >2%（5 分钟，流量条件：>3 req/min）"
+          description: "5xx 占比 {{ $value | humanizePercentage }}，正在消耗可用性 SLO（99.5%/月）错误预算。按 path 拆开看是单路由还是全局，先看日志与 /health。"
+          runbook: "README.md#runbook-http5xxratehigh"
+
+      - alert: LlmCallErrorRateHigh
+        expr: |
+          sum(rate(mj_llm_calls_total{status="error"}[5m]))
+          /
+          clamp_min(sum(rate(mj_llm_calls_total[5m])), 1e-9) > 0.1
+          and sum(rate(mj_llm_calls_total[5m])) > 0.02
+        for: 5m
+        labels:
+          severity: warning
+          category: availability
+        annotations:
+          summary: "LLM 调用错误率 >10%（5 分钟）"
+          description: "错误率 {{ $value | humanizePercentage }}。检查 /health 的 llm_circuit 状态、主备供应商额度/限流/超时；熔断短路也计为 error。"
+          runbook: "README.md#runbook-llmcallerrorratehigh"
+
+  - name: mingjian-latency
+    rules:
+      - alert: ChatLatencyP95High
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(mj_http_request_duration_seconds_bucket{path=~"/v1/sessions/.+/messages"}[10m]))
+          ) > 30
+          and sum(rate(mj_http_request_duration_seconds_count{path=~"/v1/sessions/.+/messages"}[10m])) > 0.02
+        for: 10m
+        labels:
+          severity: warning
+          category: latency
+        annotations:
+          summary: "非流式消息接口 P95 延迟 >30s（10 分钟）"
+          description: "P95 ≈ {{ $value | humanizeDuration }}。典型根因：预检索超时/知识库慢路径 kb_search 被误调/模型供应商变慢。research 自动转异步，不应占用该同步接口。"
+          runbook: "README.md#runbook-chatlatencyp95high"
