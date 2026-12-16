@@ -34,6 +34,7 @@ from src.cache import rate_remaining
 from src.config import settings
 from src.db import engine as dbeng
 from src.db import repo
+from src.governance import budget as budget_mod
 from src.identity import app_scope, auth, keys
 from src.identity.namespace import make_thread_id, storage_dir
 from src.llm import model_catalog
@@ -626,6 +627,10 @@ class AppCreateIn(BaseModel):
     scopes: str = Field(app_scope.DEFAULT_SCOPES, max_length=128)
     quota_messages_per_day: Optional[int] = None
     quota_searches_per_day: Optional[int] = None
+    # D5-6 成本中心：应用月度预算（NULL=不设；action: alert/downgrade/block）
+    budget_cny: Optional[float] = None
+    budget_tokens: Optional[int] = None
+    budget_action: Optional[str] = None
 
 
 class AppUpdateIn(BaseModel):
@@ -636,6 +641,9 @@ class AppUpdateIn(BaseModel):
     status: Optional[str] = None
     quota_messages_per_day: Optional[int] = None
     quota_searches_per_day: Optional[int] = None
+    budget_cny: Optional[float] = None
+    budget_tokens: Optional[int] = None
+    budget_action: Optional[str] = None
 
 
 class AppKeyCreateIn(BaseModel):
@@ -757,12 +765,20 @@ async def apps_create(body: AppCreateIn):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     qm = _app_quota_field("quota_messages_per_day", body.quota_messages_per_day)
     qs = _app_quota_field("quota_searches_per_day", body.quota_searches_per_day)
+    try:
+        b_cny = _budget_cny(body.budget_cny)
+        b_tok = _budget_tokens(body.budget_tokens)
+        b_act = _budget_action(body.budget_action) if body.budget_action is not None else "alert"
+    except ValueError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     app = repo.create_app(body.name, body.owner_id, org_id=org_id,
                           description=body.description, scopes=scopes,
-                          quota_messages_per_day=qm, quota_searches_per_day=qs)
+                          quota_messages_per_day=qm, quota_searches_per_day=qs,
+                          budget_cny=b_cny, budget_tokens=b_tok, budget_action=b_act)
     _admin_audit("app_create", app["id"],
                  f"name={app['name']} owner={body.owner_id} org={org_id or '-'} scopes={scopes}")
-    return {"app": _ser(app), "quota": app_quota_state(app)}
+    return {"app": _ser(app), "quota": app_quota_state(app),
+            "budget": budget_mod.app_state(app)}
 
 
 @app.get("/v1/apps/{app_id}", dependencies=[Depends(auth.require_admin)])
@@ -774,6 +790,7 @@ async def apps_detail(app_id: str):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "应用不存在")
     keys = [_app_key_public(k) for k in repo.list_app_keys(app_id)]
     return {"app": _ser(app), "keys": keys, "quota": app_quota_state(app),
+            "budget": budget_mod.app_state(app),
             "usage": _app_cost_view(app_id, 30)}
 
 
@@ -813,12 +830,22 @@ async def apps_update(app_id: str, body: AppUpdateIn):
     for qk in ("quota_messages_per_day", "quota_searches_per_day"):
         if qk in raw:
             new[qk] = _app_quota_field(qk, raw[qk])
+    # D5-6 成本中心：月度预算（显式 null 清除预算）
+    budget_parsers = {"budget_cny": _budget_cny, "budget_tokens": _budget_tokens,
+                      "budget_action": _budget_action}
+    for bk, parser in budget_parsers.items():
+        if bk in raw:
+            try:
+                new[bk] = parser(raw[bk])
+            except ValueError as e:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     changed = {k: [cur.get(k), v] for k, v in new.items() if cur.get(k) != v}
     updated = repo.update_app(app_id, new) if new else cur
     if changed:
         diff = "; ".join(f"{k}:{old}->{val}" for k, (old, val) in changed.items())
         _admin_audit("app_update", app_id, diff)
-    return {"app": _ser(updated), "changed": changed, "quota": app_quota_state(updated)}
+    return {"app": _ser(updated), "changed": changed, "quota": app_quota_state(updated),
+            "budget": budget_mod.app_state(updated)}
 
 
 @app.delete("/v1/apps/{app_id}", dependencies=[Depends(auth.require_admin)])
@@ -911,7 +938,24 @@ async def apps_usage(app_id: str, since_days: int = 30):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "应用不存在")
     return {"app_id": app_id, "name": app.get("name") or "",
             "quota": app_quota_state(app),
+            "budget": budget_mod.app_state(app),
             "usage": _app_cost_view(app_id, since_days)}
+
+
+@app.get("/v1/budgets", dependencies=[Depends(auth.require_admin)])
+async def budgets_all():
+    """成本中心总览：全部已配置预算的部门/应用 + 本月用量 + 阈值状态（管理员视图）。"""
+    return budget_mod.all_budget_states()
+
+
+@app.get("/v1/orgs/{org_id}/budgets")
+async def org_budgets(org_id: str, user: Dict = Depends(auth.current_user)):
+    """组织内部门预算 + 归属该组织的应用预算（费用敏感：仅 owner/admin 可看）。"""
+    try:
+        _require_org_admin(org_id, user["id"])
+    except repo.Forbidden:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅 owner/admin 可查看组织预算")
+    return budget_mod.org_budget_states(org_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1126,6 +1170,60 @@ def _prepare_message_request(user: Dict, session_id: str, body: SendMessageIn):
     return sess, tier, query, effort, model, replay_id
 
 
+BUDGET_ACTIONS = budget_mod.ACTIONS
+
+
+def _budget_cny(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        raise ValueError("budget_cny 必须是数字（清除预算传 null）")
+    if not (0 < f <= 1_000_000_000):
+        raise ValueError("budget_cny 必须大于 0 且不超过 1e9（清除预算传 null）")
+    return round(f, 6)
+
+
+def _budget_tokens(val: Any) -> Optional[int]:
+    if val is None:
+        return None
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        raise ValueError("budget_tokens 必须是整数（清除预算传 null）")
+    if iv <= 0 or iv > 10 ** 13:
+        raise ValueError("budget_tokens 必须大于 0 且不超过 1e13（清除预算传 null）")
+    return iv
+
+
+def _budget_action(val: Any) -> str:
+    s = "" if val is None else str(val).strip()
+    if s not in BUDGET_ACTIONS:
+        raise ValueError("budget_action 必须是 alert / downgrade / block 之一")
+    return s
+
+
+def _apply_budget(user: Dict, tier: str, model: str, effort: str):
+    """D5-6 成本中心：请求入口预算判定。
+
+    限流/配额管「别刷爆」，预算管「这个月就这么多钱」：
+      - over + block     → 429（Retry-After 到次月 1 日；X-Budget-Status/Scope），不落消息不调模型；
+      - over + downgrade → 强制 direct 档 + 清空模型/推理强度（零工具 + 廉价快模型），
+                           并跳过语义缓存读写（service/stream 按 context 决策处理）；
+      - warn / over+alert → 不改行为，仅告警（meta.budget / 指标 / 节流日志）。
+    返回 (effective_tier, effective_model, effective_effort, decision)。
+    """
+    dec = budget_mod.evaluate_request(user)
+    if dec.get("block"):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
+                            detail=dec.get("detail") or "本月预算已用尽",
+                            headers=dec.get("headers") or {})
+    if dec.get("downgrade"):
+        return "direct", "", "", dec
+    return tier, model, effort, dec
+
+
 class FeedbackIn(BaseModel):
     rating: int = Field(..., description="+1 有用 / -1 没用")
     comment: str = Field("", max_length=2000)
@@ -1255,6 +1353,9 @@ async def send_message(session_id: str, body: SendMessageIn,
                        _quota: Dict = Depends(check_quota)):
     sess, tier, query, effort, model, replay_id = _prepare_message_request(
         user, session_id, body)
+    # D5-6 成本中心：预算守卫（block → 429；downgrade → 强制 direct + 廉价模型）
+    tier, model, effort, _bdec = _apply_budget(user, tier, model, effort)
+    requested_tier = "direct" if _bdec.get("downgrade") else body.tier
     org_id = tenant.get("org_id") or ""
     app_id = (user.get("_app") or {}).get("id") or ""
 
@@ -1274,14 +1375,15 @@ async def send_message(session_id: str, body: SendMessageIn,
                                      org_id=org_id, app_id=app_id)
 
     try:
-        if replay_id is not None:
-            res = await service.send_message(user, session_id, query, body.tier,
-                                             effort, model,
-                                             reuse_user_message=True,
-                                             user_message_id=replay_id)
-        else:
-            res = await service.send_message(user, session_id, query, body.tier,
-                                             effort, model)
+        with budget_mod.bind_decision(_bdec.get("meta")):
+            if replay_id is not None:
+                res = await service.send_message(user, session_id, query, requested_tier,
+                                                 effort, model,
+                                                 reuse_user_message=True,
+                                                 user_message_id=replay_id)
+            else:
+                res = await service.send_message(user, session_id, query, requested_tier,
+                                                 effort, model)
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     res["thread_id"] = make_thread_id(user["id"], session_id)
@@ -1312,6 +1414,10 @@ async def stream_message(session_id: str, body: SendMessageIn,
     """
     sess, tier, query, effort, model, replay_id = _prepare_message_request(
         user, session_id, body)
+    # D5-6 成本中心：预算守卫（与 send_message 同一口径）
+    tier, model, effort, _bdec = _apply_budget(user, tier, model, effort)
+    requested_tier = "direct" if _bdec.get("downgrade") else body.tier
+    _bmeta = _bdec.get("meta")
 
     # 🔴 流式接口的 research 异步分流（与非流式 send_message 对齐）。
     # research 档实测 125s，且它的"慢"是方法论的慢（拆解→多步检索→交叉验证），
@@ -1343,17 +1449,18 @@ async def stream_message(session_id: str, body: SendMessageIn,
     async def _gen():
         import json
         try:
-            if replay_id is not None:
-                agen = stream.send_message_stream(
-                    user, session_id, query, body.tier, effort, model,
-                    reuse_user_message=True, user_message_id=replay_id)
-            else:
-                agen = stream.send_message_stream(
-                    user, session_id, query, body.tier, effort, model)
-            async for ev in agen:
-                ev["thread_id"] = make_thread_id(user["id"], session_id)
-                yield f"event: {ev.get('type', 'message')}\n" \
-                      f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+            with budget_mod.bind_decision(_bmeta):
+                if replay_id is not None:
+                    agen = stream.send_message_stream(
+                        user, session_id, query, requested_tier, effort, model,
+                        reuse_user_message=True, user_message_id=replay_id)
+                else:
+                    agen = stream.send_message_stream(
+                        user, session_id, query, requested_tier, effort, model)
+                async for ev in agen:
+                    ev["thread_id"] = make_thread_id(user["id"], session_id)
+                    yield f"event: {ev.get('type', 'message')}\n" \
+                          f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
         except Exception as e:
             # 流已经开始了就不能再改 HTTP 状态码，只能把错误作为事件推给前端
             yield f"event: error\ndata: {json.dumps({'error': f'{type(e).__name__}: {e}'}, ensure_ascii=False)}\n\n"
@@ -1454,6 +1561,8 @@ async def create_task(body: CreateTaskIn, user: Dict = Depends(rate_limit),
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     model = _check_model(body.model)
+    # D5-6 成本中心：异步任务同样受预算保护（block → 429；downgrade → 任务按 direct 廉价执行）
+    tier, model, _effort, _bdec = _apply_budget(user, tier, model, "")
     return await _dispatch_async(user, body.session_id, body.content, tier, model,
                                  org_id=tenant.get("org_id") or "",
                                  app_id=(user.get("_app") or {}).get("id") or "")
@@ -2027,6 +2136,10 @@ class DeptCreateIn(BaseModel):
 class DeptUpdateIn(BaseModel):
     name: Optional[str] = None
     parent_id: Optional[str] = None
+    # D5-6 成本中心：部门月度预算（显式 null 清除预算；action: alert/downgrade/block）
+    budget_cny: Optional[float] = None
+    budget_tokens: Optional[int] = None
+    budget_action: Optional[str] = None
 
 
 class DeptAssignIn(BaseModel):
@@ -2069,12 +2182,20 @@ async def org_update_department(org_id: str, dept_id: str, body: DeptUpdateIn,
     raw = body.model_dump(exclude_unset=True)
     if not raw:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "没有可更新的字段")
+    # D5-6 预算字段（"__unset__"=未传；None=清除预算）
+    try:
+        b_cny = _budget_cny(raw["budget_cny"]) if "budget_cny" in raw else "__unset__"
+        b_tok = _budget_tokens(raw["budget_tokens"]) if "budget_tokens" in raw else "__unset__"
+        b_act = _budget_action(raw["budget_action"]) if "budget_action" in raw else "__unset__"
+    except ValueError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     try:
         _require_org_admin(org_id, user["id"])
         dept = repo.update_department(
             org_id, dept_id,
             name=raw.get("name") if "name" in raw else None,
             parent_id=(raw["parent_id"] if "parent_id" in raw else "__unset__"),
+            budget_cny=b_cny, budget_tokens=b_tok, budget_action=b_act,
         )
     except repo.Forbidden:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "仅 owner/admin 可管理部门")

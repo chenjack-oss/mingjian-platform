@@ -82,6 +82,10 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
     sess = repo.get_session(user_id, session_id)     # 内含归属校验
     thread_id = make_thread_id(user_id, session_id)
 
+    # D5-6 预算判定摘要（请求入口绑定；warn/over 时非空，写进 meta.budget 留痕）
+    from src.governance import budget as _budget_mod
+    _bdec = _budget_mod.current_decision()
+
     decision = resolve_tier(requested_tier, sess.get("preferred_tier", AUTO), query=query)
     tier = decision.tier
     _model = _model_label(tier, model, query)
@@ -133,7 +137,10 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
         except Exception:      # noqa: BLE001 版本签名失败回退旧缓存键格式
             _psig = ""
         ck = cache_key(tier, _model, query, digest, user_id=user_id, prompt_sig=_psig)
-        hit = cache_get(ck)
+        # D5-6 预算降级：不读不写语义缓存（降级答案不污染正常缓存键空间）
+        if _bdec and _bdec.get("effect") == "downgrade":
+            ck = ""
+        hit = cache_get(ck) if ck else None
         if isinstance(hit, dict) and hit.get("content"):
             out = _finish_cached(user_id, session_id, query, tier, decision, hit,
                                  user_message_id=user_msg_id)
@@ -166,6 +173,8 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
         "artifacts": result.get("artifacts", []),
         "search_used": search_used,
     })
+    if _bdec:
+        meta["budget"] = _bdec
     if usage:
         meta["usage"] = usage
     # 轻量运行摘要统一用服务层计时（覆盖 executor 内部计时，避免两套 elapsed 不一致）
@@ -290,6 +299,13 @@ def _finish_cached(user_id: str, session_id: str, query: str, tier: str,
     meta = dict(hit.get("meta", {}))
     meta.update({"cached": True, "elapsed_sec": 0.0,
                  "decision": decision.to_dict()})
+    try:
+        from src.governance import budget as _budget_mod
+        _bd = _budget_mod.current_decision()
+        if _bd:
+            meta["budget"] = _bd
+    except Exception:      # noqa: BLE001 留痕失败不影响主流程
+        pass
     msg_id = repo.add_message(session_id, user_id, "assistant", content,
                               tier=tier, meta=meta)
     repo.add_usage(user_id, "message", 1, session_id=session_id)

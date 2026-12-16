@@ -305,6 +305,10 @@ apps = sa.Table(
     # 应用级每日配额（NULL=继承平台默认 MJ_APP_QUOTA_*；0=不限制；>0=上限）
     sa.Column("quota_messages_per_day", sa.Integer, nullable=True),
     sa.Column("quota_searches_per_day", sa.Integer, nullable=True),
+    # D5-6 成本中心：月度预算（UTC 自然月；NULL=不设预算；budget_action: alert/downgrade/block）
+    sa.Column("budget_cny", sa.Float, nullable=True),
+    sa.Column("budget_tokens", sa.Integer, nullable=True),
+    sa.Column("budget_action", sa.String(16), nullable=False, default="alert"),
     sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
     sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
 )
@@ -344,6 +348,10 @@ departments = sa.Table(
     sa.Column("name", sa.String(128), nullable=False, default=""),
     # 物化路径 /d_root/d_dev/d_ai/ ：判断「是否子树」只需前缀比较，避免递归查询
     sa.Column("path", sa.String(512), nullable=False, default=""),
+    # D5-6 成本中心：部门月度预算（UTC 自然月；NULL=不设预算；budget_action: alert/downgrade/block）
+    sa.Column("budget_cny", sa.Float, nullable=True),
+    sa.Column("budget_tokens", sa.Integer, nullable=True),
+    sa.Column("budget_action", sa.String(16), nullable=False, default="alert"),
     sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
 )
 
@@ -539,6 +547,18 @@ def _migrate_add_column_if_missing() -> None:
             "reflected_at": "TIMESTAMP",
             # 企业权限 P2（2026-11-29）：org 级记忆的部门归属
             "dept_id": "VARCHAR(64)",
+        },
+        "departments": {
+            # D5-6 成本中心：部门月度预算（NULL=不设预算；action: alert/downgrade/block）
+            "budget_cny": "FLOAT",
+            "budget_tokens": "INTEGER",
+            "budget_action": "VARCHAR(16) NOT NULL DEFAULT 'alert'",
+        },
+        "apps": {
+            # D5-6 成本中心：应用月度预算
+            "budget_cny": "FLOAT",
+            "budget_tokens": "INTEGER",
+            "budget_action": "VARCHAR(16) NOT NULL DEFAULT 'alert'",
         },
     }
 

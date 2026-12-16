@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 try:
-    from prometheus_client import Counter, Histogram
+    from prometheus_client import Counter, Gauge, Histogram
     ENABLED = True
 except Exception:      # noqa: BLE001 未装则不采集，不影响业务
     ENABLED = False
@@ -28,10 +28,16 @@ except Exception:      # noqa: BLE001 未装则不采集，不影响业务
         def observe(self, *a, **k):
             pass
 
+        def set(self, *a, **k):
+            pass
+
     def Counter(*a, **k):       # type: ignore[misc]
         return _Noop()
 
     def Histogram(*a, **k):     # type: ignore[misc]
+        return _Noop()
+
+    def Gauge(*a, **k):         # type: ignore[misc]
         return _Noop()
 
 
@@ -56,6 +62,17 @@ KB_PREFETCH_REDUNDANT = Counter(
 QUOTA_EXCEEDED = Counter(
     "mj_quota_exceeded_total",
     "每日配额拒绝次数（按拦截层与配额维度）", ["scope", "dimension"])
+# 预算使用率（D5-6 成本中心）：subject=app|department，id=应用/部门 id，dimension=cny|tokens。
+# 说明：label 含实体 id（预算对象数量=应用数+部门数，有界且通常很小）；每次请求入口
+# 评估或运营面板查询时刷新。D7 的 80%/100% 告警规则直接基于它写。
+BUDGET_USED_RATIO = Gauge(
+    "mj_budget_used_ratio",
+    "部门/应用月度预算使用率（已用/上限；按 subject×id×dimension）",
+    ["subject", "id", "dimension"])
+# 超预算动作触发次数（downgrade 降级 / block 拒绝；按 subject）
+BUDGET_ACTION = Counter(
+    "mj_budget_action_total",
+    "超预算动作触发次数", ["subject", "action"])
 
 
 def record_tool_call(tool: str, allowed: bool) -> None:

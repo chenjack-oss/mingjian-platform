@@ -750,6 +750,13 @@
               <input id="admAppScopesEdit" placeholder="scopes（逗号分隔）" autocomplete="off">
               <input id="admAppQMsg" type="number" min="0" placeholder="每日消息配额（留空=默认，0=不限）" autocomplete="off">
               <input id="admAppQSearch" type="number" min="0" placeholder="每日检索配额（留空=默认，0=不限）" autocomplete="off">
+              <input id="admAppBudgetCny" type="number" step="0.01" min="0" placeholder="月度成本预算 ¥（留空=不设）" autocomplete="off">
+              <input id="admAppBudgetTokens" type="number" min="0" placeholder="月度 token 预算（留空=不设）" autocomplete="off">
+              <select id="admAppBudgetAction">
+                <option value="alert">超预算：仅告警</option>
+                <option value="downgrade">超预算：降级 direct</option>
+                <option value="block">超预算：拒绝 429</option>
+              </select>
               <button class="admbtn primary" id="admAppSave" type="button">保存设置</button>
               <button class="admbtn" id="admAppToggle" type="button">停用 / 启用</button>
               <button class="admbtn" id="admAppDelete" type="button">删除应用</button>
@@ -766,6 +773,13 @@
             <h3 style="margin-top:10px">用量与成本（近 30 天）</h3>
             <div id="admAppUsage" class="admwrap"></div>
           </div>
+        </div>
+
+        <div class="panel">
+          <h3>预算与成本中心 <span class="admmuted" id="admBudgetSummary"></span></h3>
+          <p>部门 / 应用<b>月度预算</b>（token 或成本 ¥，UTC 自然月）：≥80% 告警、≥100% 按策略动作（<code>alert</code> 仅告警 / <code>downgrade</code> 强制 direct 廉价模型 / <code>block</code> 拒绝 429）。配额是限流，预算是结算。</p>
+          <div class="admform"><button class="admbtn" id="admBudgetReload" type="button">刷新预算状态</button></div>
+          <div id="admBudgets" class="admwrap" style="margin-top:8px"><p class="admmuted">输入管理员令牌后加载。</p></div>
         </div>
 
         <div class="panel">
@@ -2785,6 +2799,14 @@ async function orgSaveQuota(){
 }
 let orgDeptsCache = [];
 function deptDepth(d){ return Math.max(0, String(d.path || '').split('/').filter(Boolean).length - 1); }
+function deptBudgetText(d){
+  const parts = [];
+  if(d.budget_cny != null) parts.push('¥' + d.budget_cny);
+  if(d.budget_tokens != null) parts.push(Number(d.budget_tokens).toLocaleString() + ' tok');
+  if(!parts.length) return '—';
+  const a = d.budget_action || 'alert';
+  return parts.join(' / ') + ' · ' + ({alert:'仅告警', downgrade:'降级', block:'拒绝'}[a] || a);
+}
 function deptIdPrefix(uid){ return uid ? uid.slice(0, 9) + '…' : ''; }
 async function orgLoadDepts(){
   const box = $('orgDepts'); if(!box || !curOrgId) return;
@@ -2806,7 +2828,7 @@ async function orgLoadDepts(){
     fill($('orgAssignDept'), false);
     if(!rows.length){ box.innerHTML = '<p class="admmuted">暂无部门，可在上方新建（如「技术部」→ 子部门「算法组」）。</p>'; return; }
     box.innerHTML = '<table class="admtable"><thead><tr>'
-      + '<th>部门</th><th>ID</th><th>成员数</th><th>操作</th>'
+      + '<th>部门</th><th>ID</th><th>成员数</th><th>月预算（配置）</th><th>操作</th>'
       + '</tr></thead><tbody>'
       + rows.map(x=>{
           const depth = deptDepth(x);
@@ -2814,8 +2836,10 @@ async function orgLoadDepts(){
             + '<td>' + esc('　'.repeat(depth) + (depth ? '└ ' : '') + x.name) + '</td>'
             + '<td><code>' + esc(x.id) + '</code></td>'
             + '<td>' + esc(String(x.member_count == null ? 0 : x.member_count)) + '</td>'
+            + '<td>' + esc(deptBudgetText(x)) + '</td>'
             + '<td style="white-space:nowrap">'
               + '<button class="admbtn" data-drename="'+esc(x.id)+'" data-dname="'+esc(x.name)+'" type="button">改名</button> '
+              + '<button class="admbtn" data-dbudget="'+esc(x.id)+'" type="button">预算</button> '
               + '<button class="admbtn" data-ddel="'+esc(x.id)+'" data-dname="'+esc(x.name)+'" type="button">删除</button>'
             + '</td></tr>';
         }).join('')
@@ -2834,6 +2858,33 @@ async function orgLoadDepts(){
             $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">改名失败：'+esc(msg)+'</span>';
           }
         }catch(e){ $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">改名失败：'+esc(String(e))+'</span>'; }
+      };
+    });
+    box.querySelectorAll('button[data-dbudget]').forEach(b=>{
+      b.onclick = async ()=>{
+        const cur = (orgDeptsCache || []).find(x=>x.id === b.dataset.dbudget) || {};
+        const cnyIn = prompt('部门月度成本预算（元；留空=不设）', cur.budget_cny == null ? '' : String(cur.budget_cny));
+        if(cnyIn == null) return;
+        const tokIn = prompt('部门月度 token 预算（正整数；留空=不设）', cur.budget_tokens == null ? '' : String(cur.budget_tokens));
+        if(tokIn == null) return;
+        const actIn = prompt('超预算动作：alert（仅告警）/ downgrade（降级 direct）/ block（拒绝 429）', cur.budget_action || 'alert');
+        if(actIn == null) return;
+        const act = (actIn || '').trim() || 'alert';
+        if(!['alert','downgrade','block'].includes(act)){ $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">超预算动作必须是 alert / downgrade / block</span>'; return; }
+        const payload = {budget_cny: cnyIn.trim() === '' ? null : Number(cnyIn),
+                         budget_tokens: tokIn.trim() === '' ? null : Number(tokIn),
+                         budget_action: act};
+        if(payload.budget_cny !== null && (!(payload.budget_cny > 0))){ $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">成本预算必须大于 0（不设请留空）</span>'; return; }
+        if(payload.budget_tokens !== null && (!Number.isInteger(payload.budget_tokens) || payload.budget_tokens <= 0)){ $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">token 预算必须是正整数（不设请留空）</span>'; return; }
+        try{
+          const rr = await api('/v1/orgs/' + encodeURIComponent(curOrgId) + '/departments/' + encodeURIComponent(b.dataset.dbudget),
+                               {method:'PATCH', body: JSON.stringify(payload)});
+          if(rr.ok){ $('orgDeptMsg').textContent = '已更新部门预算：' + (cur.name || b.dataset.dbudget); await orgLoadDepts(); }
+          else{
+            let msg = 'HTTP ' + rr.status; try{ msg = (await rr.json()).detail || msg; }catch(e){}
+            $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">预算保存失败：' + esc(msg) + '</span>';
+          }
+        }catch(e){ $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">预算保存失败：' + esc(String(e)) + '</span>'; }
       };
     });
     box.querySelectorAll('button[data-ddel]').forEach(b=>{
@@ -3386,6 +3437,9 @@ async function admLoadAppDetail(){
   if($('admAppQMsg')){ $('admAppQMsg').value = (cfg.messages_per_day == null ? '' : String(cfg.messages_per_day)); $('admAppQMsg').placeholder = '每日消息配额（留空=默认 '+((eff.messages&&eff.messages.default_limit)||'-')+'，0=不限）'; }
   if($('admAppQSearch')){ $('admAppQSearch').value = (cfg.searches_per_day == null ? '' : String(cfg.searches_per_day)); $('admAppQSearch').placeholder = '每日检索配额（留空=默认 '+((eff.searches&&eff.searches.default_limit)||'-')+'，0=不限）'; }
   if($('admAppToggle')) $('admAppToggle').textContent = (a.status === 'active') ? '停用' : '启用';
+  if($('admAppBudgetCny')) $('admAppBudgetCny').value = (a.budget_cny == null ? '' : String(a.budget_cny));
+  if($('admAppBudgetTokens')) $('admAppBudgetTokens').value = (a.budget_tokens == null ? '' : String(a.budget_tokens));
+  if($('admAppBudgetAction')) $('admAppBudgetAction').value = a.budget_action || 'alert';
   // Key 列表
   const kb = $('admAppKeys'); if(kb){
     if(!keys.length){ kb.innerHTML = '<p class="admmuted">还没有 Key，点击「签发新 Key」生成第一把（明文只显示一次）。</p>'; }
@@ -3420,6 +3474,16 @@ async function admLoadAppDetail(){
       + ' · 上传 ' + esc(String(calls.uploads||0))
       + ' · 输入 token ' + esc(String(t.input_tokens||0)) + ' · 输出 token ' + esc(String(t.output_tokens||0))
       + ' · 估算成本 ' + esc(fmtCost(t.cost)) + '</p>';
+    const bg = d.budget || {};
+    if(bg && bg.level && bg.level !== 'none'){
+      const br = [];
+      if(bg.limits.tokens != null) br.push('tokens ' + Number(bg.usage.tokens).toLocaleString() + '/' + Number(bg.limits.tokens).toLocaleString()
+        + '（' + ((bg.ratios.tokens || 0) * 100).toFixed(1) + '%）');
+      if(bg.limits.cny != null) br.push('¥' + Number(bg.usage.cny).toFixed(4) + '/¥' + bg.limits.cny
+        + '（' + ((bg.ratios.cny || 0) * 100).toFixed(1) + '%）');
+      html += '<p class="admmuted">月度预算（' + esc(bg.period || '') + '）：' + esc(br.join(' · '))
+        + ' · 状态 ' + esc(bg.level) + ' · 动作 ' + esc(bg.action) + '</p>';
+    }
     if(models.length){
       html += '<table class="admtable"><thead><tr><th>模型</th><th>输入 tokens</th><th>输出 tokens</th><th>估算成本</th></tr></thead><tbody>'
         + models.map(m=>'<tr><td>'+esc(m.model||'-')+'</td><td>'+esc(String(m.input_tokens||0))+'</td>'
@@ -3481,11 +3545,16 @@ async function admSaveApp(){
   const numOrNull = id => { const el = $(id); if(!el) return null; const v = (el.value || '').trim(); return v === '' ? null : Number(v); };
   const payload = {scopes: ($('admAppScopesEdit').value || '').trim(),
                    quota_messages_per_day: numOrNull('admAppQMsg'),
-                   quota_searches_per_day: numOrNull('admAppQSearch')};
+                   quota_searches_per_day: numOrNull('admAppQSearch'),
+                   budget_cny: numOrNull('admAppBudgetCny'),
+                   budget_tokens: numOrNull('admAppBudgetTokens'),
+                   budget_action: ($('admAppBudgetAction') && $('admAppBudgetAction').value) || 'alert'};
   for(const k of ['quota_messages_per_day', 'quota_searches_per_day']){
     const v = payload[k];
     if(v !== null && (!Number.isInteger(v) || v < 0)){ $('admAppDetailMsg').innerHTML = '<span style="color:var(--warn)">配额必须是非负整数（0=不限，留空=继承默认）</span>'; return; }
   }
+  if(payload.budget_cny !== null && (!(payload.budget_cny > 0))){ $('admAppDetailMsg').innerHTML = '<span style="color:var(--warn)">月度成本预算必须大于 0（不设请留空）</span>'; return; }
+  if(payload.budget_tokens !== null && (!Number.isInteger(payload.budget_tokens) || payload.budget_tokens <= 0)){ $('admAppDetailMsg').innerHTML = '<span style="color:var(--warn)">月度 token 预算必须是正整数（不设请留空）</span>'; return; }
   const d = await admAppPost('/v1/apps/' + encodeURIComponent(admAppKey), 'PATCH', payload);
   if(d){ $('admAppDetailMsg').textContent = '已保存应用设置'; await admLoadApps(); await admLoadAppDetail(); }
 }
@@ -3525,12 +3594,58 @@ async function admRevokeAppKey(kid){
   const d = await admAppPost('/v1/apps/' + encodeURIComponent(admAppKey) + '/keys/' + encodeURIComponent(kid), 'DELETE', {});
   if(d){ $('admAppDetailMsg').textContent = '已吊销 Key ' + kid; await admLoadApps(); await admLoadAppDetail(); }
 }
+/* ---------- 预算与成本中心（D5-6） ---------- */
+async function admLoadBudgets(){
+  const box = $('admBudgets'); if(!box) return;
+  if(!admTok()){ box.innerHTML = '<p class="admmuted">请先输入管理员令牌。</p>'; if($('admBudgetSummary')) $('admBudgetSummary').textContent=''; return; }
+  box.innerHTML = '<p class="admmuted">加载预算状态…</p>';
+  let r; try{ r = await adminFetch('/v1/budgets'); }
+  catch(e){ box.innerHTML = '<p class="admmuted">网络错误：'+esc(String(e))+'</p>'; return; }
+  if(!r.ok){
+    let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
+    box.innerHTML = '<p class="admmuted">加载失败：'+esc(msg)+'</p>'; return;
+  }
+  const d = await r.json(); const rows = d.items || []; const sm = d.summary || {};
+  if($('admBudgetSummary')) $('admBudgetSummary').textContent = '（' + (d.month||'') + ' · 共 ' + (sm.total||0)
+    + ' · 预警 ' + (sm.warn||0) + ' · 超预算 ' + (sm.over||0) + '）';
+  if(!rows.length){ box.innerHTML = '<p class="admmuted">还没有配置预算的部门或应用。可在「应用管理」详情里设应用预算，或在「组织与协作」部门行点「预算」。</p>'; return; }
+  const lvLabel = {ok:'正常', warn:'80% 预警', over:'超预算', none:'未设'};
+  const actLabel = {alert:'仅告警', downgrade:'降级 direct', block:'拒绝 429'};
+  box.innerHTML = '<table class="admtable"><thead><tr>'
+    + '<th>主体</th><th>名称</th><th>ID</th><th>限额</th><th>本月已用</th><th>使用率</th><th>状态</th><th>动作</th>'
+    + '</tr></thead><tbody>'
+    + rows.map(x=>{
+        const lim = [], used = [], rat = [];
+        if(x.limits && x.limits.tokens != null){
+          lim.push('tokens ' + Number(x.limits.tokens).toLocaleString());
+          used.push('tokens ' + Number(x.usage.tokens).toLocaleString());
+          rat.push('tok ' + ((x.ratios.tokens || 0) * 100).toFixed(1) + '%');
+        }
+        if(x.limits && x.limits.cny != null){
+          lim.push('¥' + x.limits.cny);
+          used.push('¥' + Number(x.usage.cny).toFixed(4));
+          rat.push('¥ ' + ((x.ratios.cny || 0) * 100).toFixed(1) + '%');
+        }
+        const cls = x.level === 'ok' ? 'ok' : 'no';
+        return '<tr>'
+          + '<td>' + (x.subject === 'department' ? '部门' : '应用') + '</td>'
+          + '<td>' + esc(x.name || '-') + '</td>'
+          + '<td><code>' + esc(x.id || '') + '</code></td>'
+          + '<td>' + esc(lim.join(' / ') || '-') + '</td>'
+          + '<td>' + esc(used.join(' / ') || '-') + '</td>'
+          + '<td>' + esc(rat.join(' / ') || '-') + '</td>'
+          + '<td><span class="st ' + cls + '">' + esc(lvLabel[x.level] || x.level) + '</span></td>'
+          + '<td>' + esc(actLabel[x.action] || x.action || '-') + '</td>'
+          + '</tr>';
+      }).join('')
+    + '</tbody></table>';
+}
 function renderAdmin(){
   const tokEl = $('admToken');
   if(tokEl && !tokEl.value) tokEl.value = admTok();
   renderAdminModels();
   renderAdminKb();
-  if(admTok()){ admLoadUsers(); admLoadFeedback(); admLoadPrompts(); admLoadApps(); }
+  if(admTok()){ admLoadUsers(); admLoadFeedback(); admLoadPrompts(); admLoadApps(); admLoadBudgets(); }
   else {
     $('admUsers').innerHTML = '<p class="admmuted">输入管理员令牌后加载。</p>';
     $('admUserCount').textContent='';
@@ -3540,6 +3655,8 @@ function renderAdmin(){
     if($('admPromptSummary')) $('admPromptSummary').textContent='';
     if($('admApps')) $('admApps').innerHTML = '<p class="admmuted">输入管理员令牌后加载。</p>';
     if($('admAppSummary')) $('admAppSummary').textContent='';
+    if($('admBudgets')) $('admBudgets').innerHTML = '<p class="admmuted">输入管理员令牌后加载。</p>';
+    if($('admBudgetSummary')) $('admBudgetSummary').textContent='';
     admClosePrompt();
     admCloseApp();
   }
@@ -3589,7 +3706,9 @@ if($('admLoad')) $('admLoad').onclick = ()=>{
   admLoadFeedback();
   admLoadPrompts();
   admLoadApps();
+  admLoadBudgets();
 };
+if($('admBudgetReload')) $('admBudgetReload').onclick = admLoadBudgets;
 if($('admAppCreate')) $('admAppCreate').onclick = admCreateApp;
 if($('admAppSave')) $('admAppSave').onclick = admSaveApp;
 if($('admAppToggle')) $('admAppToggle').onclick = admToggleApp;
@@ -3612,6 +3731,8 @@ if($('admClear')) $('admClear').onclick = ()=>{
   if($('admPromptSummary')) $('admPromptSummary').textContent = '';
   if($('admApps')) $('admApps').innerHTML = '<p class="admmuted">令牌已清除。</p>';
   if($('admAppSummary')) $('admAppSummary').textContent = '';
+  if($('admBudgets')) $('admBudgets').innerHTML = '<p class="admmuted">令牌已清除。</p>';
+  if($('admBudgetSummary')) $('admBudgetSummary').textContent = '';
   admClosePrompt();
   admCloseApp();
   $('admMsg').textContent = '';

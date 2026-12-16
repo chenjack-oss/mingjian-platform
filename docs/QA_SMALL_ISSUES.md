@@ -4,6 +4,16 @@
 
 ## 已修复
 
+### 2026-12-16 · 第二十五轮：成本中心——部门/应用月度预算 + 80%/100% 告警 + 超预算动作（D5-6，已修）
+- **问题核实**：配额只有按天的 messages/searches 计数，没有 token / 成本维度的部门 / 应用月度预算，也没有超预算动作与告警阈值 —— 「成本中心」为空，答不了「部门/应用本月花了多少、超了怎么办」。
+- **数据层**：`apps` 与 `departments` 新增 `budget_cny`（¥）/`budget_tokens`/`budget_action`（`alert`/`downgrade`/`block`，默认 alert），迁移自动补列；repo `dept_month_tokens`（当前成员全部 token，含成员名下应用 Key）/`app_month_tokens`/`list_all_departments`/`get_department_by_id`；配置校验（>0，null 清除，动作枚举）。
+- **判定**：新增 `src/governance/budget.py`（UTC 自然月；`build_state` 纯函数：usage/limits/ratios/level ok|warn|over/effect/remaining/thresholds_hit；成本按 `MJ_LLM_PRICE_*` 估算）；`evaluate_request` 只对配置了预算的主体查库，多主体取最严 block>downgrade>alert；指标 `mj_budget_used_ratio{subject,id,dimension}`（Gauge）+ `mj_budget_action_total{subject,action}`（Counter）+ 节流告警日志。
+- **动作**：≥80% warn 仅告警（`meta.budget` + 指标 + 日志）；≥100% 按 `budget_action`：alert 仅告警；**downgrade** 强制 direct 档 + 清空模型/effort（廉价快模型、零工具）+ 跳过语义缓存读写 + `meta.budget.effect=downgrade`；**block** 429（`Retry-After` 到次月 1 日、`X-Budget-Status: exceeded`、`X-Budget-Scope`，不落用户消息、不调模型）。
+- **接线**：`send_message` / `stream_message`（决策上下文绑定在 SSE `_gen()` 内）/ `create_task` 统一 `_apply_budget`；service/stream 写 `meta.budget`（含缓存命中）。downgrade 时降级请求 `ck=""` 不读不写缓存，避免降级答案污染正常缓存。
+- **运营面**：`GET /v1/budgets`（管理员）/`GET /v1/orgs/{org_id}/budgets`（owner/admin）；应用详情与 `/usage` 返回 `budget` 快照；管理后台新增「预算与成本中心」面板、应用详情预算输入、组织页部门行「月预算」列与「预算」编辑（PATCH 部门，审计 `dept_update`）。
+- **诚实边界**：入口判定 + 完成后记账 → 到 100% 的当条仍执行、下一条才触发动作；成本为按配置单价估算（单价 0 时恒 0）；部门按当前 `dept_id` 归属统计；每请求 1~2 次小聚合查询未做汇总表；异步任务 downgrade 体现为 tier=direct，结果 meta 不含 budget。
+- 测试：新增 `tests/test_budget.py` 5 条；全量 **373 项**（本地 372 passed + 1 skipped）+ 13 脚本自检。
+
 ### 2026-12-16 · 第二十四轮：接入方应用 apps + 应用 Key / scope / 应用配额（D3-4，已修）
 - **问题核实**：有 user/org/dept，唯独没有 `apps`；所有 API 凭证都是用户 Key，无法回答「财务系统用的哪把 Key、这个月调了多少、花了多少」，也没有应用粒度的权限/配额边界。
 - **数据模型**：`apps`（name/description/owner_id/org_id/scopes/status/quota_*）+ `app_keys`（label/key_hash/key_prefix/status/expires_at/prev_key_hash/prev_key_expires_at/last_used_at）；`usage.app_id`、`tasks.app_id`（迁移自动补列）；`keys.new_app_key()` → `mj_app_` 前缀（认证层按前缀分流，用户 Key 路径零额外查询）。

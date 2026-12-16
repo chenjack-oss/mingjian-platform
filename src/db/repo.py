@@ -1382,7 +1382,10 @@ def create_department(org_id: str, name: str, parent_id: Optional[str] = None) -
 
 def update_department(org_id: str, dept_id: str,
                       name: Optional[str] = None,
-                      parent_id: Any = "__unset__") -> Dict[str, Any]:
+                      parent_id: Any = "__unset__",
+                      budget_cny: Any = "__unset__",
+                      budget_tokens: Any = "__unset__",
+                      budget_action: Any = "__unset__") -> Dict[str, Any]:
     """改名 / 移动部门。移动时重写自身与所有子孙的物化路径。
 
     parent_id 语义：传 "__unset__"（默认）=不改；传 None/""=移到顶级；否则=新父部门。
@@ -1393,6 +1396,13 @@ def update_department(org_id: str, dept_id: str,
     vals: Dict[str, Any] = {}
     if name is not None:
         vals["name"] = _clean_dept_name(name)
+    # D5-6 成本中心：部门月度预算（"__unset__"=不改；None=清除预算）
+    if budget_cny != "__unset__":
+        vals["budget_cny"] = budget_cny
+    if budget_tokens != "__unset__":
+        vals["budget_tokens"] = budget_tokens
+    if budget_action != "__unset__":
+        vals["budget_action"] = budget_action or "alert"
     if parent_id != "__unset__":
         new_parent = (str(parent_id).strip() or None) if parent_id else None
         if new_parent == dept_id:
@@ -1517,7 +1527,10 @@ _APP_KEY_TOUCH: Dict[str, float] = {}      # key_id -> 上次写 last_used_at �
 def create_app(name: str, owner_id: str, org_id: Optional[str] = None,
                description: str = "", scopes: str = "chat,files,usage",
                quota_messages_per_day: Optional[int] = None,
-               quota_searches_per_day: Optional[int] = None) -> Dict[str, Any]:
+               quota_searches_per_day: Optional[int] = None,
+               budget_cny: Optional[float] = None,
+               budget_tokens: Optional[int] = None,
+               budget_action: str = "alert") -> Dict[str, Any]:
     aid = keys.new_id("app")
     db.execute(apps.insert().values(
         id=aid,
@@ -1529,6 +1542,9 @@ def create_app(name: str, owner_id: str, org_id: Optional[str] = None,
         status="active",
         quota_messages_per_day=quota_messages_per_day,
         quota_searches_per_day=quota_searches_per_day,
+        budget_cny=budget_cny,
+        budget_tokens=budget_tokens,
+        budget_action=budget_action or "alert",
     ))
     return get_app(aid)
 
@@ -1556,7 +1572,8 @@ def list_apps_by_org(org_id: str) -> List[Dict[str, Any]]:
 def update_app(app_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """按字段更新应用（服务端已做值校验与权限校验）。"""
     allowed = {"name", "description", "org_id", "scopes", "status",
-               "quota_messages_per_day", "quota_searches_per_day"}
+               "quota_messages_per_day", "quota_searches_per_day",
+               "budget_cny", "budget_tokens", "budget_action"}
     values = {k: v for k, v in (fields or {}).items() if k in allowed}
     if values:
         values["updated_at"] = dt.datetime.now(dt.timezone.utc)
@@ -1685,6 +1702,62 @@ def touch_app_key(key_id: str) -> None:
     _APP_KEY_TOUCH[key_id] = now
     db.execute(app_keys.update().where(app_keys.c.id == key_id)
                .values(last_used_at=dt.datetime.now(dt.timezone.utc)))
+
+
+# ---------------------------------------------------------------------------
+# 成本中心（D5-6）：部门/应用月度预算聚合
+# ---------------------------------------------------------------------------
+def get_department_by_id(dept_id: str) -> Optional[Dict[str, Any]]:
+    """按 id 取部门（跨组织唯一直查；预算判定用，调用方已持有用户的 dept_id）。"""
+    return db.fetch_one(departments.select().where(departments.c.id == dept_id))
+
+
+def list_all_departments() -> List[Dict[str, Any]]:
+    """全部部门的预算视图基础数据（附带所属组织名，供 /v1/budgets 展示）。"""
+    rows = db.fetch_all(
+        sa.select(departments, orgs.c.name.label("org_name"))
+        .select_from(departments.join(orgs, departments.c.org_id == orgs.c.id))
+        .order_by(departments.c.org_id, departments.c.path))
+    return [dict(r) for r in rows]
+
+
+def _tokens_pair(rows: List[Dict[str, Any]]) -> tuple:
+    ti = to = 0
+    for r in rows:
+        if r["kind"] == "token_input":
+            ti = int(r["total"] or 0)
+        elif r["kind"] == "token_output":
+            to = int(r["total"] or 0)
+    return ti, to
+
+
+def dept_month_tokens(dept_id: str, since_dt: dt.datetime) -> tuple:
+    """部门本月 token 用量（input, output）。
+
+    口径（写清避免歧义）：该部门**当前成员**在 since_dt 之后产生的全部 token 消耗
+    （含成员名下应用 Key 的消耗——应用以 owner 身份记账，owner 的 dept_id 即部门）；
+    成员后来调离部门时，历史消耗按 users.dept_id 当前归属统计（与「成本中心看当前
+    编制」口径一致；如需按发生时刻快照归属需额外记账列，当前不做）。
+    """
+    rows = db.fetch_all(
+        sa.select(usage.c.kind, sa.func.sum(usage.c.amount).label("total"))
+        .select_from(usage.join(users, usage.c.user_id == users.c.id))
+        .where(users.c.dept_id == dept_id)
+        .where(usage.c.kind.in_(["token_input", "token_output"]))
+        .where(usage.c.created_at >= since_dt)
+        .group_by(usage.c.kind))
+    return _tokens_pair(rows)
+
+
+def app_month_tokens(app_id: str, since_dt: dt.datetime) -> tuple:
+    """应用本月 token 用量（input, output），按 usage.app_id 聚合。"""
+    rows = db.fetch_all(
+        sa.select(usage.c.kind, sa.func.sum(usage.c.amount).label("total"))
+        .where(usage.c.app_id == app_id)
+        .where(usage.c.kind.in_(["token_input", "token_output"]))
+        .where(usage.c.created_at >= since_dt)
+        .group_by(usage.c.kind))
+    return _tokens_pair(rows)
 
 
 # ---------------------------------------------------------------------------
