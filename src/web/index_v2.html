@@ -538,6 +538,22 @@
         <div class="panel" id="orgDetailPanel" style="display:none">
           <h3>组织详情 <span class="admmuted" id="orgDetailTitle"></span></h3>
           <div id="orgMembers" class="admwrap"><p class="admmuted">加载中…</p></div>
+          <h3 style="margin-top:14px">部门结构 <span class="admmuted" id="orgDeptCount"></span></h3>
+          <p>部门归属写入用户 dept_id，ABAC 的「同部门可见」与文档密级判定直接使用；删除前需先清空子部门与成员。</p>
+          <div class="admform">
+            <input id="orgDeptName" placeholder="新部门名称" maxlength="128" autocomplete="off">
+            <select id="orgDeptParent"><option value="">（顶级部门）</option></select>
+            <button class="admbtn primary" id="orgDeptCreate" type="button">新建部门</button>
+          </div>
+          <div id="orgDeptMsg" class="admmuted" style="margin-top:6px"></div>
+          <div id="orgDepts" class="admwrap" style="margin-top:8px"><p class="admmuted">加载中…</p></div>
+          <h3 style="margin-top:14px">成员归属部门</h3>
+          <div class="admform">
+            <input id="orgAssignUser" placeholder="用户 ID（须为组织成员）" autocomplete="off">
+            <select id="orgAssignDept"></select>
+            <button class="admbtn primary" id="orgAssignBtn" type="button">分配部门</button>
+          </div>
+          <div id="orgAssignMsg" class="admmuted" style="margin-top:6px"></div>
           <h3 style="margin-top:14px">添加成员</h3>
           <p>输入用户 ID（管理员可在「管理后台」用户列表查到）与角色。</p>
           <div class="admform">
@@ -2119,6 +2135,8 @@ const AUDIT_LABEL = {
   org_create:'创建组织', org_delete:'删除组织',
   org_add_member:'添加组织成员', org_update_member:'修改成员角色',
   org_remove_member:'移除组织成员',
+  dept_create:'新建部门', dept_update:'修改部门', dept_delete:'删除部门',
+  dept_assign_member:'成员分配部门', dept_remove_member:'成员移出部门',
 };
 async function renderAudit(){
   const box = $('auditList'); if(!box) return;
@@ -2493,6 +2511,121 @@ async function orgLoadDetail(){
             : '<p class="admmuted">暂无 token 用量记录。</p>');
     }
   }catch(e){ ub.innerHTML = '<p class="admmuted">用量加载失败：'+esc(String(e))+'</p>'; }
+  await orgLoadDepts();
+}
+let orgDeptsCache = [];
+function deptDepth(d){ return Math.max(0, String(d.path || '').split('/').filter(Boolean).length - 1); }
+function deptIdPrefix(uid){ return uid ? uid.slice(0, 9) + '…' : ''; }
+async function orgLoadDepts(){
+  const box = $('orgDepts'); if(!box || !curOrgId) return;
+  box.innerHTML = '<p class="admmuted">加载部门…</p>';
+  try{
+    const r = await api('/v1/orgs/' + encodeURIComponent(curOrgId) + '/departments');
+    if(!r.ok){ box.innerHTML = '<p class="admmuted">部门加载失败（HTTP '+r.status+'）</p>'; return; }
+    const d = await r.json(); const rows = d.departments || [];
+    orgDeptsCache = rows;
+    $('orgDeptCount').textContent = '（' + rows.length + ' 个）';
+    const fill = (sel, includeEmpty) => {
+      if(!sel) return;
+      const old = sel.value;
+      sel.innerHTML = (includeEmpty ? '<option value="">（顶级部门）</option>' : '')
+        + rows.map(x=>'<option value="'+esc(x.id)+'">'+esc('　'.repeat(deptDepth(x)) + x.name) + '</option>').join('');
+      if(old && rows.some(x=>x.id === old)) sel.value = old;
+    };
+    fill($('orgDeptParent'), true);
+    fill($('orgAssignDept'), false);
+    if(!rows.length){ box.innerHTML = '<p class="admmuted">暂无部门，可在上方新建（如「技术部」→ 子部门「算法组」）。</p>'; return; }
+    box.innerHTML = '<table class="admtable"><thead><tr>'
+      + '<th>部门</th><th>ID</th><th>成员数</th><th>操作</th>'
+      + '</tr></thead><tbody>'
+      + rows.map(x=>{
+          const depth = deptDepth(x);
+          return '<tr>'
+            + '<td>' + esc('　'.repeat(depth) + (depth ? '└ ' : '') + x.name) + '</td>'
+            + '<td><code>' + esc(x.id) + '</code></td>'
+            + '<td>' + esc(String(x.member_count == null ? 0 : x.member_count)) + '</td>'
+            + '<td style="white-space:nowrap">'
+              + '<button class="admbtn" data-drename="'+esc(x.id)+'" data-dname="'+esc(x.name)+'" type="button">改名</button> '
+              + '<button class="admbtn" data-ddel="'+esc(x.id)+'" data-dname="'+esc(x.name)+'" type="button">删除</button>'
+            + '</td></tr>';
+        }).join('')
+      + '</tbody></table>';
+    box.querySelectorAll('button[data-drename]').forEach(b=>{
+      b.onclick = async ()=>{
+        const name = prompt('部门新名称', b.dataset.dname);
+        if(name == null) return;
+        const nm = name.trim(); if(!nm){ $('orgDeptMsg').textContent = '名称不能为空'; return; }
+        try{
+          const rr = await api('/v1/orgs/' + encodeURIComponent(curOrgId) + '/departments/' + encodeURIComponent(b.dataset.drename),
+                               {method:'PATCH', body: JSON.stringify({name: nm})});
+          if(rr.ok){ $('orgDeptMsg').textContent = '已改名：' + nm; await orgLoadDepts(); }
+          else{
+            let msg = 'HTTP '+rr.status; try{ msg = (await rr.json()).detail || msg; }catch(e){}
+            $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">改名失败：'+esc(msg)+'</span>';
+          }
+        }catch(e){ $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">改名失败：'+esc(String(e))+'</span>'; }
+      };
+    });
+    box.querySelectorAll('button[data-ddel]').forEach(b=>{
+      b.onclick = async ()=>{
+        if(!confirm('删除部门「' + b.dataset.dname + '」？有子部门或成员时会被拒绝。')) return;
+        try{
+          const rr = await api('/v1/orgs/' + encodeURIComponent(curOrgId) + '/departments/' + encodeURIComponent(b.dataset.ddel),
+                               {method:'DELETE'});
+          if(rr.ok){ $('orgDeptMsg').textContent = '已删除部门 ' + b.dataset.dname; await orgLoadDepts(); }
+          else{
+            let msg = 'HTTP '+rr.status; try{ msg = (await rr.json()).detail || msg; }catch(e){}
+            $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">删除失败：'+esc(msg)+'</span>';
+          }
+        }catch(e){ $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">删除失败：'+esc(String(e))+'</span>'; }
+      };
+    });
+  }catch(e){ box.innerHTML = '<p class="admmuted">部门加载失败：'+esc(String(e))+'</p>'; }
+}
+async function orgCreateDept(){
+  if(!curOrgId) return;
+  const name = ($('orgDeptName').value || '').trim();
+  const parent_id = $('orgDeptParent').value || null;
+  if(!name){ $('orgDeptName').focus(); $('orgDeptMsg').textContent = '请填写部门名称'; return; }
+  const btn = $('orgDeptCreate'); btn.disabled = true;
+  try{
+    const r = await api('/v1/orgs/' + encodeURIComponent(curOrgId) + '/departments',
+                        {method:'POST', body: JSON.stringify({name, parent_id})});
+    if(!r.ok){
+      let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
+      $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">创建失败：'+esc(msg)+'</span>';
+      return;
+    }
+    $('orgDeptName').value = '';
+    await orgLoadDepts();
+    $('orgDeptMsg').textContent = '已创建部门 ' + name;
+  }catch(e){
+    $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">创建失败：'+esc(String(e))+'</span>';
+  }finally{ btn.disabled = false; }
+}
+async function orgAssignDept(){
+  if(!curOrgId) return;
+  const uid = ($('orgAssignUser').value || '').trim();
+  const did = $('orgAssignDept').value;
+  if(!uid){ $('orgAssignUser').focus(); $('orgAssignMsg').textContent = '请填写用户 ID'; return; }
+  if(!did){ $('orgAssignMsg').textContent = '请先创建并选择部门'; return; }
+  const btn = $('orgAssignBtn'); btn.disabled = true;
+  try{
+    const r = await api('/v1/orgs/' + encodeURIComponent(curOrgId) + '/departments/' + encodeURIComponent(did) + '/members',
+                        {method:'POST', body: JSON.stringify({user_id: uid})});
+    if(!r.ok){
+      let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
+      $('orgAssignMsg').innerHTML = '<span style="color:var(--warn)">分配失败：'+esc(msg)+'</span>';
+      return;
+    }
+    const selOpt = $('orgAssignDept').selectedOptions && $('orgAssignDept').selectedOptions[0];
+    const deptName = selOpt ? (selOpt.textContent || '').replace(/^[　\s]+/, '').trim() : did;
+    $('orgAssignUser').value = '';
+    await orgLoadDepts();
+    $('orgAssignMsg').textContent = '已把 ' + uid + ' 分配到「' + deptName + '」';
+  }catch(e){
+    $('orgAssignMsg').innerHTML = '<span style="color:var(--warn)">分配失败：'+esc(String(e))+'</span>';
+  }finally{ btn.disabled = false; }
 }
 async function orgAddMember(){
   if(!curOrgId) return;
@@ -2814,6 +2947,9 @@ if($('auditAll')) $('auditAll').onchange = ()=>{ if(curView === 'audit') renderA
 // 组织与协作
 if($('orgCreate')) $('orgCreate').onclick = orgCreate;
 if($('orgAddMember')) $('orgAddMember').onclick = orgAddMember;
+if($('orgDeptCreate')) $('orgDeptCreate').onclick = orgCreateDept;
+if($('orgAssignBtn')) $('orgAssignBtn').onclick = orgAssignDept;
+if($('orgDeptName')) $('orgDeptName').addEventListener('keydown', e=>{ if(e.key==='Enter') $('orgDeptCreate').click(); });
 if($('orgName')) $('orgName').addEventListener('keydown', e=>{ if(e.key==='Enter') $('orgCreate').click(); });
 if($('orgMemberId')) $('orgMemberId').addEventListener('keydown', e=>{ if(e.key==='Enter') $('orgAddMember').click(); });
 if($('admLoad')) $('admLoad').onclick = ()=>{

@@ -1378,6 +1378,133 @@ async def org_usage(org_id: str, since_days: int = 30,
     }
 
 
+# ---------------------------------------------------------------------------
+# 部门树（departments）：组织内部门 CRUD + 成员归部门
+# ---------------------------------------------------------------------------
+class DeptCreateIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    parent_id: Optional[str] = None
+
+
+class DeptUpdateIn(BaseModel):
+    name: Optional[str] = None
+    parent_id: Optional[str] = None
+
+
+class DeptAssignIn(BaseModel):
+    user_id: str = Field(..., min_length=1)
+
+
+@app.get("/v1/orgs/{org_id}/departments")
+async def org_departments(org_id: str, user: Dict = Depends(auth.current_user)):
+    """组织部门树（按 path 先序）+ 每个部门成员数。组织成员可读。"""
+    try:
+        repo.get_org(user["id"], org_id)
+    except repo.Forbidden:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该组织")
+    depts = repo.list_departments(org_id)
+    return {"count": len(depts), "departments": depts}
+
+
+@app.post("/v1/orgs/{org_id}/departments")
+async def org_create_department(org_id: str, body: DeptCreateIn,
+                                user: Dict = Depends(auth.current_user)):
+    """新建部门（可选父部门）。仅组织 owner/admin 可操作。"""
+    try:
+        _require_org_admin(org_id, user["id"])
+        dept = repo.create_department(org_id, body.name, body.parent_id)
+    except repo.Forbidden:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅 owner/admin 可管理部门")
+    except repo.NotFound as e:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(e))
+    except ValueError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+    repo.add_audit(user["id"], "dept_create", target=dept["id"],
+                   detail=f"org={org_id}, name={dept['name']}, parent={dept.get('parent_id')}")
+    return {"department": dept}
+
+
+@app.patch("/v1/orgs/{org_id}/departments/{dept_id}")
+async def org_update_department(org_id: str, dept_id: str, body: DeptUpdateIn,
+                                user: Dict = Depends(auth.current_user)):
+    """改名 / 移动部门（移动会改写整棵子树的物化路径）。仅 owner/admin。"""
+    raw = body.model_dump(exclude_unset=True)
+    if not raw:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "没有可更新的字段")
+    try:
+        _require_org_admin(org_id, user["id"])
+        dept = repo.update_department(
+            org_id, dept_id,
+            name=raw.get("name") if "name" in raw else None,
+            parent_id=(raw["parent_id"] if "parent_id" in raw else "__unset__"),
+        )
+    except repo.Forbidden:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅 owner/admin 可管理部门")
+    except repo.NotFound as e:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(e))
+    except ValueError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+    detail = "; ".join(f"{k}={raw[k]}" for k in raw)
+    repo.add_audit(user["id"], "dept_update", target=dept_id,
+                   detail=f"org={org_id}; {detail}")
+    return {"department": dept}
+
+
+@app.delete("/v1/orgs/{org_id}/departments/{dept_id}")
+async def org_delete_department(org_id: str, dept_id: str,
+                                user: Dict = Depends(auth.current_user)):
+    """删除部门：要求无子部门且无成员（避免把用户挂到不存在的部门）。"""
+    try:
+        _require_org_admin(org_id, user["id"])
+        repo.delete_department(org_id, dept_id)
+    except repo.Forbidden:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅 owner/admin 可管理部门")
+    except repo.NotFound as e:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(e))
+    except ValueError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+    repo.add_audit(user["id"], "dept_delete", target=dept_id, detail=f"org={org_id}")
+    return {"status": "deleted", "dept_id": dept_id}
+
+
+@app.post("/v1/orgs/{org_id}/departments/{dept_id}/members")
+async def org_assign_department(org_id: str, dept_id: str, body: DeptAssignIn,
+                                user: Dict = Depends(auth.current_user)):
+    """把组织成员分配到部门（写 users.dept_id，ABAC 部门判定立即生效）。"""
+    try:
+        _require_org_admin(org_id, user["id"])
+        u = repo.assign_user_department(org_id, dept_id, body.user_id)
+    except repo.Forbidden as e:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(e))
+    except repo.NotFound as e:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(e))
+    except ValueError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+    repo.add_audit(user["id"], "dept_assign_member", target=dept_id,
+                   detail=f"org={org_id}, member={body.user_id}")
+    return {"status": "assigned", "dept_id": dept_id, "user_id": body.user_id,
+            "user": _public_user(u)}
+
+
+@app.delete("/v1/orgs/{org_id}/departments/{dept_id}/members/{member_id}")
+async def org_remove_department_member(org_id: str, dept_id: str, member_id: str,
+                                       user: Dict = Depends(auth.current_user)):
+    """把成员从本部门移除（只清 dept_id，不退出组织）。"""
+    try:
+        _require_org_admin(org_id, user["id"])
+        u = repo.remove_user_department(org_id, dept_id, member_id)
+    except repo.Forbidden as e:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(e))
+    except repo.NotFound as e:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(e))
+    except ValueError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+    repo.add_audit(user["id"], "dept_remove_member", target=dept_id,
+                   detail=f"org={org_id}, member={member_id}")
+    return {"status": "removed", "dept_id": dept_id, "user_id": member_id,
+            "user": _public_user(u)}
+
+
 def _require_org_admin(org_id: str, user_id: str) -> None:
     """确认 user 在 org 里是 owner 或 admin；否则 Forbidden。"""
     role = repo.get_membership(org_id, user_id)

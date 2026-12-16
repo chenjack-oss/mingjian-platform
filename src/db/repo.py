@@ -17,8 +17,8 @@ from typing import Any, Dict, List, Optional
 import sqlalchemy as sa
 
 from src.db import engine as db
-from src.db.engine import (audit, entities, feedback, files, memories,
-                           memory_entities, memory_extracts, messages,
+from src.db.engine import (audit, departments, entities, feedback, files,
+                           memories, memory_entities, memory_extracts, messages,
                            org_members, orgs, sessions, tasks, usage, users)
 from src.identity import keys
 from src.config import settings
@@ -1069,6 +1069,7 @@ def delete_org(user_id: str, org_id: str) -> None:
     db.execute(memories.delete()
                .where(memories.c.scope == "org")
                .where(memories.c.owner_id == org_id))
+    db.execute(departments.delete().where(departments.c.org_id == org_id))
     db.execute(org_members.delete().where(org_members.c.org_id == org_id))
     db.execute(orgs.delete().where(orgs.c.id == org_id))
 
@@ -1119,6 +1120,159 @@ def remove_member(org_id: str, user_id: str) -> None:
         raise Forbidden("不能移除组织 owner（如需解散请删除组织）")
     db.execute(org_members.delete().where(
         (org_members.c.org_id == org_id) & (org_members.c.user_id == user_id)))
+
+
+# ---------------------------------------------------------------------------
+# 部门树（departments）：org_id 归属 + parent_id + path 物化路径
+#
+# 为什么用物化路径（/d_a/d_b/d_c/）而不是递归查询：
+#   判定「子树」只需前缀比较（path LIKE '/d_a/%'），一次查询搞定；
+#   移动部门时重写子树 path 前缀即可，SQLite/Postgres 通用，不依赖 CTE。
+# 权限：读写=组织成员；写=组织 owner/admin；删除要求无子部门且无成员。
+# ---------------------------------------------------------------------------
+def _dept_in_org(org_id: str, dept_id: str) -> Optional[Dict[str, Any]]:
+    return db.fetch_one(departments.select().where(
+        (departments.c.org_id == org_id) & (departments.c.id == dept_id)))
+
+
+def list_departments(org_id: str) -> List[Dict[str, Any]]:
+    """组织下全部部门（按 path 排序，天然是树的先序），附带每个部门的成员数。"""
+    rows = db.fetch_all(departments.select()
+                        .where(departments.c.org_id == org_id)
+                        .order_by(departments.c.path))
+    out = [dict(r) for r in rows]
+    if not out:
+        return out
+    counts = db.fetch_all(
+        sa.select(users.c.dept_id, sa.func.count(users.c.id).label("n"))
+        .where(users.c.dept_id.is_not(None))
+        .group_by(users.c.dept_id))
+    cmap = {r["dept_id"]: int(r["n"] or 0) for r in counts}
+    for d in out:
+        d["member_count"] = cmap.get(d["id"], 0)
+    return out
+
+
+def get_department(org_id: str, dept_id: str) -> Optional[Dict[str, Any]]:
+    row = _dept_in_org(org_id, dept_id)
+    if row is None:
+        return None
+    d = dict(row)
+    d["member_count"] = len(db.fetch_all(
+        users.select().where(users.c.dept_id == dept_id)))
+    return d
+
+
+def _clean_dept_name(name: Any) -> str:
+    name = str(name or "").strip()
+    if not name:
+        raise ValueError("部门名称不能为空")
+    if len(name) > 128:
+        raise ValueError("部门名称不超过 128 字")
+    return name
+
+
+def create_department(org_id: str, name: str, parent_id: Optional[str] = None) -> Dict[str, Any]:
+    name = _clean_dept_name(name)
+    base_path = "/"
+    parent_id = (str(parent_id).strip() or None) if parent_id else None
+    if parent_id:
+        parent = _dept_in_org(org_id, parent_id)
+        if parent is None:
+            raise NotFound(f"父部门不存在: {parent_id}")
+        base_path = parent["path"]
+    did = keys.new_id("dept")
+    db.execute(departments.insert().values(
+        id=did, org_id=org_id, parent_id=parent_id, name=name,
+        path=f"{base_path}{did}/"))
+    return get_department(org_id, did)
+
+
+def update_department(org_id: str, dept_id: str,
+                      name: Optional[str] = None,
+                      parent_id: Any = "__unset__") -> Dict[str, Any]:
+    """改名 / 移动部门。移动时重写自身与所有子孙的物化路径。
+
+    parent_id 语义：传 "__unset__"（默认）=不改；传 None/""=移到顶级；否则=新父部门。
+    """
+    cur = _dept_in_org(org_id, dept_id)
+    if cur is None:
+        raise NotFound(f"部门不存在: {dept_id}")
+    vals: Dict[str, Any] = {}
+    if name is not None:
+        vals["name"] = _clean_dept_name(name)
+    if parent_id != "__unset__":
+        new_parent = (str(parent_id).strip() or None) if parent_id else None
+        if new_parent == dept_id:
+            raise ValueError("不能把部门挂到自己下面")
+        if new_parent is None:
+            new_parent_path = "/"
+        else:
+            parent = _dept_in_org(org_id, new_parent)
+            if parent is None:
+                raise NotFound(f"父部门不存在: {new_parent}")
+            if parent["path"].startswith(cur["path"]):
+                raise ValueError("不能把部门移动到自己的子部门下")
+            new_parent_path = parent["path"]
+        new_path = f"{new_parent_path}{dept_id}/"
+        old_path = cur["path"]
+        if new_path != old_path:
+            vals["parent_id"] = new_parent
+            vals["path"] = new_path
+            # 先重写子树（不含自身，自身在下面一起更新），避免前缀失配
+            descendants = db.fetch_all(departments.select().where(
+                (departments.c.org_id == org_id)
+                & (departments.c.id != dept_id)
+                & departments.c.path.startswith(old_path, autoescape=True)))
+            for d in descendants:
+                db.execute(departments.update().where(departments.c.id == d["id"]).values(
+                    path=new_path + d["path"][len(old_path):]))
+    if vals:
+        db.execute(departments.update()
+                   .where((departments.c.org_id == org_id) & (departments.c.id == dept_id))
+                   .values(**vals))
+    return get_department(org_id, dept_id)
+
+
+def delete_department(org_id: str, dept_id: str) -> None:
+    cur = _dept_in_org(org_id, dept_id)
+    if cur is None:
+        raise NotFound(f"部门不存在: {dept_id}")
+    kids = db.fetch_all(departments.select().where(
+        (departments.c.org_id == org_id) & (departments.c.parent_id == dept_id)))
+    if kids:
+        raise ValueError("该部门下还有子部门，请先删除子部门")
+    members = db.fetch_all(users.select().where(users.c.dept_id == dept_id))
+    if members:
+        raise ValueError(f"仍有 {len(members)} 名用户属于该部门，请先调整用户部门")
+    db.execute(departments.delete().where(
+        (departments.c.org_id == org_id) & (departments.c.id == dept_id)))
+
+
+def assign_user_department(org_id: str, dept_id: str, user_id: str) -> Dict[str, Any]:
+    """把组织成员分配到某部门（写 users.dept_id，ABAC 的部门判定直接生效）。"""
+    dept = _dept_in_org(org_id, dept_id)
+    if dept is None:
+        raise NotFound(f"部门不存在: {dept_id}")
+    if get_membership(org_id, user_id) is None:
+        raise Forbidden("该用户不是组织成员，不能分配部门")
+    if get_user_by_id(user_id) is None:
+        raise NotFound(f"用户不存在: {user_id}")
+    db.execute(users.update().where(users.c.id == user_id).values(dept_id=dept_id))
+    return get_user_by_id(user_id)
+
+
+def remove_user_department(org_id: str, dept_id: str, user_id: str) -> Dict[str, Any]:
+    dept = _dept_in_org(org_id, dept_id)
+    if dept is None:
+        raise NotFound(f"部门不存在: {dept_id}")
+    user = get_user_by_id(user_id)
+    if user is None:
+        raise NotFound(f"用户不存在: {user_id}")
+    if user.get("dept_id") != dept_id:
+        raise ValueError("该用户不属于此部门")
+    db.execute(users.update().where(users.c.id == user_id).values(dept_id=None))
+    return get_user_by_id(user_id)
 
 
 def org_member_ids(org_id: str) -> List[str]:
