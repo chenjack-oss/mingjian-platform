@@ -26,6 +26,12 @@ _thread_id_ctx: ContextVar[Optional[str]] = ContextVar("mj_thread_id", default=N
 _effort_ctx: ContextVar[Optional[str]] = ContextVar("mj_effort", default=None)
 # 模型选择（请求级，对应 model_catalog 的 id）；空 = 按档位走系统默认
 _model_ctx: ContextVar[Optional[str]] = ContextVar("mj_model", default=None)
+# 租户上下文（请求级）：通过 X-Org-Id 显式声明且校验过组织成员关系的组织 id。
+# 为什么放在 ContextVar：usage 记账散落在 service/stream 多处（且发生在内层
+# context.bind 的 reset 之后），如果靠参数层层传递要改十几处签名；这里由请求
+# 入口的依赖绑定一次，repo.add_usage 在写入时读取它，把消耗归属到租户账本。
+# 空串 = 个人工作区（不归属任何组织，只计个人配额）。
+_org_id_ctx: ContextVar[Optional[str]] = ContextVar("mj_org_id", default=None)
 
 _Saved = Tuple[ContextVar, object]
 
@@ -46,7 +52,7 @@ class RequestContext:
     """
 
     def __init__(self, user_id: str = "", session_id: str = "", thread_id: str = "",
-                 effort: str = "", model: str = ""):
+                 effort: str = "", model: str = "", org_id: str = ""):
         self._saved: List[_Saved] = []
         if user_id:
             self._saved.append((_user_id_ctx, _user_id_ctx.set(user_id)))
@@ -58,6 +64,8 @@ class RequestContext:
             self._saved.append((_effort_ctx, _effort_ctx.set(effort)))
         if model and model != "auto":
             self._saved.append((_model_ctx, _model_ctx.set(model)))
+        if org_id:
+            self._saved.append((_org_id_ctx, _org_id_ctx.set(org_id)))
 
     def reset(self) -> None:
         for var, token in reversed(self._saved):
@@ -75,8 +83,8 @@ class RequestContext:
 
 
 def bind(user_id: str = "", session_id: str = "", thread_id: str = "",
-         effort: str = "", model: str = "") -> RequestContext:
-    return RequestContext(user_id, session_id, thread_id, effort, model)
+         effort: str = "", model: str = "", org_id: str = "") -> RequestContext:
+    return RequestContext(user_id, session_id, thread_id, effort, model, org_id)
 
 
 def get_user_id() -> str:
@@ -99,6 +107,11 @@ def get_effort() -> str:
 def get_model() -> str:
     """当前请求选择的模型 id（空串 = 走系统默认按档位选择）。"""
     return _model_ctx.get() or ""
+
+
+def get_org_id() -> str:
+    """当前请求的租户（组织）id；空串 = 个人工作区（不归属任何租户）。"""
+    return _org_id_ctx.get() or ""
 
 
 def budget_key() -> str:

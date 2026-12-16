@@ -576,6 +576,15 @@
           <div id="orgMsg2" class="admmuted" style="margin-top:8px"></div>
           <h3 style="margin-top:14px">组织 Token 用量（近 30 天）</h3>
           <div id="orgUsage" class="admwrap"><p class="admmuted">加载中…</p></div>
+          <h3 style="margin-top:14px">租户配额（每日共享池）<span class="admmuted" id="orgQuotaHint"></span></h3>
+          <p>成员带请求头 <code>X-Org-Id: 组织ID</code> 的调用同时消耗「个人配额」与「本共享池」；个人工作区（不带该头）不计入。留空 = 继承平台默认，0 = 不限制（UTC 0 点重置）。仅 owner / admin 可修改。</p>
+          <div class="admform">
+            <input id="orgQuotaMsg" type="number" min="0" placeholder="每日消息上限（留空=平台默认）" autocomplete="off">
+            <input id="orgQuotaSearch" type="number" min="0" placeholder="每日检索上限（留空=平台默认）" autocomplete="off">
+            <button class="admbtn primary" id="orgQuotaSave" type="button">保存配额</button>
+          </div>
+          <div id="orgQuotaMsgBox" class="admmuted" style="margin-top:6px"></div>
+          <div id="orgQuotaInfo" class="admwrap" style="margin-top:8px"><p class="admmuted">加载中…</p></div>
         </div>
       </div>
     </section>
@@ -715,6 +724,8 @@
                 <option value="active">启用</option>
                 <option value="disabled">停用</option>
               </select>
+              <input id="admEditQMsg" type="number" min="0" placeholder="每日消息配额（留空=默认，0=不限）" autocomplete="off">
+              <input id="admEditQSearch" type="number" min="0" placeholder="每日检索配额（留空=默认，0=不限）" autocomplete="off">
               <button class="admbtn primary" id="admSave" type="button">保存</button>
               <button class="admbtn" id="admCancel" type="button">取消</button>
             </div>
@@ -2191,9 +2202,17 @@ async function renderStats(){
     }catch(e){ /* cost 拿不到不影响主视图 */ }
   }
 
-  const q = d.quota||{};
-  $('quotaInfo').textContent = '每日检索 '+(q.searches_per_day||'-')+' 次 · 每日消息 '
-    +(q.messages_per_day||'-')+' 条（P1 只记帐，硬限流随控制层落地）';
+  const q = d.quota||{}; const qu = q.user||{}; const qt = q.today||{};
+  const fmtQ = (b, used) => {
+    if(!b) return '-';
+    if(b.unlimited) return '今日已用 ' + used + ' / 不限制';
+    return '今日已用 ' + used + ' / 上限 ' + b.limit + '（' + (b.source === 'user' ? '按用户覆盖' : '平台默认') + '，剩余 ' + b.remaining + '）';
+  };
+  if($('quotaInfo')){
+    $('quotaInfo').innerHTML = '消息：' + esc(fmtQ(qu.messages, qt.messages || 0))
+      + '<br>检索：' + esc(fmtQ(qu.searches, qt.searches || 0))
+      + '<br><span class="admmuted">每日配额硬限流已生效（UTC 0 点重置）；请求带 X-Org-Id 时另受组织共享池约束</span>';
+  }
 }
 
 function renderSkills(){
@@ -2255,7 +2274,7 @@ const AUDIT_LABEL = {
   memory_delete:'删除记忆',
   org_create:'创建组织', org_delete:'删除组织',
   org_add_member:'添加组织成员', org_update_member:'修改成员角色',
-  org_remove_member:'移除组织成员',
+  org_remove_member:'移除组织成员', org_quota_update:'修改组织配额',
   dept_create:'新建部门', dept_update:'修改部门', dept_delete:'删除部门',
   dept_assign_member:'成员分配部门', dept_remove_member:'成员移出部门',
 };
@@ -2633,6 +2652,76 @@ async function orgLoadDetail(){
     }
   }catch(e){ ub.innerHTML = '<p class="admmuted">用量加载失败：'+esc(String(e))+'</p>'; }
   await orgLoadDepts();
+  await orgLoadQuota();
+}
+async function orgLoadQuota(){
+  const box = $('orgQuotaInfo'); if(!box || !curOrgId) return;
+  box.innerHTML = '<p class="admmuted">加载配额…</p>';
+  try{
+    const r = await api('/v1/orgs/' + encodeURIComponent(curOrgId) + '/quota');
+    if(!r.ok){ box.innerHTML = '<p class="admmuted">配额加载失败（HTTP '+r.status+'）</p>'; return; }
+    const d = await r.json();
+    const eff = d.effective || {}, cfg = d.configured || {}, today = d.today || {};
+    const canEdit = !!d.can_edit;
+    const inpM = $('orgQuotaMsg'), inpS = $('orgQuotaSearch'), btn = $('orgQuotaSave');
+    if(inpM){
+      inpM.value = (cfg.messages_per_day == null ? '' : String(cfg.messages_per_day));
+      inpM.disabled = !canEdit;
+      inpM.placeholder = '每日消息上限（留空=平台默认 ' + ((eff.messages && eff.messages.default_limit != null) ? eff.messages.default_limit : '-') + '）';
+    }
+    if(inpS){
+      inpS.value = (cfg.searches_per_day == null ? '' : String(cfg.searches_per_day));
+      inpS.disabled = !canEdit;
+      inpS.placeholder = '每日检索上限（留空=平台默认 ' + ((eff.searches && eff.searches.default_limit != null) ? eff.searches.default_limit : '-') + '）';
+    }
+    if(btn) btn.disabled = !canEdit;
+    if($('orgQuotaHint')) $('orgQuotaHint').textContent = canEdit ? '（可编辑）' : '（只读：仅 owner/admin 可改）';
+    const fmtQ = (b, used) => {
+      if(!b) return '-';
+      if(b.unlimited) return '今日已用 ' + used + ' / 不限制';
+      const src = (b.source === 'org') ? '租户自定义' : '平台默认';
+      return '今日已用 ' + used + ' / 上限 ' + b.limit + '（剩余 ' + b.remaining + '，' + src + '）';
+    };
+    let html = '<p class="admmuted">消息：' + esc(fmtQ(eff.messages, today.messages || 0))
+      + ' · 检索：' + esc(fmtQ(eff.searches, today.searches || 0)) + '</p>';
+    const rows = d.members_today || [];
+    if(rows.length){
+      html += '<table class="admtable"><thead><tr><th>成员</th><th>用户 ID</th><th>今日消息</th><th>今日检索</th></tr></thead><tbody>'
+        + rows.map(x=>'<tr><td>'+esc(x.name || '-')+'</td><td><code>'+esc(x.user_id || '')+'</code></td>'
+          + '<td>'+esc(String(x.messages || 0))+'</td><td>'+esc(String(x.searches || 0))+'</td></tr>').join('')
+        + '</tbody></table>';
+    }else{
+      html += '<p class="admmuted">今日还没有租户上下文消耗（成员带 X-Org-Id 的请求才计入本池）。</p>';
+    }
+    box.innerHTML = html;
+  }catch(e){ box.innerHTML = '<p class="admmuted">配额加载失败：'+esc(String(e))+'</p>'; }
+}
+async function orgSaveQuota(){
+  if(!curOrgId) return;
+  const numOrNull = id => { const el = $(id); if(!el) return null; const v = (el.value || '').trim(); return v === '' ? null : Number(v); };
+  const payload = {quota_messages_per_day: numOrNull('orgQuotaMsg'),
+                   quota_searches_per_day: numOrNull('orgQuotaSearch')};
+  for(const k of Object.keys(payload)){
+    const v = payload[k];
+    if(v !== null && (!Number.isInteger(v) || v < 0)){
+      $('orgQuotaMsgBox').innerHTML = '<span style="color:var(--warn)">配额必须是非负整数（0=不限制，留空=继承平台默认）</span>';
+      return;
+    }
+  }
+  const btn = $('orgQuotaSave'); if(btn) btn.disabled = true;
+  try{
+    const r = await api('/v1/orgs/' + encodeURIComponent(curOrgId) + '/quota',
+                        {method:'PATCH', body: JSON.stringify(payload)});
+    if(r.ok){
+      $('orgQuotaMsgBox').textContent = '已保存租户配额（立即生效，用量按 UTC 0 点重置）';
+      await orgLoadQuota();
+    }else{
+      let msg = 'HTTP ' + r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
+      $('orgQuotaMsgBox').innerHTML = '<span style="color:var(--warn)">保存失败：'+esc(msg)+'</span>';
+    }
+  }catch(e){
+    $('orgQuotaMsgBox').innerHTML = '<span style="color:var(--warn)">保存失败：'+esc(String(e))+'</span>';
+  }finally{ if(btn && !$('orgQuotaMsg').disabled) btn.disabled = false; }
 }
 let orgDeptsCache = [];
 function deptDepth(d){ return Math.max(0, String(d.path || '').split('/').filter(Boolean).length - 1); }
@@ -2907,6 +2996,8 @@ function admEditUser(uid){
   $('admEditDept').value = u.dept_id || '';
   $('admEditClear').value = String(u.secret_clearance == null ? 1 : u.secret_clearance);
   $('admEditStatus').value = u.status || 'active';
+  if($('admEditQMsg')) $('admEditQMsg').value = (u.quota_messages_per_day == null ? '' : String(u.quota_messages_per_day));
+  if($('admEditQSearch')) $('admEditQSearch').value = (u.quota_searches_per_day == null ? '' : String(u.quota_searches_per_day));
   box.style.display = '';
   $('admEditName').focus();
 }
@@ -2932,6 +3023,16 @@ async function admSaveUser(){
     secret_clearance: parseInt($('admEditClear').value, 10),
     status: $('admEditStatus').value,
   };
+  const qField = id => { const el = $(id); if(!el) return null; const v = (el.value || '').trim(); return v === '' ? null : Number(v); };
+  payload.quota_messages_per_day = qField('admEditQMsg');
+  payload.quota_searches_per_day = qField('admEditQSearch');
+  for(const k of ['quota_messages_per_day', 'quota_searches_per_day']){
+    const v = payload[k];
+    if(v !== null && (!Number.isInteger(v) || v < 0)){
+      $('admMsg').textContent = '每日配额必须是非负整数（0=不限制，留空=继承平台默认）';
+      return;
+    }
+  }
   if(!payload.name){ $('admEditName').focus(); $('admMsg').textContent = '姓名不能为空'; return; }
   const btn = $('admSave'); btn.disabled = true;
   try{
@@ -3068,6 +3169,7 @@ if($('auditAll')) $('auditAll').onchange = ()=>{ if(curView === 'audit') renderA
 // 组织与协作
 if($('orgCreate')) $('orgCreate').onclick = orgCreate;
 if($('orgAddMember')) $('orgAddMember').onclick = orgAddMember;
+if($('orgQuotaSave')) $('orgQuotaSave').onclick = orgSaveQuota;
 if($('orgDeptCreate')) $('orgDeptCreate').onclick = orgCreateDept;
 if($('orgAssignBtn')) $('orgAssignBtn').onclick = orgAssignDept;
 if($('orgDeptName')) $('orgDeptName').addEventListener('keydown', e=>{ if(e.key==='Enter') $('orgDeptCreate').click(); });

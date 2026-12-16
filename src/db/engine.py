@@ -40,6 +40,10 @@ users = sa.Table(
     sa.Column("dept_id", sa.String(64), nullable=True),
     sa.Column("secret_clearance", sa.Integer, nullable=False, default=1),
     sa.Column("status", sa.String(32), nullable=False, default="active"),
+    # 租户配额 P7（2026-12-17）：个人每日配额覆盖（NULL=继承平台默认，0=不限制，>0=上限）
+    # 与 orgs 的同名列同语义：只在「用户档」这一层覆盖，租户共享池是另一层。
+    sa.Column("quota_messages_per_day", sa.Integer, nullable=True),
+    sa.Column("quota_searches_per_day", sa.Integer, nullable=True),
     sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
     # API Key 过期时间（NULL = 永久有效）。2026-10-14 补：之前 key 长期有效，
     # 泄露后攻击者永久可用，生产不可接受。
@@ -109,6 +113,13 @@ usage = sa.Table(
     # P-4：成本核算用。token 记账时记下模型名，成本换算才能按模型区分单价。
     # 非 token 记账（message/search 等）留空。
     sa.Column("model", sa.String(64), nullable=True),
+    # 租户配额 P7（2026-12-17）：这笔消耗归属哪个租户（组织）。
+    # NULL = 个人工作区消耗（只计个人配额，不进任何组织共享池）。
+    # 为什么在写入时记 org_id，而不是查询时按「当前组织成员」反推：
+    #   ① 成员进出组织会改写历史归属（今天用爆的成员被移出组织，组织用量就凭空少了）；
+    #   ② 同一人同时在多个组织，反推无法区分这笔调用是在哪个租户上下文里花的。
+    #   写入时定性 = 账本不可篡改，租户池的消耗口径才有唯一解。
+    sa.Column("org_id", sa.String(64), nullable=True),
     sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
 )
 
@@ -130,6 +141,10 @@ tasks = sa.Table(
     # pending / running / success / failure / revoked / stalled
     sa.Column("tier", sa.String(32), nullable=False, default=""),
     sa.Column("model", sa.String(64), nullable=True),   # 任务选择的模型 id（空=按档位默认）
+    # 租户配额 P7：任务派发时所在的租户（组织）。异步任务跨进程/跨线程执行，
+    # ContextVar 不会跟着 Celery 消息走，必须把租户落在任务行上，worker 取出来重新绑定，
+    # 否则 research 等长任务的消耗会漏出租户共享池。
+    sa.Column("org_id", sa.String(64), nullable=True),
     sa.Column("query", sa.Text, nullable=False, default=""),
     # 幂等键 = sha256(user|session|tier|归一化提问)。
     # 用户狂点按钮、前端断线重连都会重复提交，靠它把重复请求收敛到同一个任务。
@@ -241,6 +256,12 @@ orgs = sa.Table(
     sa.Column("id", sa.String(64), primary_key=True),             # o_xxxx
     sa.Column("name", sa.String(128), nullable=False),
     sa.Column("owner_id", sa.String(64), sa.ForeignKey("users.id"), nullable=False, index=True),
+    # 租户配额 P7（2026-12-17）：组织级每日共享池上限。
+    # NULL = 继承平台默认（settings.org_quota_*_per_day）；0 = 不限制；>0 = 上限。
+    # 与「个人每日配额」是两层独立限制（都命中才算超）：成员在租户上下文里的
+    # 每次调用同时消耗「自己的个人额度」和「组织的共享池」。
+    sa.Column("quota_messages_per_day", sa.Integer, nullable=True),
+    sa.Column("quota_searches_per_day", sa.Integer, nullable=True),
     sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
 )
 
@@ -384,11 +405,21 @@ def _migrate_add_column_if_missing() -> None:
             # 企业权限 P1（2026-11-29）：所属部门 + 密级上限
             "dept_id": "VARCHAR(64)",
             "secret_clearance": "INTEGER NOT NULL DEFAULT 1",
+            # 租户配额 P7（2026-12-17）：个人每日配额覆盖（NULL=继承平台默认）
+            "quota_messages_per_day": "INTEGER",
+            "quota_searches_per_day": "INTEGER",
+        },
+        "orgs": {
+            # 租户配额 P7：组织级每日共享池上限（NULL=继承平台默认；0=不限制）
+            "quota_messages_per_day": "INTEGER",
+            "quota_searches_per_day": "INTEGER",
         },
         "tasks": {
             # P-3 断点续跑预留字段（10 月版本新增，旧库升级必须补上，否则 resume 失效）
             "checkpoint_id": "VARCHAR(64)",
             "interrupt_payload": "JSON",
+            # 租户配额 P7：任务所属租户（异步任务跨进程执行时重启租户上下文用）
+            "org_id": "VARCHAR(64)",
             # 模型选择（2026-12-16）：异步任务也需要记住用户选的模型，重试时不能丢
             "model": "VARCHAR(64)",
             # 任务级埋点（2026-10-22 补）。token_* 与 phase_timings 为 nullable，
@@ -407,6 +438,8 @@ def _migrate_add_column_if_missing() -> None:
             # 🔴 2026-12-11 修复：代码给 usage 加了 model 列，但本迁移映射漏了这张表 →
             #    旧库升级后 INSERT 报 "table usage has no column named model"（接口 500）。
             "model": "VARCHAR(64)",
+            # 租户配额 P7：消耗归属租户（组织）；NULL = 个人工作区消耗
+            "org_id": "VARCHAR(64)",
         },
         "memories": {
             # 记忆向量化（2026-11-03 补）：dense 向量（JSON）+ sparse 词项权重 + 事件发生时间 + reflection 标记

@@ -136,9 +136,15 @@ class Settings:
     # 单条历史消息截断长度，防止长报告把上下文撑爆
     context_msg_chars: int = 1200
 
-    # ---------- 配额（按 user 维度，P1 先记帐，P2 再做硬限流）----------
+    # ---------- 配额（两层：个人每日 + 租户/组织每日共享池，0 = 不限制）----------
+    # 第一层「个人配额」：按 user_id 统计当日 usage；可按用户在管理后台覆盖（users.quota_*）。
     quota_searches_per_day: int = 50
     quota_messages_per_day: int = 200
+    # 第二层「租户配额」：按组织共享池统计（usage.org_id = 组织，且只统计租户上下文
+    # X-Org-Id 下的消耗）；可按组织由 owner/admin 覆盖（orgs.quota_*）。
+    # 默认值按「10 人组织 ≈ 10 × 个人默认」定，避免默认就给团队设成瓶颈。
+    org_quota_searches_per_day: int = 500
+    org_quota_messages_per_day: int = 2000
 
     # ---------- 成本核算（P-4）----------
     # 模型单价：每 100 万 token 的价格（元）。留空 = 不做金额换算，只报 token 数。
@@ -342,6 +348,8 @@ class Settings:
             context_msg_chars=_env_int("MJ_CONTEXT_MSG_CHARS", 1200),
             quota_searches_per_day=_env_int("MJ_QUOTA_SEARCHES_PER_DAY", 50),
             quota_messages_per_day=_env_int("MJ_QUOTA_MESSAGES_PER_DAY", 200),
+            org_quota_searches_per_day=_env_int("MJ_ORG_QUOTA_SEARCHES_PER_DAY", 500),
+            org_quota_messages_per_day=_env_int("MJ_ORG_QUOTA_MESSAGES_PER_DAY", 2000),
             llm_price_input_per_million=float(_env("MJ_LLM_PRICE_INPUT_PER_MILLION", "4.5")),
             llm_price_output_per_million=float(_env("MJ_LLM_PRICE_OUTPUT_PER_MILLION", "13.5")),
             storage_root=_env("MJ_STORAGE_ROOT", "./.data/files"),

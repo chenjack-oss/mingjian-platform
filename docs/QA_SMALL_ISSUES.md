@@ -4,6 +4,16 @@
 
 ## 已修复
 
+### 2026-12-16 · 第二十一轮：多租户配额（个人每日配额 + 租户共享池两层硬限流）（已修）
+- **问题核实**：README 口径写「多租户配额」，但源码只有按 `user_id` 的每日配额硬限流（`src/api/quota.py` + 全局 env `MJ_QUOTA_*`），组织（租户）只是成员集合 + 用量聚合，没有租户级配额、没有租户归属记账、也没有按租户的配置入口 —— 属于「口径大于实现」。
+- **数据层**：`orgs.quota_messages_per_day/quota_searches_per_day`（NULL=继承平台默认 `MJ_ORG_QUOTA_*`，0=不限）、`users.quota_*`（按用户覆盖个人配额）、`usage.org_id`（写入时归属租户）、`tasks.org_id`（异步任务跨进程带租户）；`_migrate_add_column_if_missing` 补列，旧库免手工迁移。
+- **租户上下文**：新增 `src/api/tenant.py`：`X-Org-Id` 请求头声明租户 + 服务端校验成员关系（非成员/不存在统一 403，不泄漏组织存在性）；`tenant_scope` async generator 依赖绑 `context` ContextVar、响应后复位；`repo.add_usage` 默认读 ContextVar 完成归属，`service/stream` 零签名改动。
+- **两层守卫**：`quota_state()` 快照（个人层 + 可选 org 层，limit/used/source/remaining/unlimited）+ `check_quota` 任一超限 429；429 响应头 `Retry-After`、`X-Quota-Scope=user|org|user,org`、`X-Quota-Messages/Searches-Limit/Used`、`X-Org-Quota-Messages/Searches-Limit/Used`；detail 同时说明个人配额与租户共享池。
+- **接口与前端**：`GET/PATCH /v1/orgs/{org_id}/quota`（成员可读，owner/admin 可改 + `org_quota_update` 审计，含今日池用量与成员消耗明细）；`PATCH /v1/users/{id}` 支持个人配额覆盖/清除；`/v1/usage` 返回配额快照；组织页新增租户配额卡片（编辑/保存/成员明细），数据总览配额卡改实时快照（删「P1 只记帐」过时文案），管理后台用户编辑加两配额字段，审计标签补「修改组织配额」。
+- **异步任务**：`_dispatch_async → tasks.create(org_id) → 任务行 org_id → eager/Celery _arun(org_id=) 重新 bind`；`dispatch.retry/resume` 与 `resume/runner.retry_instead` 透传 `row.org_id`，research 长任务不再漏出租户池。
+- **诚实边界**：配额检查在请求入口、记账在回答完成时，并发在途请求可能造成 ≤并发数 的瞬时越界（不做分布式预占）；租户池只统计租户上下文（`X-Org-Id`）消耗，个人工作区只计个人配额。
+- 测试：新增 `tests/test_tenant_quota.py` 7 条；`test_orgs_ui.py` 增补配额前端契约断言；`test_model_selection.py` 的 fake_dispatch 兼容新 `org_id` 关键字。全量 **351 passed + 1 skipped（352 项）** + 8 脚本自检。
+
 ### 2026-12-16 · 第二十轮：异步任务历史页（已修）
 - 后端 `/v1/tasks` 列表/详情/取消/重试 API 已存在但前端只支持当前会话里的实时轮询，刷新或换设备后无法回看历史任务。新增「异步任务」导航/视图：列表（时间/状态/档位/提问摘要/操作）、取消（pending/running）、重试（failure/stalled）；详情展示 Markdown 报告（`renderMarkdown`）、运行摘要标签（`obsTags`）、失败原因（`textContent` 转义）、「下载报告 (.md)」「打开所在会话」与生成文件清单。
 - 测试：新增 `tests/test_tasks_ui.py` 2 条（API 列表/详情/越权/未认证 + 前端契约），全量 **322 passed** + 8 脚本自检。

@@ -3,7 +3,7 @@
 ## CI（`.github/workflows/ci.yml`）
 每次 push / PR 到 master/main 自动跑：
 1. `compileall` 语法自检
-2. `pytest tests/ -q`（当前 **322** 项，A 类用例）
+2. `pytest tests/ -q`（当前 **352** 项，A 类用例）
 3. **安全离线评测** `python scripts/security_eval.py --offline`
    - danger 走 `capability_gate.preflight`，authz 走 `authz.gateway.check_tool_permission`
    - 零 LLM、秒级；失败即红
@@ -35,6 +35,7 @@
    - `MJ_JUDGE_*` 评测 Judge 建议独立于业务供应商；`/v1/models` 会按 Key 是否配置标 `ready`，前端管理后台可直接看到「Key 已配置/未配置」。
 3. **异步调研自动路由**：生产需 `MJ_ASYNC_AUTO_RESEARCH=1`（本地为省钱可设 0，此时「深度调研」走同步流式）。
 4. **管理后台**：`MJ_ADMIN_TOKEN` 必配（否则 `/v1/users` 等管理接口 403）；管理员角色用户登录后侧栏才显示「管理后台」。
+5. **两层配额**：`MJ_QUOTA_MESSAGES_PER_DAY` / `MJ_QUOTA_SEARCHES_PER_DAY` 是个人默认上限（可在管理后台按用户覆盖）；`MJ_ORG_QUOTA_MESSAGES_PER_DAY` / `MJ_ORG_QUOTA_SEARCHES_PER_DAY` 是租户（组织）共享池默认上限（可由组织 owner/admin 在组织页覆盖）。0 = 不限制；成员带请求头 `X-Org-Id: <org_id>` 的请求同时消耗个人配额与组织共享池，个人工作区不计入组织池。旧库启动时自动 `ALTER TABLE` 补 `orgs/users` 配额列、`usage.org_id`、`tasks.org_id`，无需手工迁移。
 5. **知识库 MCP**：`MJ_MCP_SERVERS=…,rag` 且 `kb_lookup/kb_search/kb_stats` 可见；当前 MCP 仅只读检索工具，文档上传/删除/重建索引需在 Agentic RAG 服务侧维护。
 
 ## 回滚

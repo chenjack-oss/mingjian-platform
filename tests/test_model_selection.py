@@ -337,8 +337,8 @@ def test_api_passes_model_through_to_async_dispatch(_api, monkeypatch):
     a, sid = _api
     seen = {}
 
-    async def fake_dispatch(user, session_id, content, tier, model=""):
-        seen.update(tier=tier, model=model, content=content)
+    async def fake_dispatch(user, session_id, content, tier, model="", **kwargs):
+        seen.update(tier=tier, model=model, content=content, **kwargs)
         from fastapi.responses import JSONResponse
         return JSONResponse(status_code=202, content={"async": True, "task": {"id": "t1"}})
 
