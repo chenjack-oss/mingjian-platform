@@ -32,33 +32,14 @@ from langchain_core.tools import StructuredTool
 
 from src.observe import metrics as _m
 from src.observe.logging_setup import get_logger
+from src.registry import tool_registry as _tools
 
 logger = get_logger(__name__)
 
 
-# 角色 → 允许的工具白名单。未列出的角色/工具一律拒绝（fail-closed）。
-# "*" 表示不限（管理员）。
-_BASE_TOOLS = {
-    "list_my_files", "read_uploaded_file", "write_document",
-    "internet_search", "memory_search", "memory_entities",
-    "kb_search", "kb_lookup", "kb_stats",
-    "list_tables", "get_table_schema", "execute_readonly_sql",
-}
-# 业务 MCP 工具（employee 的日常业务面）。query_employee 属人事数据，仅 HR/admin。
-_BUSINESS_TOOLS = {
-    "query_order", "query_stock", "query_customer", "query_invoice",
-    "query_shipment", "query_refund", "query_coupon", "query_warehouse",
-    "query_supplier", "query_price_history", "query_return", "query_review",
-    "query_contract", "low_stock", "create_ticket",
-}
-_EMPLOYEE_TOOLS = _BASE_TOOLS | _BUSINESS_TOOLS
-
-TOOL_ROLE_ALLOW: Dict[str, set] = {
-    "employee": set(_EMPLOYEE_TOOLS),
-    "manager": set(_EMPLOYEE_TOOLS | {"team_report"}),        # 看本团队报表
-    "hr": set(_EMPLOYEE_TOOLS | {"hr_query", "query_employee"}),  # 人事查询/员工信息
-    "admin": {"*"},
-}
+# 角色 → 允许的工具白名单：单一事实来源是 `src/registry/tools.json`（服务层/资产化 D-配置债）。
+# 这里只做派生（`TOOL_ROLE_ALLOW` 保留同名导出，旧导入/测试零改动）；未列出角色/工具一律拒（fail-closed）。
+TOOL_ROLE_ALLOW: Dict[str, set] = _tools.tool_role_allow()
 
 
 def _deny(level: str, reason: str) -> Tuple[bool, str]:
@@ -86,7 +67,7 @@ def check_tool_permission(tool_name: str, args: Dict[str, Any],
     if role == "user":
         # 兼容旧库默认角色 user（authz P1 之前创建的用户；默认按最小权限 employee 处理）
         role = "employee"
-    allow = TOOL_ROLE_ALLOW.get(role, set())
+    allow = _tools.tools_for_role(role)
 
     # ---- 1. 工具级 ----
     if "*" not in allow and tool_name not in allow:
@@ -109,10 +90,13 @@ def check_tool_permission(tool_name: str, args: Dict[str, Any],
             logger.warning(f"[gateway] 资源级鉴权异常（拒绝）: {type(e).__name__}: {e}")
             return _deny("resource", f"资源鉴权失败（{type(e).__name__}）")
 
-    # ---- 3. 参数级：查「他人数据」类工具，只能查自己 ----
-    if tool_name in ("hr_query", "team_report") or "order" in tool_name:
-        target = (args.get("user_id") or args.get("target_id")
-                  or args.get("owner_id") or args.get("employee_id"))
+    # ---- 3. 参数级：查「他人数据」类工具，只能查自己（策略来自工具注册表 param_policy=self_only）----
+    if _tools.is_self_only(tool_name):
+        target = None
+        for key in _tools.self_only_target_keys():
+            if args.get(key) not in (None, ""):
+                target = args.get(key)
+                break
         if target and str(target) != str(user.get("id")):
             return _deny("param",
                          f"{tool_name} 只能查询自己的数据（目标 {target} ≠ 当前用户）")

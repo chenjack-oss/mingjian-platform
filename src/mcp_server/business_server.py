@@ -6,12 +6,17 @@
     如果业务查询和 Agent 在同一进程里，那就是普通函数调用，挂 MCP 只是多了层开销。
     这里业务库由本进程独占访问，平台只通过协议拿结果 —— 换 Java 写的 ERP 也照样接。
 
-工具集（15 个 = 14 只读 + 1 写）：
-    核心 3 个：query_order / query_stock / create_ticket
-    干扰 12 个：customer / invoice / shipment / refund / coupon / warehouse /
+工具集（16 个 = 15 只读 + 1 写）：
+    核心 3 个：query_order / query_stock / create_ticket（MJ_MCP_TOOLSET=core 只挂这 3 个）
+    干扰 13 个：customer / invoice / shipment / refund / coupon / warehouse /
                supplier / price_history / return / review / contract / employee /
                low_stock
     干扰工具不是桩函数，全部是同一份数据集上的真实查询，否则准确率实验没有意义。
+    其中 query_employee 属人事数据，网关白名单只允许 HR/admin（见 src/registry/tools.json）。
+
+工具元数据（只读/写、core 子集、角色白名单、参数策略）统一登记在 `src/registry/tools.json`，
+本文件不再维护第二份清单：`CORE_TOOLS` 与每个工具的 MCP 注解都从注册表派生；
+未登记的工具调用 `toolreg.annotations()` 会直接报错（漏登记不能静默上线）。
 
 写操作二次确认（create_ticket）：
     第一次调用不落库，返回 need_confirm + confirm_token；
@@ -38,6 +43,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))))
 
 from src.business import store  # noqa: E402
+from src.registry import tool_registry as toolreg  # noqa: E402
 from src.observe.logging_setup import configure_logging, get_logger  # noqa: E402
 
 # ⚠️ 必须输出到 stderr：本进程的 stdout 是 JSON-RPC 协议通道，
@@ -92,7 +98,8 @@ def _cleanup() -> None:
 # ---------------------------------------------------------------------------
 # Server
 # ---------------------------------------------------------------------------
-CORE_TOOLS = {"query_order", "query_stock", "create_ticket"}
+# 单一事实来源：src/registry/tools.json（core=true 的工具），不再手写第二份清单
+CORE_TOOLS = toolreg.core_tool_names()
 
 _server = MCPServer(
     name="mingjian-business",
@@ -104,14 +111,15 @@ _server = MCPServer(
 
 
 def _maybe_register(name: str):
-    """按 MJ_MCP_TOOLSET 决定是否注册。core=只挂 3 个，all=全挂。"""
+    """按 MJ_MCP_TOOLSET 决定是否注册。core=只挂 core 集合（3 个），all=全挂。
+
+    注解（readOnly / idempotent）从工具注册表派生 —— 注册表没登记会直接抛错，
+    避免「加了工具忘了登记」导致网关白名单/续跑守卫/主智能体剥离全部失配。
+    """
     ts = os.getenv("MJ_MCP_TOOLSET", "all").strip().lower()
     if ts == "core" and name not in CORE_TOOLS:
         return lambda fn: fn
-    return _server.tool(
-        name=name,
-        annotations={"readOnlyHint": True, "destructiveHint": False},
-    )
+    return _server.tool(name=name, annotations=toolreg.annotations(name))
 
 
 def _ro(fn):
@@ -119,10 +127,7 @@ def _ro(fn):
 
 
 # --- 核心 3 个 -------------------------------------------------------------
-@_server.tool(
-    name="query_order",
-    annotations={"readOnlyHint": True, "destructiveHint": False},
-)
+@_server.tool(name="query_order", annotations=toolreg.annotations("query_order"))
 def query_order(order_id: str) -> Dict[str, Any]:
     """按订单号查询订单详情：状态、金额、支付方式、发货仓、商品明细、物流与发票。
 
@@ -132,10 +137,7 @@ def query_order(order_id: str) -> Dict[str, Any]:
     return store.order_detail(order_id.strip())
 
 
-@_server.tool(
-    name="query_stock",
-    annotations={"readOnlyHint": True, "destructiveHint": False},
-)
+@_server.tool(name="query_stock", annotations=toolreg.annotations("query_stock"))
 def query_stock(sku: str) -> Dict[str, Any]:
     """按 SKU 查询库存：全仓合计数量、分仓库存、是否低于安全库存。
 
@@ -145,11 +147,7 @@ def query_stock(sku: str) -> Dict[str, Any]:
     return store.total_stock(sku.strip())
 
 
-@_server.tool(
-    name="create_ticket",
-    annotations={"readOnlyHint": False, "destructiveHint": False,
-                 "idempotentHint": False},
-)
+@_server.tool(name="create_ticket", annotations=toolreg.annotations("create_ticket"))
 def create_ticket(subject: str, body: str, priority: str = "P2",
                   confirm_token: str = "") -> Dict[str, Any]:
     """创建售后/异常工单（**写操作，必须先取得用户明确确认**）。

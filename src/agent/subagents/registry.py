@@ -67,11 +67,10 @@ _ALL_KNOWN = frozenset(_BUILDERS.keys())
 
 # 这些子智能体的工具没有统一前缀（kb 有 "kb_" 前缀，但 db/web/doc 是零散工具名），
 # 所以主智能体剥离时按**具体工具名**摘，而不是按前缀。
-_DELEGATED_TOOL_NAMES = {
-    db_analyst.NAME: {"list_tables", "get_table_schema", "execute_readonly_sql"},
-    web_analyst.NAME: {"internet_search"},
-    doc_analyst.NAME: {"write_document"},
-}
+# 单一事实来源：`src/registry/tools.json` 的 owner_subagent 字段（配置与代码解耦）。
+from src.registry import tool_registry as _toolreg  # noqa: E402
+
+_DELEGATED_TOOL_NAMES = _toolreg.tools_by_owner()
 
 
 def enabled() -> bool:
@@ -233,5 +232,9 @@ def delegated_tool_names(tier: str) -> set:
     """
     out: set = set()
     for name in planned_for(tier):
+        if name == kb_analyst.NAME:
+            # kb 工具由 delegated_tool_prefixes 按 "kb_" 前缀摘，这里不重复按名摘
+            # （保持本函数的返回语义：只返回零散工具名集合）
+            continue
         out |= _DELEGATED_TOOL_NAMES.get(name, set())
     return out
