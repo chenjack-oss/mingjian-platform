@@ -292,7 +292,8 @@ async def retry_instead(row: Dict[str, Any]) -> Dict[str, Any]:
 
     try:
         run_message.delay(task_id, user_id, session_id, row["query"], tier,
-                          row.get("model") or "", False, row.get("org_id") or "")
+                          row.get("model") or "", False, row.get("org_id") or "",
+                          row.get("app_id") or "")
         logger.info(f"[resume] 改为重跑（走队列） task={task_id}")
         return {"ok": True, "task_id": task_id, "mode": "rerun_queue"}
     except Exception as e:                        # noqa: BLE001 没有 broker 时退回内联
@@ -302,7 +303,8 @@ async def retry_instead(row: Dict[str, Any]) -> Dict[str, Any]:
     # 上一版这里多传了一个 False，会直接 TypeError。这是本次修复的实打实 bug。
     try:
         result = await _arun(user_id, session_id, row["query"], tier,
-                             org_id=row.get("org_id") or "")
+                             org_id=row.get("org_id") or "",
+                             app_id=row.get("app_id") or "")
     except Exception as e:                        # noqa: BLE001
         msg = f"{type(e).__name__}: {e}"
         logger.error(f"[resume] 内联重跑失败 task={task_id}: {msg}")

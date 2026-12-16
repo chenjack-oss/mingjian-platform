@@ -19,6 +19,7 @@
 | 领域 | 实现 |
 |---|---|
 | 认证与密钥 | API Key 仅存 sha256、明文只显示一次；Key 过期（`MJ_KEY_TTL_DAYS`）；轮换宽限期（旧 Key 进 `prev_key_hash` 并限时失效）；停用用户立即 401 |
+| 接入方应用 | `apps` + `app_keys`：应用凭证独立前缀 `mj_app_`，可多把/带 label/过期/宽限期轮换/吊销/最后使用时间；scope 最小权限（`chat/files/usage/memory`），缺 scope 403，**管理类接口对应用凭证一律 403**（仅 `/v1/me` 等只读元信息豁免）；应用级每日配额独立记账；停用应用或其 owner 立即 401 |
 | 授权 | `src/authz/`：ABAC（租户/部门/角色/密级四维）+ ReBAC（`reports_to` 上级看下级，BFS 深度 6，Redis 缓存 TTL 300s，挂了回退实时遍历）；Tool Gateway 三级鉴权（工具白名单默认拒 / 文档密级 / 参数归属）；写操作二次确认 token 绑参数指纹（sha256 前 16 位，TTL 300s，单次消费） |
 | 配额与限流 | 令牌桶速率限流（按 user，Redis 缺席时有界本地桶兜底）；两层每日配额硬限流（个人配额 + 组织共享池，UTC 日界，429 带 `Retry-After` 与分层 `X-Quota-*` / `X-Org-Quota-*` 头）；拒绝按 `scope × dimension` 记 Prometheus `mj_quota_exceeded_total` |
 | 传输与浏览器侧 | CORS 可配置（`MJ_ENV=production` 且未配 `MJ_CORS_ORIGINS` 时 fail-closed；跨源方法与请求头白名单收敛）；安全响应头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、CSP（`frame-ancestors 'none'` / `object-src 'none'` / `base-uri 'self'` / `connect-src 'self'` 等）、`Referrer-Policy: no-referrer`、`Permissions-Policy` 关闭传感器/支付、`Cross-Origin-Opener-Policy: same-origin`；`/v1/*` 响应 `Cache-Control: no-store`；HTTPS 请求（含反代 `X-Forwarded-Proto: https`）下发 HSTS |
@@ -43,6 +44,7 @@
 - **知识库检索没有 chunk 级访问控制**：`kb_search` 等 RAG 工具未携带用户身份，文档级密级过滤尚未下沉到检索侧（最大缺口，见 `docs/QA_SMALL_ISSUES.md`）。
 - **CSP 含 `'unsafe-inline'`**：前端为单文件 HTML（内联脚本/样式），暂无法收紧 script-src/style-src；当前 CSP 的硬约束在 `frame-ancestors` / `object-src` / `base-uri` / `connect-src`。
 - **配额是「入口检查 + 完成记账」**：并发在途请求可能造成 ≤ 并发数量级的瞬时越界，不做分布式预占/令牌预留。
+- **应用 Key 以 owner 用户身份访问其工作区**：同一 owner 的多个应用共享 owner 的会话/文件/记忆数据域（应用级独立边界是凭证/scope/配额/用量/成本/审计，不是数据所有权隔离）；应用管理目前仅平台管理员（`X-Admin-Token`）可操作，未开放用户自助创建。
 - **`/docs`、`/openapi.json` 默认公开**：便于集成演示；对公网敏感部署建议在网关层限制访问。
 - **`/health` 公开组件状态与少量内部地址**（如内部 RAG 地址、模型供应商端点，不含任何密钥）：便于探活，但也暴露了拓扑轮廓；对公网敏感部署建议在网关层限制访问或后续拆分精简/管理员两套视图。
 - **审计日志暂无自动轮转/保留策略**：持续增长，生产需按合规要求配置归档与保留期。

@@ -12,14 +12,15 @@
 from __future__ import annotations
 
 import datetime as dt
+import time
 from typing import Any, Dict, List, Optional
 
 import sqlalchemy as sa
 
 from src.db import engine as db
-from src.db.engine import (audit, departments, entities, feedback, files,
-                           memories, memory_entities, memory_extracts, messages,
-                           org_members, orgs, sessions, tasks, usage, users)
+from src.db.engine import (app_keys, apps, audit, departments, entities, feedback,
+                           files, memories, memory_entities, memory_extracts,
+                           messages, org_members, orgs, sessions, tasks, usage, users)
 from src.identity import keys
 from src.config import settings
 from src import context
@@ -435,22 +436,27 @@ def delete_file(user_id: str, file_id: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 def add_usage(user_id: str, kind: str, amount: int = 1,
               session_id: Optional[str] = None, model: Optional[str] = None,
-              org_id: Optional[str] = None) -> None:
-    """记一笔用量。写入时定性归属：org_id 为空则读请求级租户上下文。
+              org_id: Optional[str] = None, app_id: Optional[str] = None) -> None:
+    """记一笔用量。写入时定性归属：org_id / app_id 为空则读请求级上下文。
 
     为什么 attributing 在写入时做（而不是统计时按组织成员反推）：
       ① 成员离组会改写历史归属（今天用爆的成员被移出，组织用量凭空变少）；
-      ② 一人多组织时，反推无法区分这笔消耗发生在哪个租户上下文。
-    个人工作区（没有 X-Org-Id 支持）的调用 org_id 留 NULL，只受个人配额约束。
+      ② 一人多组织时，反推无法区分这笔消耗发生在哪个租户上下文；
+      ③ 应用（接入方）的用量/成本要能独立结算，归属同样必须在写入时定性。
+    个人工作区（没有 X-Org-Id 支持）的调用 org_id 留 NULL；
+    非应用 Key 发起的调用 app_id 留 NULL（个人配额只统计 app_id IS NULL 的行）。
     """
-    if not org_id:
+    if not org_id or not app_id:
         try:
-            org_id = context.get_org_id() or None
+            if not org_id:
+                org_id = context.get_org_id() or None
+            if not app_id:
+                app_id = context.get_app_id() or None
         except Exception:        # noqa: BLE001 上下文异常不能影响记账主流程
-            org_id = None
+            pass
     db.execute(usage.insert().values(
         user_id=user_id, session_id=session_id, kind=kind, amount=amount,
-        model=model, org_id=org_id,
+        model=model, org_id=org_id, app_id=app_id,
     ))
 
 
@@ -511,6 +517,9 @@ def usage_today(user_id: str, kinds: tuple) -> Dict[str, int]:
     rows = db.fetch_all(
         sa.select(usage.c.kind, sa.func.sum(usage.c.amount).label("total"))
         .where(usage.c.user_id == user_id)
+        # D3-4：个人配额只统计「个人 Key」的消耗（应用 Key 的消耗按 app 结算）；
+        # 应用 Key 的 owner 即使本人也在用个人 Key，两本账互不污染。
+        .where(usage.c.app_id.is_(None))
         .where(usage.c.kind.in_(kinds))
         .where(usage.c.created_at >= _utc_day_start())
         .group_by(usage.c.kind)
@@ -518,6 +527,54 @@ def usage_today(user_id: str, kinds: tuple) -> Dict[str, int]:
     out = {k: 0 for k in kinds}
     for r in rows:
         out[r["kind"]] = int(r["total"] or 0)
+    return out
+
+
+def usage_today_app(app_id: str, kinds: tuple) -> Dict[str, int]:
+    """应用（接入方）今日用量：按 usage.app_id 聚合（UTC 日界）。"""
+    rows = db.fetch_all(
+        sa.select(usage.c.kind, sa.func.sum(usage.c.amount).label("total"))
+        .where(usage.c.app_id == app_id)
+        .where(usage.c.kind.in_(kinds))
+        .where(usage.c.created_at >= _utc_day_start())
+        .group_by(usage.c.kind)
+    )
+    out = {k: 0 for k in kinds}
+    for r in rows:
+        out[r["kind"]] = int(r["total"] or 0)
+    return out
+
+
+def app_usage_by_kind(app_id: str, since_days: int = 30) -> Dict[str, int]:
+    """应用近 N 天按 kind 的用量合计（messages / searches / uploads / token_* ...）。"""
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=max(1, int(since_days)))
+    rows = db.fetch_all(
+        sa.select(usage.c.kind, sa.func.sum(usage.c.amount).label("total"))
+        .where(usage.c.app_id == app_id)
+        .where(usage.c.created_at >= cutoff)
+        .group_by(usage.c.kind)
+    )
+    return {r["kind"]: int(r["total"] or 0) for r in rows}
+
+
+def app_token_usage(app_id: str, since_days: int = 30) -> Dict[str, Dict[str, int]]:
+    """应用近 N 天按模型的 token 用量（与 token_usage 同口径，维度换成 app_id）。"""
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=max(1, int(since_days)))
+    rows = db.fetch_all(
+        sa.select(usage.c.model, usage.c.kind, sa.func.sum(usage.c.amount).label("total"))
+        .where(usage.c.app_id == app_id)
+        .where(usage.c.kind.in_(["token_input", "token_output"]))
+        .where(usage.c.created_at >= cutoff)
+        .group_by(usage.c.model, usage.c.kind)
+    )
+    out: Dict[str, Dict[str, int]] = {}
+    for r in rows:
+        model = r["model"] or "unknown"
+        bucket = out.setdefault(model, {"input_tokens": 0, "output_tokens": 0})
+        if r["kind"] == "token_input":
+            bucket["input_tokens"] = int(r["total"] or 0)
+        elif r["kind"] == "token_output":
+            bucket["output_tokens"] = int(r["total"] or 0)
     return out
 
 
@@ -610,13 +667,15 @@ INTERRUPTED = "interrupted"
 
 def create_task(user_id: str, session_id: str, tier: str, query: str,
                 dedupe_key: str = "", model: str = "",
-                org_id: Optional[str] = None) -> Dict[str, Any]:
+                org_id: Optional[str] = None,
+                app_id: Optional[str] = None) -> Dict[str, Any]:
     tid = keys.new_id("task")
     db.execute(tasks.insert().values(
         id=tid, user_id=user_id, session_id=session_id, celery_id="",
         status="pending", tier=tier, query=query, dedupe_key=dedupe_key,
         model=model or None,
         org_id=org_id or None,     # 租户配额 P7：异步任务跨进程时靠它重启租户上下文
+        app_id=app_id or None,     # D3-4：应用归属（worker 里重绑应用上下文，记账不丢）
     ))
     return get_task(tid)
 
@@ -1439,6 +1498,193 @@ def org_token_usage(org_id: str, since_days: int = 30) -> Dict[str, int]:
         elif r["kind"] == "token_output":
             bucket["output_tokens"] = int(r["total"] or 0)
     return out
+
+
+# ---------------------------------------------------------------------------
+# 接入方应用（D3-4）：apps + app_keys
+#
+# 隔离语义（诚实写清）：
+#   - 应用凭证以 owner 用户身份访问其工作区（sessions/files/memories 仍按 owner 的
+#     user_id 隔离；同一 owner 的多个应用共享 owner 的数据域）；
+#   - 应用的独立边界是：凭证（mj_app_ 前缀、可多把/轮换/吊销）、scope 白名单、
+#     应用级每日配额、usage/tasks 的 app_id 归属、审计与用量成本结算。
+# ---------------------------------------------------------------------------
+APP_STATUSES = ("active", "disabled")
+APP_KEY_STATUSES = ("active", "revoked")
+_APP_KEY_TOUCH: Dict[str, float] = {}      # key_id -> 上次写 last_used_at 的时间戳
+
+
+def create_app(name: str, owner_id: str, org_id: Optional[str] = None,
+               description: str = "", scopes: str = "chat,files,usage",
+               quota_messages_per_day: Optional[int] = None,
+               quota_searches_per_day: Optional[int] = None) -> Dict[str, Any]:
+    aid = keys.new_id("app")
+    db.execute(apps.insert().values(
+        id=aid,
+        name=(name or "").strip() or aid,
+        description=(description or "").strip()[:256],
+        owner_id=owner_id,
+        org_id=(str(org_id).strip() or None) if org_id else None,
+        scopes=scopes,
+        status="active",
+        quota_messages_per_day=quota_messages_per_day,
+        quota_searches_per_day=quota_searches_per_day,
+    ))
+    return get_app(aid)
+
+
+def get_app(app_id: str) -> Optional[Dict[str, Any]]:
+    return db.fetch_one(apps.select().where(apps.c.id == app_id))
+
+
+def get_app_or_raise(app_id: str) -> Dict[str, Any]:
+    row = get_app(app_id)
+    if row is None:
+        raise NotFound(f"应用不存在: {app_id}")
+    return row
+
+
+def list_apps() -> List[Dict[str, Any]]:
+    return db.fetch_all(apps.select().order_by(apps.c.created_at.desc()))
+
+
+def list_apps_by_org(org_id: str) -> List[Dict[str, Any]]:
+    return db.fetch_all(apps.select().where(apps.c.org_id == org_id)
+                        .order_by(apps.c.created_at.desc()))
+
+
+def update_app(app_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """按字段更新应用（服务端已做值校验与权限校验）。"""
+    allowed = {"name", "description", "org_id", "scopes", "status",
+               "quota_messages_per_day", "quota_searches_per_day"}
+    values = {k: v for k, v in (fields or {}).items() if k in allowed}
+    if values:
+        values["updated_at"] = dt.datetime.now(dt.timezone.utc)
+        db.execute(apps.update().where(apps.c.id == app_id).values(**values))
+    return get_app(app_id)
+
+
+def delete_app(app_id: str) -> Optional[Dict[str, Any]]:
+    """删除应用及其全部 Key（usage/tasks 历史保留 app_id 字符串作账本，不级联删除）。"""
+    row = get_app(app_id)
+    if row is None:
+        return None
+    db.execute(app_keys.delete().where(app_keys.c.app_id == app_id))
+    db.execute(apps.delete().where(apps.c.id == app_id))
+    return row
+
+
+def app_key_counts() -> Dict[str, int]:
+    rows = db.fetch_all(sa.select(app_keys.c.app_id, sa.func.count(app_keys.c.id).label("n"))
+                        .group_by(app_keys.c.app_id))
+    return {r["app_id"]: int(r["n"] or 0) for r in rows}
+
+
+def _new_app_key_row(app_id: str, label: str = "",
+                     expires_in_days: Optional[int] = None) -> tuple:
+    plain = keys.new_app_key()
+    kid = keys.new_id("app_key")
+    db.execute(app_keys.insert().values(
+        id=kid, app_id=app_id, label=(label or "").strip()[:64],
+        key_hash=keys.hash_key(plain), key_prefix=keys.app_key_prefix(plain),
+        status="active", expires_at=_expiry(_resolve_ttl(expires_in_days)),
+    ))
+    row = db.fetch_one(app_keys.select().where(app_keys.c.id == kid))
+    return row, plain
+
+
+def create_app_key(app_id: str, label: str = "",
+                   expires_in_days: Optional[int] = None) -> Dict[str, Any]:
+    """为应用签发一把新 Key（明文只返回这一次）。"""
+    get_app_or_raise(app_id)
+    row, plain = _new_app_key_row(app_id, label, expires_in_days)
+    return {"key": row, "api_key": plain}
+
+
+def list_app_keys(app_id: str) -> List[Dict[str, Any]]:
+    return db.fetch_all(app_keys.select().where(app_keys.c.app_id == app_id)
+                        .order_by(app_keys.c.created_at.asc()))
+
+
+def get_app_key_row(app_id: str, key_id: str) -> Optional[Dict[str, Any]]:
+    return db.fetch_one(app_keys.select().where(
+        (app_keys.c.app_id == app_id) & (app_keys.c.id == key_id)))
+
+
+def rotate_app_key(app_id: str, key_id: str, expires_in_days: Optional[int] = None,
+                   grace_hours: Optional[int] = None) -> str:
+    """轮换应用 Key：旧 Key 进入宽限期（prev_key_hash + prev_key_expires_at）。
+
+    与用户 Key 轮换同一套语义：宽限期内新旧 Key 都可用，之后旧 Key 自动失效
+    （避免"轮换瞬间接入方全部 401"）；已吊销的 Key 不可轮换。
+    """
+    row = get_app_key_row(app_id, key_id)
+    if row is None:
+        raise NotFound(f"应用 Key 不存在: {key_id}")
+    if row.get("status") != "active":
+        raise ValueError("已吊销的 Key 不能轮换，请新建一把")
+    plain = keys.new_app_key()
+    now = dt.datetime.now(dt.timezone.utc)
+    grace = settings.key_grace_hours if grace_hours is None else grace_hours
+    prev_hash = row.get("key_hash")
+    prev_expiry = (now + dt.timedelta(hours=grace)) if (grace and prev_hash) else None
+    db.execute(app_keys.update().where(app_keys.c.id == key_id).values(
+        key_hash=keys.hash_key(plain),
+        key_prefix=keys.app_key_prefix(plain),
+        expires_at=_expiry(_resolve_ttl(expires_in_days)),
+        prev_key_hash=prev_hash,
+        prev_key_expires_at=prev_expiry,
+    ))
+    return plain
+
+
+def revoke_app_key(app_id: str, key_id: str) -> Dict[str, Any]:
+    """吊销应用 Key（立即失效：当前 Key 与宽限期旧 Key 一并失效；记录保留可审计）。"""
+    row = get_app_key_row(app_id, key_id)
+    if row is None:
+        raise NotFound(f"应用 Key 不存在: {key_id}")
+    db.execute(app_keys.update().where(app_keys.c.id == key_id).values(
+        status="revoked", prev_key_hash=None, prev_key_expires_at=None))
+    return get_app_key_row(app_id, key_id) or row
+
+
+def get_app_by_key(plain: str) -> Optional[Dict[str, Any]]:
+    """按明文应用 Key 找到 (key 行, app 行)。只对 active 且未过期 / 宽限期内的 Key 生效。
+
+    返回 {"key": {...}, "app": {...}}（app 必须 status=active 才算有效）。
+    """
+    if not plain:
+        return None
+    now = dt.datetime.now(dt.timezone.utc)
+    h = keys.hash_key(plain)
+    row = db.fetch_one(
+        app_keys.select().where(
+            (app_keys.c.status == "active")
+            & (
+                ((app_keys.c.key_hash == h)
+                 & ((app_keys.c.expires_at.is_(None)) | (app_keys.c.expires_at > now)))
+                | ((app_keys.c.prev_key_hash == h)
+                   & (app_keys.c.prev_key_expires_at.is_not(None))
+                   & (app_keys.c.prev_key_expires_at > now))
+            )
+        )
+    )
+    if row is None:
+        return None
+    app = get_app(row["app_id"])
+    if app is None or app.get("status") != "active":
+        return None
+    return {"key": row, "app": app}
+
+
+def touch_app_key(key_id: str) -> None:
+    """记录应用 Key 最后使用时间（同进程内 60s 节流，避免每个请求都写库）。"""
+    now = time.time()
+    if now - _APP_KEY_TOUCH.get(key_id, 0.0) < 60:
+        return
+    _APP_KEY_TOUCH[key_id] = now
+    db.execute(app_keys.update().where(app_keys.c.id == key_id)
+               .values(last_used_at=dt.datetime.now(dt.timezone.utc)))
 
 
 # ---------------------------------------------------------------------------

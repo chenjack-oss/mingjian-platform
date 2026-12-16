@@ -48,13 +48,74 @@
 
 ## P1 交付内容
 
-### 多用户隔离（旧项目为 0）
+## 接入方应用（D3-4，2026-12-16）
+
+> 中台的接入单位是**应用**（财务系统 / 工单机器人 / 报表服务），不是某个人。
+> 此前只有 user / org / dept，答不了「财务系统用的哪个 Key、这个月调了多少、花了多少」；
+> 现在 `apps` + `app_keys` 把接入方变成一等公民。
+
+### 模型
+
+| 表/概念 | 说明 |
+|---|---|
+| `apps` | `a_xxx`：名称、描述、`owner_id`（应用凭证背后的业务身份）、可选 `org_id`（租户应用）、`scopes`、`status`、应用级每日配额 |
+| `app_keys` | `ak_xxx`：应用的独立凭证（**`mj_app_` 前缀**），可多把、带 `label`、过期时间、宽限期轮换（`prev_key_hash`）、吊销、`last_used_at` |
+| `usage.app_id` / `tasks.app_id` | 应用 Key 的消耗/异步任务在**写入时**归属应用（异步任务跨进程重投 `app_id`） |
+| `X-Admin-Token` 管理接口 | `/v1/apps` 全套：CRUD / 签发 Key / 列表 / 轮换 / 吊销 / 应用用量成本；写操作审计 `app_*` |
+
+**应用 Key 认证链路**：`mj_app_` 前缀 → `app_keys` 命中（active + 未过期/宽限期）→ app 必须 active → owner 用户必须 active → 以 owner 身份访问其工作区（复用现有 user_id 隔离）→ 附加 `user["_app"]`（app_id / scopes / 配额字段 / key_id）→ **按请求路径校验 scope**。
+
+### scope 最小权限（`src/identity/app_scope.py`）
+
+| scope | 覆盖 |
+|---|---|
+| `chat` | 会话 CRUD、发消息（同步/流式）、重新生成/编辑重问、异步任务、反馈 |
+| `files` | 上传文件、文件列表/下载/删除、产物下载 |
+| `usage` | `/v1/usage`、`/v1/cost` |
+| `memory` | `/v1/memories` 读取与删除 |
+
+- 默认 `chat,files,usage`（`memory` 默认不给）；未知 scope 400；提示词/用户/组织/审计/运营看板等**管理类接口永不对应用凭证开放**（未匹配业务域的 `/v1/*` 默认拒 403）；只豁免 `/v1/me`（返回应用身份与 scope 供接入方自检）、`/v1/meta`、`/v1/tiers`、`/v1/models`、`/v1/kb/status`。
+- 缺 scope 返回 403 `应用凭证缺少 scope: memory`；管理接口返回 403 `应用凭证不支持该接口`。
+
+### 三层配额（应用 Key 请求怎么算）
+
+| 层 | 统计口径 | 何时校验 |
+|---|---|---|
+| 个人配额 | `usage.user_id AND app_id IS NULL` | **用户 Key** 请求 |
+| 应用配额（新） | `usage.app_id` | **应用 Key** 请求（默认 500 消息 / 100 检索/日，`MJ_APP_QUOTA_*`，可按应用覆盖；0 不限） |
+| 组织共享池 | `usage.org_id`（`X-Org-Id` 成员校验，或应用绑定组织的自动租户上下文） | 请求处于租户上下文时（应用绑定组织时同样计池） |
+
+- 应用 Key 请求**不再受 owner 个人配额限制**（两本账：应用按 app 结算，个人只统计个人 Key 的消耗）；
+- 429 响应头新增 `X-App-Quota-Messages/Searches-Limit/Used`，`X-Quota-Scope` 可为 `app` / `org,app` 等；指标 `mj_quota_exceeded_total{scope="app",dimension}`。
+
+### 管理接口（`X-Admin-Token`）
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| GET/POST | `/v1/apps` | 列表（key 数、今日调用）/ 创建 `{name, owner_id, org_id?, scopes?, quotas?}` |
+| GET/PATCH/DELETE | `/v1/apps/{app_id}` | 详情（含 keys/配额/30 天用量成本）/ 改 scopes·配额·状态·归属 / 删除（连带删 Key，账本保留 app_id） |
+| GET/POST | `/v1/apps/{app_id}/keys` | Key 列表（无哈希无明文）/ 签发新 Key（明文只返回一次） |
+| POST | `/v1/apps/{app_id}/keys/{key_id}/rotate` | 轮换（旧 Key 宽限期，默认 24h） |
+| DELETE | `/v1/apps/{app_id}/keys/{key_id}` | 吊销（立即失效，含宽限期旧 Key） |
+| GET | `/v1/apps/{app_id}/usage?since_days=30` | 调用次数（messages/searches/uploads）+ token 按模型 + 估算成本 + 配额快照 |
+
+管理后台新增「应用管理（接入方）」面板：创建应用（选 owner 用户/组织/scope）→ 查看应用 → 签发/轮换/吊销 Key（明文只显示一次）→ 编辑 scope/配额/启停/删除 → 近 30 天用量与成本。
+
+### 诚实边界
+
+- 应用 Key **以 owner 用户身份**访问其工作区：同一 owner 的多个应用共享 owner 的会话/文件/记忆数据域（应用级独立边界是凭证/scope/配额/用量/成本/审计，不是数据所有权）；需要应用间数据隔离要后续把 sessions 等表加 app 归属维度；
+- 应用由平台管理员通过 `X-Admin-Token` 管理（与 `/v1/users` 同一套运营口径），尚未开放"用户自助创建应用"；
+- 应用配额与个人/组织配额一致：入口检查 + 完成记账，并发在途请求可能瞬时越界 ≤ 并发数；
+- 应用 Key 每次认证成功会更新 `last_used_at`（同进程 60s 节流写库）。
+
+## 多用户隔离（旧项目为 0）
 
 | 项 | 旧项目 | 本平台 |
 |---|---|---|
 | 会话标识 | 客户端自报 `thread_id` | 服务端生成，三段式 `u:{user_id}:s:{session_id}` |
 | 鉴权 | 无 | API Key（Bearer / X-API-Key），不传即 401 |
 | Key 存储 | — | 仅存 sha256，明文只显示一次 |
+| 接入方 | 无 | 应用（`apps` + `mj_app_` 独立 Key）：scope 白名单 / 应用级配额 / 用量成本按 app 结算 |
 | 会话查询 | 仅按 session_id | 所有查询强制带 user_id |
 | 越权响应 | 能读到别人数据 | 403 / 404（当作不存在，不泄露存在性） |
 | 文件 | 客户端传绝对路径 | file_id + 归属校验，存储目录按 user/session 两级 |
@@ -176,6 +237,7 @@
 | 12-16 | 运营看板（数据总览升级为真实运营视图） | 新增 `src/capabilities/ops_stats.py` + `GET /v1/stats/overview?days=7&scope=self\|all`：聚合 `messages.meta`/`usage`/`feedback` 客观记录——请求数、活跃用户、成功率、降级率与降级原因分布、平均/P50/P95 耗时（最近秩）、来源覆盖率、缓存命中、token 入出、反馈好评率、按天趋势（北京时间日桶）、档位表现、高频工具、模型分布；`scope=all` 仅 role=admin 可看（非管理员 403 不静默降级），非法 scope 400。前端「运营看板」页：天数 7/14/30 切换 + 管理员全平台/仅我切换 + 8 张 KPI 卡 + 每日请求趋势柱状图（橙色标降级）+ 降级原因/档位表/高频工具 + 保留成本/累计用量/配额。新增 `tests/test_ops_stats.py` 3 条，全量 **345 passed** |
 | 12-16 | 延迟优化：MCP 取消保护 + 预检索超时/查询清洗 + 延迟口径分离 | 定位 P95 过高的三层根因：①**MCP stdio 会话被取消污染**——客户端断开/用户点停止会取消 `wait_for(wrap_future)` → 取消到 runner loop 里 in-flight 的 `call_tool`，实测一次取消后请求/响应流错位，后续所有 kb 调用挂到 120s 超时（`prefetch_ms=120027`），需重启进程才恢复；修复：`asyncio.shield` 保护底层调用（调用方立即拿到取消，底层自然跑完、锁正常释放），并在单次 timeout/transport 错误后 `_recover()` 重建 MCP 连接。②**预检索无短超时**：原来走 MCP 默认 120s 超时 → 新增 `MJ_KB_PREFETCH_TIMEOUT=6s`，MCP 卡住最多拖 6s。③**查询包装词拉低向量分**：`每日回归：知识库里万用表…简答。` 的 dense 分被拉到阈值下 → 预检索落空 → 改派 kb-analyst（实测 31s）；新增 `clean_query()` 去除「每日回归：/知识库里/简答。」等包装，未命中时用清洗后查询重试一次。④**看板延迟口径**：P50/P95 只统计成功且非深度调研的回复（中断/失败不算「慢」；调研异步单列 `research` 块与卡片），并展示样本数。实测：rag 带前缀问句 31.4s → **3.2s**（预检索命中、0 工具）；rag 干净问句 **4.3s**；auto 1+1 → **1.0~2.4s**；客户端中途断开后再问 **3.5s 正常**（旧行为 120s 挂死）。新增 `tests/test_mcp_cancel.py` 2 条 + 预检索/看板测试扩展，全量 **345 passed** |
 | 12-16 | 延迟优化二期：启动预热 + auto 简单快路径 + 预检索直连 | ①**启动后台预热**：`embedding.warm()` 预加载 BGE-M3 并真编码一句，+ 预构 `direct` / `auto` / `auto(__fast__)` 三张图（`server.on_startup` 后台 task，不阻塞监听；`MJ_WARMUP=0` 或 pytest 下跳过），把容器重启后首问 3~6s 冷启动成本前移。②**auto 简单问题快路径**（P3 backlog）：`resolve_effective_model()` 纯规则判 simple（`complexity.judge`）且用户未显式选模型时自动用快模型 `deepseek-flash`，复杂问题/显式选模型/备用链路不动；`_model_label(tier, model, query)` 同步按有效模型记账，缓存键/usage/meta.model 全部一致。③**预检索直连**：`kb_prefetch._lookup` 改走 `mcp_client.raw_call('kb_lookup', server='rag')`，不再每次 list_tools + 重建 StructuredTool（省 100~400ms/次）；无 rag server 自动回落旧路径。实测：本地预热后首问 direct 1+1 3.8s→**1.4s**；auto 1+1 2.3s（快模型）、auto 电池 KB **2.9s/5 来源**（快模型+预检索 107ms）、复杂分析仍走 v4-pro；prefetch 热态 ~100ms。新增 `tests/test_latency_fastpath.py` 5 条，全量 **345 passed** |
+| 12-16 | 接入方应用 apps + 应用 Key / scope / 配额（D3-4，接入面第二刀） | 中台接入单位是应用而非人：没有 apps 时答不了「财务系统用的哪把 Key、这个月调了多少、花了多少」。①**数据模型**：`apps`（a_xxx：name/description/owner_id/可选 org_id/scopes/status/应用级配额）+ `app_keys`（ak_xxx：label/key_hash/key_prefix/status/expires_at/prev_key_hash 宽限期轮换/last_used_at）；`usage.app_id`、`tasks.app_id`（写入时归属；迁移自动补列）；`keys.new_app_key()` 生成 `mj_app_` 前缀独立凭证。②**认证与 scope**：`auth.current_user` 按前缀分流应用 Key → 查 active 且未过期/宽限期内的 key + active 应用 + active owner → 以 owner 身份访问工作区并注入 `_app`；新增 `src/identity/app_scope.py`（`chat/files/usage/memory` 目录 + 路径→scope 判定：缺 scope 403、**管理类接口对应用凭证默认拒 403**、仅 `/v1/me` 等元信息豁免；`/v1/me` 返回应用身份与 scopes）；`_public_user` 剥离 `_` 开头内部键防泄漏。③**三层配额**：新增应用配额（默认 500 消息/100 检索/日 `MJ_APP_QUOTA_*`，可按应用覆盖）→ `quota_state` 加 app 块；应用 Key 请求只看应用层（+ 绑定组织的共享池），不再受 owner 个人配额限制；`usage_today` 过滤 `app_id IS NULL` 让人/应用两本账互不污染；429 新增 `X-App-Quota-*` 头、`X-Quota-Scope` 可含 `app`、指标 `mj_quota_exceeded_total{scope="app"}`。④**租户联动**：App 绑定 `org_id` 且未显式传 `X-Org-Id` 时自动进入该组织租户上下文（`usage.org_id` 计组织共享池）；`tenant_scope` 同时绑定 org_id/app_id ContextVar，`repo.add_usage` 默认读上下文归属，service/stream 零签名改动；异步任务 `app_id` 透传 `_dispatch_async → tasks → _arun(org_id,app_id) 重绑 → retry/resume`。⑤**管理运营面**：`/v1/apps`（列表/创建）、`/v1/apps/{id}`（详情含 keys+配额+30 天用量成本/PATCH/DELETE）、`/v1/apps/{id}/keys`（列表/签发）、`.../keys/{kid}/rotate`（宽限期轮换）、`.../keys/{kid}`（吊销）、`/v1/apps/{id}/usage`（调用次数+token 按模型+估算成本+配额快照）；审计 `app_create/app_update/app_delete/app_key_create/app_key_rotate/app_key_revoke`；管理后台新增「应用管理（接入方）」面板（创建/查看/签发 Key 只显示一次/轮换/吊销/编辑 scope 配额 启停/删除/用量成本）。⑥新增 `tests/test_apps.py` 6 条（scope 纯规则 / CRUD 与审计 / Key 生命周期与 scope 守卫 / 用量配额与个人隔离 / 组织绑定与异步行 / UI 契约），全量 **368 项**（本地 367 passed + 1 skipped） |
 | 12-16 | Prompt 资产化 + 版本 + 灰度 + 回滚（D1-2，接入面/资产面第一刀） | Prompt 原是 `core.py` 模块常量，改词要发版、无版本/灰度/回滚。①**资产化**：`src/prompts/builtin.py` 收纳 7 个 prompt 资产内置默认（system.base + 4 档位引导语 + 2 预检索引导语），`core.py` 保留同名常量导出零破坏；新表 `prompt_versions`（key/version/content/note/state/rollout_pct/created_by，唯一约束 key+version，内容不可变；`init_db()` 幂等种子 v1 production）。②**发布状态机**：draft → canary（1~99%）→ production → archived；`promote` / `canary` / `rollback`（有灰度先停灰度；否则退回上一历史版本）= 任意历史版本重新 promote 即回滚；单事务保证每 key 至多一条 production/canary。③**灰度分桶**：`sha256(f"{user_id}:{key}") % 100 < rollout_pct`（按人确定性分桶、会话内不跳变；无用户上下文走生产）；解析走进程内 TTL 缓存（`MJ_PROMPT_CACHE_TTL` 默认 5s，写操作清缓存；DB 异常/空表回落内置默认 fail-open）。④**运行时不变量**：`get_graph` 缓存键含 `system.base` 版本+通道；`compose_input` 每次请求解析生效版本；**语义缓存键含 prompt 签名**（`b1-t2c-p1`，切版本/灰度命中后旧缓存不再命中）；`meta.prompt_versions` 记录本轮实际版本与通道（`attach_run_summary` 统一两条通道）。⑤**运营面**：`GET /v1/prompts`、`GET /v1/prompts/{key}`、`POST .../versions`、`POST .../{v}/promote`、`POST .../{v}/canary`、`POST .../rollback`（`X-Admin-Token`；审计 `prompt_create/promote/canary/rollback`）；管理后台新增「Prompt 资产与发布」面板（列表/版本表/新建草稿/设为生产/灰度/取消灰度回滚）。⑥新增 `tests/test_prompts.py` 6 条（种子与兜底/版本生命周期/灰度分桶与签名/API ACL 与审计/缓存键与 meta 留痕/UI 契约），全量 **362 项**（本地 361 passed + 1 skipped） |
 | 12-16 | 安全加固（安全响应头 + CORS 最小权限 + 配额拒绝指标）+ CI 补链 5 个「幽灵自检」脚本 | ①**线上实测响应只有 Server/vary，零安全头**：新增 `src/api/security.py` 纯函数 + 中间件统一注入 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、CSP（`default-src 'self'`、`frame-ancestors 'none'`、`object-src 'none'`、`base-uri 'self'`、`connect-src 'self'`，诚实注明单文件前端导致 script/style 需 `'unsafe-inline'`）、`Referrer-Policy: no-referrer`、`Permissions-Policy`（关传感器/支付）、`Cross-Origin-Opener-Policy: same-origin`；`/v1/*` 追加 `Cache-Control: no-store`；HTTPS（或反代 `X-Forwarded-Proto: https`）才下发 HSTS；用 `setdefault` 不覆盖 SSE 等业务头。②**CORS 最小权限**：`allow_methods/allow_headers` 原为 `["*"]`，收敛为 `GET/POST/PUT/PATCH/DELETE/OPTIONS` 与 `Authorization/Content-Type/X-API-Key/X-Admin-Token/X-Org-Id`（同源不受影响）。③**管理员令牌**改 `hmac.compare_digest` 常量时间比较（非 ASCII 不会 500）。④**配额拒绝留痕**：新增 Prometheus `mj_quota_exceeded_total{scope,dimension}`（user/org × messages/searches），429 时按拦截层上报。⑤**CI 重大缺口（深挖发现）**：`agentic_rag_bridge` / `authz` / `key_expiry` / `llm_resilience` / `platform_hardening` 5 个脚本式自检既无 `def test_` 可被 pytest 收集、也不在 `run_scripts` 清单 —— **147 条断言（含权限 18、密钥过期 23、熔断 46、平台加固 43、RAG 桥 17）长期从未在 CI 执行**（绿灯但没跑）；已全部接入 `tests/run_scripts.py` + `tests/conftest.py`（8→13 文件），同步 ci.yml/CD 文档。⑥**CI 首跑抓出真实跨平台 bug**：新接入的 `test_authz.py` 在 Linux runner 失败——`os.path.basename` 不认反斜杠，Windows 风格文件名（`C:\Windows\System32\x`）在 Linux 下整串保留而非剥离；同类点还有上传文件名（`server.py`）与 `_resolve_uploaded`（`files.py`），三处统一 `replace("\\", "/")` 后再取 basename，跨平台行为一致。⑦新增 `SECURITY.md`（已实现控制 / 生产检查清单 / 已知边界），新增 `tests/test_security_headers.py` 4 条 + 配额指标断言。全量 **356 项**（本地 355 passed + 1 skipped，CI 356 passed）+ 13 脚本自检（补齐 147 条此前未执行的断言，CI 13/13） |
 | 12-16 | 多租户配额 P7：个人每日配额 + 租户（组织）共享池两层硬限流 | 此前只有「个人每日配额」且配置是全局 env（不是多租户配额），组织只是成员集合与用量聚合。本轮补齐真正的租户配额：①**数据层**：`orgs.quota_messages_per_day / quota_searches_per_day`（NULL=继承平台默认 `MJ_ORG_QUOTA_*`、0=不限、>0=上限）、`users.quota_*`（管理后台按用户覆盖个人配额）、`usage.org_id`（**写入时**归属租户：个人工作区不计入组织池，成员离组不改写已发生账本）、`tasks.org_id`（异步任务跨进程重启租户上下文），旧库自动 `ALTER TABLE` 补列。②**租户上下文**：请求头 `X-Org-Id` 声明租户 + 服务端校验成员关系（非成员/不存在统一 403 不泄漏组织存在性）；`tenant_scope` async 依赖把 org_id 绑进 ContextVar（响应结束复位），`repo.add_usage` 写入时自动归属，service/stream 无需改签名。③**两层守卫**：`check_quota` 同时校验个人上限（今日该用户消耗）+ 租户共享池（今日 `org_id=该组织` 的消耗），任一超限 429；响应头分区上报 `X-Quota-Scope: user\|org\|user,org`、`X-Quota-Messages-Limit/Used`、`X-Org-Quota-Messages-Limit/Used`（消息/检索四维）与 `Retry-After`（距 UTC 0 点秒数），detail 写清哪层超了多少。④**配额运营**：`GET/PATCH /v1/orgs/{org_id}/quota`（成员可读、owner/admin 可改并落 `org_quota_update` 审计，含今日共享池用量与成员消耗明细，普通成员看不到明细）；`PATCH /v1/users/{id}` 支持个人配额覆盖/清除（null 继承默认，0 不限）；`/v1/usage` 返回配额快照（个人层 + 带 X-Org-Id 时的 org 层）。⑤**异步任务归属**：`_dispatch_async → tasks.create → 任务行 org_id → eager/Celery _arun 重新 bind`，retry/resume 透传，research 长任务不漏出共享池。⑥**前端**：组织页新增「租户配额（每日共享池）」卡片（展示已用/上限/剩余/来源 + 成员明细 + owner/admin 编辑保存）、数据总览配额卡改为实时快照（修掉过时的「P1 只记帐」文案）、管理后台用户编辑加个人配额两字段、审计标签新增「修改组织配额」。⑦**测试**：新增 `tests/test_tenant_quota.py` 7 条（租户头越权/归属口径/共享池 429 头/两层同超/个人覆盖与清除/配额接口权限与审计/`/v1/usage` 快照/异步任务 `_arun` 重绑与任务行落 org_id），全量 **351 passed + 1 skipped（352 项）** + 8 脚本自检 |
@@ -185,7 +247,7 @@
 
 - **`/metrics`**（Prometheus exposition）：HTTP 请求数/延迟、工具 allow-deny、分层拒绝、记忆注入模式、LLM 调用。label 只放可枚举维度，`user_id`/`query`/`doc_id` 绝不进 label。
 - **Grafana 面板**：`docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d` → http://localhost:3000。面板 JSON 在仓库里，容器重建不丢。详见 [`deploy/observability/README.md`](deploy/observability/README.md)。
-- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 13 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（362 项）+ `python -m tests.run_scripts`（13 文件，含 5 个此前未被执行的脚本式自检共 147 条断言：权限 18 / 密钥过期 23 / 熔断 46 / 平台加固 43 / Agentic RAG 桥 17）。
+- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 13 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（368 项）+ `python -m tests.run_scripts`（13 文件，含 5 个此前未被执行的脚本式自检共 147 条断言：权限 18 / 密钥过期 23 / 熔断 46 / 平台加固 43 / Agentic RAG 桥 17）。
 
 三条贯穿始终的取舍：
 

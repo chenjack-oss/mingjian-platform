@@ -4,6 +4,16 @@
 
 ## 已修复
 
+### 2026-12-16 · 第二十四轮：接入方应用 apps + 应用 Key / scope / 应用配额（D3-4，已修）
+- **问题核实**：有 user/org/dept，唯独没有 `apps`；所有 API 凭证都是用户 Key，无法回答「财务系统用的哪把 Key、这个月调了多少、花了多少」，也没有应用粒度的权限/配额边界。
+- **数据模型**：`apps`（name/description/owner_id/org_id/scopes/status/quota_*）+ `app_keys`（label/key_hash/key_prefix/status/expires_at/prev_key_hash/prev_key_expires_at/last_used_at）；`usage.app_id`、`tasks.app_id`（迁移自动补列）；`keys.new_app_key()` → `mj_app_` 前缀（认证层按前缀分流，用户 Key 路径零额外查询）。
+- **认证与 scope**：`auth.current_user` 解析应用 Key（active 且未过期/宽限期内 → app active → owner active），以 owner 身份访问工作区 + 注入 `_app`；新增 `src/identity/app_scope.py`（chat/files/usage/memory 目录、路径→scope、`normalize_scopes`）；缺 scope 403、未匹配业务域的管理接口默认拒 403、`/v1/me` 返回应用身份与 scopes；`_public_user` 剥离 `_` 开头内部键。
+- **三层配额**：新增应用配额（默认 500 消息/100 检索/日 `MJ_APP_QUOTA_*`，可按应用覆盖，0 不限）；应用 Key 请求只看应用层（+ 绑定组织的共享池），不受 owner 个人配额限制；`usage_today` 过滤 `app_id IS NULL`（人/应用两本账）；429 带 `X-App-Quota-*`、`X-Quota-Scope` 可含 `app`、指标按 `scope="app"` 上报。
+- **租户联动 + 异步**：应用绑定 `org_id` 且未传 `X-Org-Id` 时自动进入该组织租户上下文；`tenant_scope` 同时绑 org_id/app_id ContextVar；`usage.org_id` 随之记组织池；`_dispatch_async → tasks.app_id → _arun(org_id,app_id) 重绑`，retry/resume 透传。
+- **管理运营面**：`/v1/apps` 全套 admin 接口（CRUD / keys / rotate / revoke / usage）与审计 `app_*`；管理后台「应用管理（接入方）」面板（创建→签发 Key 只显示一次→轮换/吊销→编辑 scope/配额/启停/删除→30 天用量成本）。应用详情/用量能直接回答「调了多少、花了多少」（calls + token by_model + 估算成本 + 配额快照）。
+- **诚实边界**：应用 Key 以 owner 身份访问其工作区，同一 owner 多应用共享 owner 数据域（独立边界是凭证/scope/配额/用量/成本/审计，不是数据所有权）；应用目前由管理员通过 `X-Admin-Token` 管理（未开放用户自助创建）。
+- 测试：新增 `tests/test_apps.py` 6 条；全量 **368 项**（本地 367 passed + 1 skipped）+ 13 脚本自检。
+
 ### 2026-12-16 · 第二十三轮：Prompt 资产化 + 版本 + 灰度 + 回滚（D1-2，已修）
 - **问题核实**：Prompt 是 `core.py` 模块常量（`BASE_SYSTEM_PROMPT` / `TIER_GUIDANCE` / `TIER_GUIDANCE_PREFETCH`），改一个词要发版，没有版本号、灰度比例、回滚或审计 —— 属于「资产不是资产」的接入面/资产面缺口。
 - **资产化**：新增 `src/prompts/builtin.py`（7 个 key 的内置默认与元信息：`system.base`、`tier.{tool,rag,auto,research}`、`tier_prefetch.{auto,rag}`，与原常量逐字节一致——用 JSON 导出比对过）；`core.py` 保留同名常量导出向后兼容。新表 `prompt_versions`（key/version/content/note/state/rollout_pct/created_by，唯一约束 `(key, version)`，内容不可变）；`init_db()` 幂等种子 `v1 production`，并发种子冲突按已存在跳过。
