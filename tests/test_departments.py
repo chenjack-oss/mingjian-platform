@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """部门树（departments）单测：组织内 CRUD / 移动子树路径 / 删除约束 / 成员归部门 / 审计。"""
+from tests.frontend_utils import frontend_source
 from pathlib import Path
 
 import pytest
@@ -216,6 +217,6 @@ def test_org_delete_cascades_departments_and_ui_contract():
         assert client.delete(f"/v1/orgs/{org_id}", headers=owner_h).status_code == 200
         assert repo.list_departments(org_id) == []
 
-    html = (Path(__file__).resolve().parent.parent / "src" / "web" / "index_v2.html").read_text(encoding="utf-8")
+    html = frontend_source()
     for needle in ("orgDepts", "orgDeptCreate", "orgAssignBtn", "orgLoadDepts", "dept_create"):
         assert needle in html, f"组织页缺少部门管理契约 {needle}"

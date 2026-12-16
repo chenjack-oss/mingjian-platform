@@ -4,6 +4,15 @@
 
 ## 已修复
 
+### 2026-12-17 · 第三十一轮：前端单文件拆分——HTML 壳 + app.css/app.js 静态资源 + CSP 收紧（三笔债之三，已修）
+- **问题核实**：`src/web/index_v2.html` 3,780 行单文件（`<style>` 320 行 + `<script>` 2,930 行 + HTML 530 行全内联），加页面=全文插入、样式/脚本无法独立缓存，CSP 的 script-src 只能带 `'unsafe-inline'`。
+- **拆分**：`app.css`（321 行，原 style 原样抽出）/ `app.js`（2,932 行，原 script 原样抽出）放到 `src/web/`；`index_v2.html` 降到 531 行只留壳，`<link rel="stylesheet" href="app.css">` + `<script src="app.js"></script>`（相对路径，`/` 与 nginx `/mj/` 前缀通用）；保留 CRLF 原样、零业务逻辑改动。
+- **静态服务**：server 新增 `GET /app.css` `/app.js`：白名单 `_WEB_ASSETS`（不拼用户输入路径→无路径穿越）、正确 media_type、未知路径 404、产物同样经过安全头中间件。
+- **CSP 收紧**：`security.py` `script-src 'self'`（去掉 unsafe-inline）；壳内无内联 `<script>` / 无 `on*=` 内联事件 / 无 `javascript:`（测试守卫）；`style-src` 因 HTML 仍有 126 处 `style="..."` 行内属性保留 `'unsafe-inline'`（边界写入源码注释与 SECURITY.md）。
+- **测试契约兼容**：新增 `tests/frontend_utils.py`（`frontend_source()` 合并 HTML+CSS+JS；`html_shell()/js_bundle()/css_bundle()`）；15 个前端契约测试从「读 index_v2.html」改为 `frontend_source()`（token 在哪份产物里不再影响语义）；新增 `tests/test_frontend_split.py` 3 条（壳无内联代码+相对引用；静态资源 200/类型/安全头/未知路径 404；CSP script-src 严格 + style 边界文档化）。相关 58 项测试通过；全量 **405 项**（本地 404 passed + 1 skipped）+ 13 脚本自检。
+- **文档**：README 新增「前端单文件拆分（三笔债之三）」章节 + 交付记录行 + CI 文案（405 项）；SECURITY.md CSP 边界/控制行更新；QA 第三十一轮；UX 第二十六轮。
+- **诚实边界**：无 bundler/无内容哈希文件名（靠浏览器 ETag/Last-Modified 校验）；JS 仍是单个 2,932 行全局脚本（按模块拆需梳理全局状态，后续再做）；126 处行内 style 未迁 class 所以 style-src 仍有 unsafe-inline；`index.html`（P1 旧版回落页）未动。
+
 ### 2026-12-17 · 第三十轮：配置与代码解耦——工具注册表单一事实来源（三笔债之二，已修）
 - **问题核实**：工具清单散落 4 个文件（`mcp_server/business_server.py` 的 `CORE_TOOLS`+手写 MCP 注解、`authz/gateway.py` 的 `_BASE_TOOLS/_BUSINESS_TOOLS/TOOL_ROLE_ALLOW`+写死 `if tool_name in ("hr_query","team_report") or "order" in tool_name`、`resume/guard.py` 的 `WRITE_TOOLS`、`agent/subagents/registry.py` 的 `_DELEGATED_TOOL_NAMES`），加一个工具改三四处、漏一处就权限/续跑/剥离错配。
 - **资产**：新增 `src/registry/tools.json`（schema `mingjian.tool_registry.v1`，30 工具 = 平台基础 12 + 业务 MCP 16 + 预留外部 2；字段 name/server/domain/description/read_only/non_idempotent/core/roles/param_policy/owner_subagent；顶层 roles/admin_wildcard/self_only_target_keys）+ `src/registry/tool_registry.py`（lazy 缓存加载 + 严格 schema 校验：重复名/未声明角色/roles 含 admin/非法 param_policy/非布尔字段 → `ToolRegistryError`；导出 `tool_role_allow/tools_for_role/core_tool_names/business_tool_names/non_idempotent_tool_names/is_self_only/self_only_target_keys/annotations/tools_by_owner/summary`）。

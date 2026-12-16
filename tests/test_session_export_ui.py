@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """会话导出 Markdown 前端契约单测。"""
+from tests.frontend_utils import frontend_source
 from pathlib import Path
 
-_HTML = (Path(__file__).resolve().parents[1] / "src" / "web" / "index_v2.html").read_text(
-    encoding="utf-8")
+_HTML = frontend_source()
 
 
 def test_session_export_entry_and_filename_sanitize():

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """用户生命周期管理单测：角色/部门/密级/启用停用 + 审计 + 最后一个管理员保护。"""
+from tests.frontend_utils import frontend_source
 from pathlib import Path
 
 import pytest
@@ -164,7 +165,7 @@ def test_rotate_key_audited_and_ui_contract():
         rows = repo.list_audit(user_id=uid, action="user_rotate_key")
         assert len(rows) == 1
 
-    html = (Path(__file__).resolve().parent.parent / "src" / "web" / "index_v2.html").read_text(encoding="utf-8")
+    html = frontend_source()
     for needle in ("admUserEdit", "admSaveUser", "admToggleUser", "data-edit", "user_update"):
         assert needle in html, f"管理后台缺少 {needle}"
 

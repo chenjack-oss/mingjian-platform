@@ -23,10 +23,10 @@
 
 ## 已知边界（诚实写清，不假装 CSP 是铁桶）
 
-- 前端是**单文件 HTML**（内联 `<script>` / `<style>`），CSP 的 script-src /
-  style-src 只能带 `'unsafe-inline'`；想彻底去掉，需要先把脚本/样式拆成同源
-  静态文件走 `'self'`。当前 CSP 的真实价值是 `frame-ancestors 'none'`、
-  `object-src 'none'`、`base-uri 'self'`、`connect-src 'self'` 这些不依赖内联的约束。
+- 前端在 2026-12-17（三笔债之三）已把脚本/样式拆成同源静态文件 `/app.js`、`/app.css`，
+  所以 `script-src` 收紧为 `'self'`（不再允许内联脚本/事件处理器；HTML 壳里也无内联
+  `<script>`，并由测试守卫）。`style-src` 仍保留 `'unsafe-inline'`：HTML 里还有
+  `style="..."` 行内样式属性（进度条宽度、显隐等），去掉需要把 100+ 处行内样式改成 class。
 - **不设** `Cross-Origin-Resource-Policy: same-origin`：显式配置 CORS 白名单时
   CORP 会把白名单来源的跨源读取也挡掉，与 CORS 策略冲突（有意的取舍）。
 - HSTS 只在请求为 HTTPS 时下发：HTTP 明文部署下没有意义（浏览器忽略），
@@ -40,7 +40,7 @@ from typing import Dict
 # data: 只给 img/font（favicon 是 data:image/svg+xml 内联）。
 CSP_VALUE = (
     "default-src 'self'; "
-    "script-src 'self' 'unsafe-inline'; "
+    "script-src 'self'; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data:; "
     "font-src 'self' data:; "

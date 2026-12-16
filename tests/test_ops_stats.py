@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """运营看板聚合单测：成功率/降级分布/P50-P95/来源覆盖率/反馈好评率/scope ACL。"""
+from tests.frontend_utils import frontend_source
 from pathlib import Path
 
 import pytest
@@ -155,7 +156,7 @@ def test_ops_api_scope_acl_and_ui_contract():
         # 非法 scope → 400
         assert client.get("/v1/stats/overview?scope=xxx", headers=ah).status_code == 400
 
-    html = (Path(__file__).resolve().parent.parent / "src" / "web" / "index_v2.html").read_text(encoding="utf-8")
+    html = frontend_source()
     for needle in ("opsGrid", "renderOpsOverview", "/v1/stats/overview", "opsDays", "opsScope"):
         assert needle in html, f"运营看板缺少契约 {needle}"
 
