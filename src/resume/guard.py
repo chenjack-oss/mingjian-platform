@@ -26,8 +26,11 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Tuple
 
-# 写工具清单：唯一定义处，不要在判断逻辑里散落字符串
-WRITE_TOOLS = {"create_ticket"}
+# 写工具清单：单一事实来源是 `src/registry/tools.json` 的 `non_idempotent=true`
+# （写操作且不幂等 → 自动续跑命中即转人工）；不要在这里再手写第二份集合。
+from src.registry import tool_registry as _toolreg  # noqa: E402
+
+WRITE_TOOLS = _toolreg.non_idempotent_tool_names()
 
 # 只读工具即使重跑也只是多查一次，不产生副作用，可以放行
 READ_ONLY_REPLAY_OK = True

@@ -4,6 +4,14 @@
 
 ## 已修复
 
+### 2026-12-17 · 第三十轮：配置与代码解耦——工具注册表单一事实来源（三笔债之二，已修）
+- **问题核实**：工具清单散落 4 个文件（`mcp_server/business_server.py` 的 `CORE_TOOLS`+手写 MCP 注解、`authz/gateway.py` 的 `_BASE_TOOLS/_BUSINESS_TOOLS/TOOL_ROLE_ALLOW`+写死 `if tool_name in ("hr_query","team_report") or "order" in tool_name`、`resume/guard.py` 的 `WRITE_TOOLS`、`agent/subagents/registry.py` 的 `_DELEGATED_TOOL_NAMES`），加一个工具改三四处、漏一处就权限/续跑/剥离错配。
+- **资产**：新增 `src/registry/tools.json`（schema `mingjian.tool_registry.v1`，30 工具 = 平台基础 12 + 业务 MCP 16 + 预留外部 2；字段 name/server/domain/description/read_only/non_idempotent/core/roles/param_policy/owner_subagent；顶层 roles/admin_wildcard/self_only_target_keys）+ `src/registry/tool_registry.py`（lazy 缓存加载 + 严格 schema 校验：重复名/未声明角色/roles 含 admin/非法 param_policy/非布尔字段 → `ToolRegistryError`；导出 `tool_role_allow/tools_for_role/core_tool_names/business_tool_names/non_idempotent_tool_names/is_self_only/self_only_target_keys/annotations/tools_by_owner/summary`）。
+- **消费方派生**：`gateway.TOOL_ROLE_ALLOW = tool_role_allow()`（employee 27 / manager 28 / hr 29 / admin `{"*"}` 与拆分前逐一相等）、第 3 级参数鉴权改 `is_self_only()`（`hr_query/team_report/query_order`）；`business_server.CORE_TOOLS = core_tool_names()`、`_maybe_register`/core 装饰器注解改 `toolreg.annotations(name)`（未登记直接抛错，源码不再手写 readOnlyHint）；`resume/guard.WRITE_TOOLS = non_idempotent_tool_names()`；`subagents/registry._DELEGATED_TOOL_NAMES = tools_by_owner()`（kb 维持按前缀语义，`delegated_tool_names` 返回值与旧版一致）。
+- **测试**：新增 `tests/test_tool_registry.py` 5 条（schema/计数/坏资产拒绝；四处消费方=注册表且源码无手写清单守卫；业务 MCP `list_tools()` 实际注册集合+注解与注册表一致；网关角色/参数行为与旧版一致；monkeypatch 注册表只加一条 `query_budget` 数据 → 白名单/self_only/续跑/注解全生效）；全量 **402 项**（本地 401 passed + 1 skipped）+ 13 脚本自检。
+- **文档**：README 新增「配置与代码解耦：工具注册表」章节（字段→消费方映射表 / 契约 / 边界）+ 交付记录行 + CI 文案；QA 第三十轮；UX 第二十五轮。
+- **诚实边界**：工具 description 文案仍来自函数 docstring（注册表 description 仅摘要未强校验一致）；前端 `index_v2.html` 工具中文状态标签独立；网关资源级（doc_id ABAC/ReBAC）与写确认属行为不进注册表；知识库/子智能体 prompt 资产已在 D1-2；front 单文件、server.py 剩余 ~130 repo 调用仍未处理。
+
 ### 2026-12-17 · 第二十九轮：服务层拆分第一刀——用户/应用两域迁出 API + repo 调用天花板（三笔债之一，已修）
 - **问题核实**：`src/api/server.py` 2,356 行、176 处 `repo.` 直连；业务规则/字段校验/审计写在路由函数里，接新业务域时权限/配额/审计只能复制粘贴。
 - **新增服务层 `src/services/`**：`errors.py`（ServiceError/BadRequestError/NotFoundError/ForbiddenError/ConflictError → API 层 `@app.exception_handler(ServiceError)` 统一映射 JSON {"detail"} + status/headers）；`audit.py`（`admin_audit`/`user_audit`）；`common.py`（`serialize_row`/`serialize_rows`/`public_user`/`app_key_public`，密钥哈希永不出参）；`validation.py`（`budget_cny/tokens/action`、`app_quota_field`、`app_ttl_field`，API 与服务层共用）；`quota_service.py`（把 `quota_state`/`org_quota_state`/`app_quota_state` 从 `api/quota.py` 抽出成纯查询，`api/quota.py` 保留 `check_quota` 依赖/响应头并 re-export 兼容旧导入）。
