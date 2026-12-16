@@ -55,6 +55,14 @@ def _org(client, owner_h, name="租户A"):
     return r.json()["org"]["id"]
 
 
+def _quota_metric(scope, dimension):
+    """读 Prometheus 配额拒绝计数当前值（未装 prometheus-client 时为 None）。"""
+    from src.observe import metrics
+    child = metrics.QUOTA_EXCEEDED.labels(scope, dimension)
+    val = getattr(child, "_value", None)
+    return val.get() if val is not None else None
+
+
 def _fake_execute(monkeypatch, answer="租户配额测试答案"):
     """把执行核换成固定返回，避免测试真的调 LLM。"""
     from src.session import service
@@ -188,6 +196,7 @@ def test_org_shared_pool_blocks_with_scoped_headers(monkeypatch):
         repo.add_usage(owner_id, "message", 2, org_id=org_id)
 
         # 成员个人额度还很充裕（0/200），但组织共享池已满 → 429，scope=org
+        org_before = _quota_metric("org", "messages")
         r = client.post(f"/v1/sessions/{s_member}/messages",
                         headers={**member_h, "X-Org-Id": org_id},
                         json={"content": "再问一条", "tier": "direct"})
@@ -199,6 +208,9 @@ def test_org_shared_pool_blocks_with_scoped_headers(monkeypatch):
         assert h.get("X-Quota-Messages-Used") == "0"
         assert int(h.get("Retry-After", "0")) > 0
         assert "租户共享池" in r.json()["detail"] and org_id in r.json()["detail"]
+        if org_before is not None:
+            assert _quota_metric("org", "messages") == org_before + 1, \
+                "429 必须按拦截层与维度上报 mj_quota_exceeded_total"
 
         # 同一成员不带 X-Org-Id（个人工作区）不受组织池影响 → 放行
         r_ok = client.post(f"/v1/sessions/{s_member}/messages", headers=member_h,
@@ -209,6 +221,8 @@ def test_org_shared_pool_blocks_with_scoped_headers(monkeypatch):
         r_u = client.patch(f"/v1/users/{member_id}", headers=HDR,
                            json={"quota_messages_per_day": 1})
         assert r_u.status_code == 200, r_u.text
+        user_before = _quota_metric("user", "messages")
+        org_before2 = _quota_metric("org", "messages")
         r_both = client.post(f"/v1/sessions/{s_member}/messages",
                              headers={**member_h, "X-Org-Id": org_id},
                              json={"content": "两层都超", "tier": "direct"})
@@ -216,6 +230,9 @@ def test_org_shared_pool_blocks_with_scoped_headers(monkeypatch):
         assert r_both.headers.get("X-Quota-Scope") == "user,org"
         detail = r_both.json()["detail"]
         assert "个人配额上限 1" in detail and "租户共享池上限 2" in detail
+        if user_before is not None and org_before2 is not None:
+            assert _quota_metric("user", "messages") == user_before + 1
+            assert _quota_metric("org", "messages") == org_before2 + 1
 
         # 组织配额设 0 = 不限制 → 组织层放行（此时个人层也已满，先把个人覆盖清掉）
         client.patch(f"/v1/users/{member_id}", headers=HDR,

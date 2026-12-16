@@ -4,8 +4,12 @@
 ## 与 pytest 的分工
 
 - pytest 跑 A 类（`def test_xxx()`）用例，见 `tests/conftest.py` 顶部说明。
-- 本 runner 跑 B 类「脚本式自检」：8 个文件在 import 阶段就执行断言并 `sys.exit()`，
+- 本 runner 跑 B 类「脚本式自检」：13 个文件在 import 阶段就执行断言并 `sys.exit()`，
   不能进 pytest 收集。
+  🔴 2026-12-16 排查发现：其中 5 个文件（agentic_rag_bridge / authz / key_expiry /
+  llm_resilience / platform_hardening）既没有 `def test_xxx()` 可被 pytest 收集，
+  也不在本清单里 —— 等于 147 条断言长期**从未在 CI 执行**（绿灯但没跑）。
+  已全部补入清单；以后新增脚本式自检必须同时改 `tests/conftest.py` 与本清单。
 
 ## 为什么用子进程而不是 import
 
@@ -25,12 +29,17 @@ _ROOT = Path(__file__).resolve().parents[1]
 
 # 与 tests/conftest.py 的 SCRIPT_STYLE_TESTS 保持一致
 SCRIPTS = [
+    "test_agentic_rag_bridge.py",
+    "test_authz.py",
     "test_cache_write_rule.py",
     "test_db_readonly_guard.py",
     "test_interrupt.py",
+    "test_key_expiry.py",
+    "test_llm_resilience.py",
     "test_memory.py",
     "test_orchestrator.py",
     "test_orgs.py",
+    "test_platform_hardening.py",
     "test_quota.py",
     "test_subagent_registry.py",
 ]

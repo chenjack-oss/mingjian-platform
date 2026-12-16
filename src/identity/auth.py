@@ -13,6 +13,7 @@ Key 传递方式（二选一）：
 
 from __future__ import annotations
 
+import hmac
 from typing import Dict, Optional
 
 from fastapi import Depends, Header, HTTPException, status
@@ -74,6 +75,8 @@ def require_admin(x_admin_token: Optional[str] = Header(default=None,
     if not settings.admin_token:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
                             detail="未配置 MJ_ADMIN_TOKEN，管理接口已关闭")
-    if not x_admin_token or x_admin_token != settings.admin_token:
+    # 常量时间比较（防按字符逐位试探的时序侧信道）；用 bytes 比较避免非 ASCII 抛 TypeError。
+    if not x_admin_token or not hmac.compare_digest(
+            x_admin_token.encode("utf-8"), settings.admin_token.encode("utf-8")):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
                             detail="管理员令牌不正确")

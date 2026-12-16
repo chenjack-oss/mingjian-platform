@@ -1,0 +1,50 @@
+# 安全说明（Security）
+
+明辨平台是一个「个人工作区 + 组织租户」叠加式的多用户 AI 中台。本文档说明**已实现的安全控制、生产部署检查清单、以及仍然存在的已知边界** —— 只写代码里真的有的东西，不把规划当现状。
+
+## 1. 漏洞报告
+
+- 请通过 GitHub 仓库的 **Security Advisory（私密上报）** 或私信维护者提交，不要在公开 Issue 里贴真实 Key、管理员令牌、服务器 IP 或复现用的业务数据。
+- 报告请包含：受影响接口/版本、复现步骤、影响判断。确认后会在修复并合并后再公开细节。
+
+## 2. 安全模型（信任边界）
+
+- **身份**：一切业务接口默认要求 API Key（`Authorization: Bearer` 或 `X-API-Key`），缺 Key 401；匿名访问只能靠 `MJ_ALLOW_ANONYMOUS=1` 显式打开（默认关，生产禁止开）。
+- **权限判定不信 Agent 自称**：ABAC + ReBAC 只用「服务端凭据解出的 user 记录 + 目标资源记录」判定，不采信模型输出的身份声明（防 prompt 注入越权）。
+- **租户上下文（`X-Org-Id`）**：服务端校验当前用户是该组织成员后才生效，非成员/不存在统一 403（不泄漏组织是否存在）。**真实多租户生产环境应由网关注入并剥离客户端同名头**，不要在公网直连时信任客户端自带的 `X-Org-Id` 作为数据隔离依据（当前它约束的是配额与用量归属，不承担全量数据隔离）。
+- **管理接口**：需要 `X-Admin-Token`（`MJ_ADMIN_TOKEN`，常量时间比较）；未配置即整体关闭（fail-closed），不是放行。
+
+## 3. 已实现的控制
+
+| 领域 | 实现 |
+|---|---|
+| 认证与密钥 | API Key 仅存 sha256、明文只显示一次；Key 过期（`MJ_KEY_TTL_DAYS`）；轮换宽限期（旧 Key 进 `prev_key_hash` 并限时失效）；停用用户立即 401 |
+| 授权 | `src/authz/`：ABAC（租户/部门/角色/密级四维）+ ReBAC（`reports_to` 上级看下级，BFS 深度 6，Redis 缓存 TTL 300s，挂了回退实时遍历）；Tool Gateway 三级鉴权（工具白名单默认拒 / 文档密级 / 参数归属）；写操作二次确认 token 绑参数指纹（sha256 前 16 位，TTL 300s，单次消费） |
+| 配额与限流 | 令牌桶速率限流（按 user，Redis 缺席时有界本地桶兜底）；两层每日配额硬限流（个人配额 + 组织共享池，UTC 日界，429 带 `Retry-After` 与分层 `X-Quota-*` / `X-Org-Quota-*` 头）；拒绝按 `scope × dimension` 记 Prometheus `mj_quota_exceeded_total` |
+| 传输与浏览器侧 | CORS 可配置（`MJ_ENV=production` 且未配 `MJ_CORS_ORIGINS` 时 fail-closed；跨源方法与请求头白名单收敛）；安全响应头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、CSP（`frame-ancestors 'none'` / `object-src 'none'` / `base-uri 'self'` / `connect-src 'self'` 等）、`Referrer-Policy: no-referrer`、`Permissions-Policy` 关闭传感器/支付、`Cross-Origin-Opener-Policy: same-origin`；`/v1/*` 响应 `Cache-Control: no-store`；HTTPS 请求（含反代 `X-Forwarded-Proto: https`）下发 HSTS |
+| 输入与文件 | 上传大小上限（`MJ_MAX_UPLOAD_MB`）；文件名净化 + 产物下载路径穿越校验 + 会话归属校验；下载/产物不返回服务器绝对路径；Markdown 渲染前端转义（防 XSS） |
+| 审计与留痕 | `audit`（业务操作：建用户/改用户/轮换 Key/任务/组织/部门/配额等）+ `audit_logs`（权限决策 allow/deny 含原因）；管理员审计需显式 `all=1`，普通用户传 `all=1` 返回 403 不静默降级 |
+| 可观测 | Prometheus `/metrics`（HTTP、工具 allow/deny、四层权限拒绝、配额拒绝、记忆注入、LLM、预检索冗余）；Langfuse 全链路 trace（缺 Key 自动 no-op + 本地 JSONL 兜底）；`/health` 如实上报各组件 on/off/down |
+| CI 保障 | `pytest tests/` + `python -m tests.run_scripts`（13 个脚本式自检，含权限/熔断/密钥过期/平台加固/Agentic RAG 桥）+ `scripts/security_eval.py --offline`（危险能力门控 + 权限白名单回归）+ 密钥形态扫描（`sk-...` / `AKIA...` 不得进仓 ） |
+
+## 4. 生产部署检查清单
+
+- [ ] `MJ_ENV=production`
+- [ ] `MJ_ADMIN_TOKEN` 为高强度随机值，且不在仓库/镜像里
+- [ ] `MJ_ALLOW_ANONYMOUS=0`
+- [ ] `MJ_CORS_ORIGINS` 显式列前端来源（同源部署可留空，此时 fail-closed 拒绝跨源）
+- [ ] HTTPS 终止在 nginx 等网关层，并传 `X-Forwarded-Proto: https`（HSTS 才会下发）
+- [ ] 网关层注入并剥离 `X-Org-Id`（若对外暴露租户上下文）
+- [ ] `.env` 不入库（已 `.gitignore`）；数据库口令非默认值
+- [ ] 定期轮换 API Key 与管理员令牌（管理后台可一键轮换，旧 Key 有宽限期）
+
+## 5. 已知边界与未覆盖（诚实披露）
+
+- **知识库检索没有 chunk 级访问控制**：`kb_search` 等 RAG 工具未携带用户身份，文档级密级过滤尚未下沉到检索侧（最大缺口，见 `docs/QA_SMALL_ISSUES.md`）。
+- **CSP 含 `'unsafe-inline'`**：前端为单文件 HTML（内联脚本/样式），暂无法收紧 script-src/style-src；当前 CSP 的硬约束在 `frame-ancestors` / `object-src` / `base-uri` / `connect-src`。
+- **配额是「入口检查 + 完成记账」**：并发在途请求可能造成 ≤ 并发数量级的瞬时越界，不做分布式预占/令牌预留。
+- **`/docs`、`/openapi.json` 默认公开**：便于集成演示；对公网敏感部署建议在网关层限制访问。
+- **`/health` 公开组件状态与少量内部地址**（如内部 RAG 地址、模型供应商端点，不含任何密钥）：便于探活，但也暴露了拓扑轮廓；对公网敏感部署建议在网关层限制访问或后续拆分精简/管理员两套视图。
+- **审计日志暂无自动轮转/保留策略**：持续增长，生产需按合规要求配置归档与保留期。
+- **写操作确认 token 为进程内存储**：多 worker 部署下需 sticky session 或迁到 Redis（当前单机单 worker 形态可用）。
+- **没有独立的安全扫描/依赖漏洞扫描流水线**（除密钥形态扫描外），依赖升级靠人工评审。

@@ -173,3 +173,4 @@
 - ✅ 第十四轮：延迟专项——修复取消即挂死 120s 的 MCP 会话污染（shield+重连）、预检索 6s 超时、查询清洗提召回、看板延迟口径与调研分离。
 - ✅ 第十五轮：启动后台预热（embedding+图）+ auto 简单快路径（deepseek-flash）+ 预检索 raw_call 直连，热态 KB 问答 2.9s、direct 1.4s。
 - ✅ 第十六轮：多租户配额 P7——个人每日配额 + 组织共享池两层硬限流（X-Org-Id 租户上下文校验成员、usage 写入时归属租户、429 分区头、组织配额卡片可编辑、管理后台个人配额覆盖、异步任务 org 透传）；新增 7 条单测，全量 351 passed + 1 skipped（352 项）。
+- ✅ 第十七轮：安全加固 + CI 补链——应用层安全响应头（CSP/XFO/nosniff/Referrer/Permissions/COOP，/v1 no-store，HTTPS 下 HSTS）、CORS 方法与头白名单收敛、管理员令牌常量时间比较、配额拒绝指标 `mj_quota_exceeded_total{scope,dimension}`；5 个从未被 CI 执行的脚本式自检（147 条断言）接入 `run_scripts`（8→13）；新增 `SECURITY.md` 与 4 条安全头单测；CI 首跑抓出 Linux 下 Windows 路径文件名不剥离的跨平台 bug 并修三处（files `_safe_filename` / `_resolve_uploaded` / 上传文件名），全量 356 项（本地 355 passed + 1 skipped，CI 356 passed）+ 13 脚本自检。
