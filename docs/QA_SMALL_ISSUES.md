@@ -4,6 +4,15 @@
 
 ## 已修复
 
+### 2026-12-17 · 第二十九轮：服务层拆分第一刀——用户/应用两域迁出 API + repo 调用天花板（三笔债之一，已修）
+- **问题核实**：`src/api/server.py` 2,356 行、176 处 `repo.` 直连；业务规则/字段校验/审计写在路由函数里，接新业务域时权限/配额/审计只能复制粘贴。
+- **新增服务层 `src/services/`**：`errors.py`（ServiceError/BadRequestError/NotFoundError/ForbiddenError/ConflictError → API 层 `@app.exception_handler(ServiceError)` 统一映射 JSON {"detail"} + status/headers）；`audit.py`（`admin_audit`/`user_audit`）；`common.py`（`serialize_row`/`serialize_rows`/`public_user`/`app_key_public`，密钥哈希永不出参）；`validation.py`（`budget_cny/tokens/action`、`app_quota_field`、`app_ttl_field`，API 与服务层共用）；`quota_service.py`（把 `quota_state`/`org_quota_state`/`app_quota_state` 从 `api/quota.py` 抽出成纯查询，`api/quota.py` 保留 `check_quota` 依赖/响应头并 re-export 兼容旧导入）。
+- **users_service**（创建/列表/Key 轮换/字段更新 + 最后活跃管理员保护 ConflictError 409 + 无变化不写库 + user_* 审计）；**apps_service**（应用 CRUD、owner 活跃/组织存在/scope 规范化/配额预算校验、Key 签发·轮换·吊销、用量成本视图、配额预算快照、app_* 审计）。
+- **server.py 瘦身**：用户/应用路由变为「取 body → 调服务 → 返回」；2,356 → 2,000 行（-356）；`repo.` 直连 176 → 130（-46）。
+- **架构守卫** `tests/test_service_layer.py` 5 条：AST 禁止 services import fastapi/starlette/src.api；`REPO_CALL_CEILING = 130` ratchet（只降不升，新域必须写服务层）；users_service/apps_service 行为（校验/最后管理员冲突/Key 生命周期/审计/无哈希）；ServiceError→HTTP 映射（404/409）；api.quota re-export 身份一致。
+- **测试**：全量 **397 项**（本地 396 passed + 1 skipped）+ 13 脚本自检全绿（既有 392 项零改动通过）。
+- **诚实边界**：会话/消息编排、任务、文件、组织/部门、记忆、统计、预算运营视图等域仍在 server.py 直连 repo（约 130 处），后续逐域迁移并下调天花板；`check_quota` 属 FastAPI 依赖仍留 API 层；另外两笔债（配置与代码耦合、前端单文件）未动。
+
 ### 2026-12-17 · 第二十八轮：评测口径统一——明辨只留 adapter，门禁读 evalops 报告（D10，已修）
 - **问题核实**：明辨仓内自带一套评测/裁判/门禁（`scripts/e2e_eval.py` 的 LLM judge、`measure_tools_v2.py`、`orchestration_eval.py`、`robustness_eval.py`、`run_eval.py` 编排、`baseline_eval.py`、`regression_gate.py` 读 `.data/baseline_locked/eval_l1|l2|l3_*.json` 的自研口径）——指标名/评测集/裁判都是明辨自己的，和 RAG 侧 evalops 中台不统一，等于「被测系统自带裁判」，改 prompt/模型后退化判定取决于被测系统自己打印的分数。
 - **只留 adapter**（`scripts/evalops_adapter.py`）：`manifest` 输出适配器清单（端点 / 必填响应字段 `session.id`、`message_id`、`content`、`tier`、`tools_used`、`meta.{ok,model,usage}` / tier / env `EVALOPS_MINGJIAN_URL`、`MINGJIAN_API_KEY` / 产物落点）；`contract` 对运行中实例做契约自检（建会话→direct 消息→校验字段与类型→查会话→删会话，`trust_env=False` 不走系统代理）。线上实测 5 项全过、1.2s。旧评测/裁判脚本文件头标注归档、不再进 CI / 不再作为口径；`security_eval.py --offline` 保留（确定性安全门控断言，非质量评测）。

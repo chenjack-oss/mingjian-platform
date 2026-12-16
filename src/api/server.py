@@ -25,8 +25,7 @@ from pydantic import BaseModel, Field
 
 from src import __version__
 from src.api.ratelimit import rate_limit
-from src.api.quota import (app_quota_state, check_quota, org_quota_state,
-                           quota_state, KINDS)
+from src.api.quota import check_quota
 from src.api.security import build_security_headers, is_https_request
 from src.api.tenant import tenant_scope
 from src.cache import health as cache_health
@@ -42,6 +41,19 @@ from src.routing.tiers import ALL_TIERS, AUTO, RESEARCH, TIER_META, resolve_tier
 from src.session import checkpointer, service, stream
 from src.tasks import dispatch as tasks
 
+from src.services import apps_service, users_service
+from src.services.audit import admin_audit as _admin_audit
+from src.services.common import (app_key_public as _app_key_public,
+                                 public_user as _public_user,
+                                 serialize_row as _ser,
+                                 serialize_rows as _ser_all)
+from src.services.errors import ServiceError
+from src.services.quota_service import (app_quota_state, org_quota_state,
+                                        quota_state, KINDS)
+from src.services.validation import (budget_action as _budget_action,
+                                     budget_cny as _budget_cny,
+                                     budget_tokens as _budget_tokens)
+
 from src.observe.logging_setup import configure_logging, get_logger
 from src.observe import metrics as _metrics
 
@@ -51,6 +63,13 @@ WEB_DIR = Path(__file__).resolve().parents[1] / "web"
 
 app = FastAPI(title="明辨平台", version=__version__,
               description="P1 身份与会话层 + P2 执行核 + P3 异步任务/缓存/限流")
+
+
+@app.exception_handler(ServiceError)
+async def _service_error_handler(request, exc: ServiceError):
+    """服务层领域异常 → HTTP 响应的唯一翻译点（路由只调服务，不再各自 try/except）。"""
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail},
+                        headers=exc.headers or None)
 
 
 # ---------------------------------------------------------------------------
@@ -136,40 +155,10 @@ async def _security_headers_mw(request, call_next):
 
 
 # ---------------------------------------------------------------------------
-# 序列化辅助
+# 序列化辅助：已迁至 src/services/common.py（服务层拆分，D10 后第一笔债）
+# 这里保留 `_ser` / `_ser_all` / `_public_user` 名称导入，兼容既有调用与测试。
 # ---------------------------------------------------------------------------
-def _ser(row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    if row is None:
-        return None
-    out = {}
-    for k, v in row.items():
-        if isinstance(v, dt.datetime):
-            out[k] = v.isoformat()
-        else:
-            out[k] = v
-    return out
-
-
-def _ser_all(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    return [_ser(r) for r in rows if r is not None]
-
-
-def _public_user(row: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    对外返回的用户信息，**必须剔除 api_key_hash**。
-
-    密钥哈希虽然不是明文，但把它返回给客户端毫无必要，
-    只会给离线爆破提供一个可验证的目标（拿到哈希就能本地反复试）。
-    最小暴露原则：客户端只需要 id / name / role / status / key 前缀。
-    """
-    out = _ser(row) or {}
-    out.pop("api_key_hash", None)
-    # 轮换宽限期内的旧 key 哈希同样不能外泄（与主 key 哈希同性质）
-    out.pop("prev_key_hash", None)
-    # 请求上下文注入的内部键（_app / _app_id 等）不进对外响应
-    for _k in [k for k in out if str(k).startswith("_")]:
-        out.pop(_k, None)
-    return out
+# （import 见文件顶部 from src.services.common import ...）
 
 
 # ---------------------------------------------------------------------------
@@ -477,19 +466,13 @@ class CreateUserIn(BaseModel):
 
 @app.post("/v1/users", dependencies=[Depends(auth.require_admin)])
 async def create_user(body: CreateUserIn):
-    """
-    创建用户。返回的 api_key **只出现这一次**，之后系统里只有哈希。
-    """
-    res = repo.create_user(body.name, body.role)
-    repo.add_audit(res["user"]["id"], "user_create", target=res["user"]["id"],
-                   detail=f"name={body.name}, role={body.role}")
-    return {"user": _public_user(res["user"]), "api_key": res["api_key"],
-            "hint": "请立即保存此 Key，系统不再保存明文"}
+    """创建用户。返回的 api_key **只出现这一次**，之后系统里只有哈希。"""
+    return users_service.create_user(body.name, body.role)
 
 
 @app.get("/v1/users", dependencies=[Depends(auth.require_admin)])
 async def list_users():
-    return {"users": [_public_user(u) for u in repo.list_users()]}
+    return {"users": users_service.list_users()}
 
 
 class RotateIn(BaseModel):
@@ -498,12 +481,7 @@ class RotateIn(BaseModel):
 
 @app.post("/v1/users/rotate-key", dependencies=[Depends(auth.require_admin)])
 async def rotate_key(body: RotateIn):
-    if repo.get_user_by_id(body.user_id) is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "用户不存在")
-    plain = repo.rotate_api_key(body.user_id)
-    repo.add_audit(body.user_id, "user_rotate_key", target=body.user_id,
-                   detail="by=admin；旧 Key 进入宽限期")
-    return {"user_id": body.user_id, "api_key": plain}
+    return users_service.rotate_user_key(body.user_id)
 
 
 class UpdateUserIn(BaseModel):
@@ -527,83 +505,8 @@ class UpdateUserIn(BaseModel):
 
 @app.patch("/v1/users/{user_id}", dependencies=[Depends(auth.require_admin)])
 async def update_user(user_id: str, body: UpdateUserIn):
-    cur = repo.get_user_by_id(user_id)
-    if cur is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "用户不存在")
-    raw = body.model_dump(exclude_unset=True)
-    if not raw:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "没有可更新的字段")
-
-    new: Dict[str, Any] = {}
-    if "name" in raw:
-        name = str(raw["name"] or "").strip()
-        if not name or len(name) > 128:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "name 不能为空且不超过 128 字")
-        new["name"] = name
-    if "role" in raw:
-        role = str(raw["role"] or "").strip()
-        if role not in repo.USER_ROLES:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                                "role 必须是 employee / manager / hr / admin 之一")
-        new["role"] = role
-    if "status" in raw:
-        st = str(raw["status"] or "").strip()
-        if st not in repo.USER_STATUSES:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                                "status 必须是 active / disabled 之一")
-        new["status"] = st
-    if "dept_id" in raw:
-        dept = str(raw["dept_id"] or "").strip()
-        if len(dept) > 64:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "dept_id 不超过 64 字")
-        new["dept_id"] = dept or None
-    if "secret_clearance" in raw:
-        try:
-            lvl = int(raw["secret_clearance"])
-        except (TypeError, ValueError):
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "secret_clearance 必须是整数 1~3")
-        if lvl < 1 or lvl > 3:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "secret_clearance 必须是 1~3")
-        new["secret_clearance"] = lvl
-    # 租户配额 P7：个人每日配额覆盖。显式 null = 清除覆盖（继承平台默认）；
-    # 0 = 不限制；正整数 = 上限。只影响「个人层」，与组织共享池是两层独立限制。
-    for qk in ("quota_messages_per_day", "quota_searches_per_day"):
-        if qk not in raw:
-            continue
-        qv = raw[qk]
-        if qv is None:
-            new[qk] = None
-            continue
-        try:
-            qv = int(qv)
-        except (TypeError, ValueError):
-            raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                                f"{qk} 必须是整数（0=不限制，null=继承平台默认）")
-        if qv < 0 or qv > 1000000:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                                f"{qk} 必须在 0~1000000 之间（0=不限制，null=继承平台默认）")
-        new[qk] = qv
-
-    # 防止锁死：目标是当前唯一活跃管理员，且本操作会撤销其管理员/活跃身份 → 拒绝
-    was_active_admin = (cur.get("role") == "admin" and cur.get("status") == "active")
-    will_be_active_admin = (
-        (new.get("role", cur.get("role")) == "admin")
-        and (new.get("status", cur.get("status")) == "active")
-    )
-    if was_active_admin and not will_be_active_admin and repo.count_active_admins() <= 1:
-        raise HTTPException(status.HTTP_409_CONFLICT,
-                            "不能停用或降级最后一个活跃管理员（否则管理后台将无人可用）")
-
-    changed = {}
-    for k, v in new.items():
-        if cur.get(k) != v:
-            changed[k] = [cur.get(k), v]
-    if not changed:
-        return {"user": _public_user(cur), "changed": {}}
-    updated = repo.update_user(user_id, new)
-    diff = "; ".join(f"{k}:{old}->{val}" for k, (old, val) in changed.items())
-    repo.add_audit(user_id, "user_update", target=user_id, detail=f"by=admin; {diff}")
-    return {"user": _public_user(updated), "changed": changed}
+    """用户字段部分更新（校验 / 最后管理员保护 / 审计在 users_service）。"""
+    return users_service.update_user(user_id, body.model_dump(exclude_unset=True))
 
 
 # ---------------------------------------------------------------------------
@@ -656,290 +559,65 @@ class AppKeyRotateIn(BaseModel):
     grace_hours: Optional[int] = None
 
 
-def _admin_audit(action: str, target: str, detail: str = "") -> None:
-    """管理员令牌操作的审计（actor 取任一活跃管理员，detail 注 by=admin）。"""
-    actor = repo.any_active_admin_id()
-    if actor:
-        repo.add_audit(actor, action, target=target, detail=f"by=admin; {detail}")
-
-
-def _app_key_public(row: Dict[str, Any]) -> Dict[str, Any]:
-    """应用 Key 对外视图：绝不返回 key_hash / prev_key_hash（与用户 Key 同一纪律）。"""
-    out = _ser(row) or {}
-    out.pop("key_hash", None)
-    out.pop("prev_key_hash", None)
-    return out
-
-
-def _app_quota_field(field: str, val: Any) -> Optional[int]:
-    if val is None:
-        return None
-    try:
-        iv = int(val)
-    except (TypeError, ValueError):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                            f"{field} 必须是整数（0=不限制，null=继承平台默认）")
-    if iv < 0 or iv > 10_000_000:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                            f"{field} 必须在 0~10000000 之间（0=不限制）")
-    return iv
-
-
-def _app_ttl_field(field: str, val: Optional[int]) -> Optional[int]:
-    if val is None:
-        return None
-    try:
-        iv = int(val)
-    except (TypeError, ValueError):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{field} 必须是整数")
-    if iv < 0 or iv > 3650:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{field} 必须在 0~3650 之间")
-    return iv
-
-
-def _app_cost_view(app_id: str, since_days: int = 30) -> Dict[str, Any]:
-    """应用用量与成本视图：调用次数（按 kind）+ token 按模型 + 估算成本（同 /v1/cost 口径）。"""
-    since_days = max(1, min(int(since_days), 365))
-    by_kind = repo.app_usage_by_kind(app_id, since_days)
-    per_model = repo.app_token_usage(app_id, since_days)
-    ip = settings.llm_price_input_per_million
-    op = settings.llm_price_output_per_million
-    has_price = ip > 0 or op > 0
-    total_input = total_output = 0
-    by_model = []
-    for model, bucket in per_model.items():
-        it, ot = bucket["input_tokens"], bucket["output_tokens"]
-        total_input += it
-        total_output += ot
-        entry = {"model": model, "input_tokens": it, "output_tokens": ot}
-        if has_price:
-            entry["cost"] = round((it * ip + ot * op) / 1_000_000, 6)
-        by_model.append(entry)
-    total_cost = (round((total_input * ip + total_output * op) / 1_000_000, 6)
-                  if has_price else None)
-    return {
-        "since_days": since_days,
-        "calls": {"messages": int(by_kind.get("message", 0)),
-                  "searches": int(by_kind.get("tool:internet_search", 0)),
-                  "uploads": int(by_kind.get("upload", 0))},
-        "by_kind": by_kind,
-        "totals": {"input_tokens": total_input, "output_tokens": total_output,
-                   "cost": total_cost},
-        "by_model": by_model,
-    }
-
-
-def _app_list_item(row: Dict[str, Any], counts: Dict[str, int]) -> Dict[str, Any]:
-    app = _ser(row) or {}
-    today = repo.usage_today_app(row["id"], KINDS)
-    app["keys_count"] = counts.get(row["id"], 0)
-    app["today"] = {"messages": int(today["message"]),
-                    "searches": int(today["tool:internet_search"])}
-    return app
-
-
 @app.get("/v1/apps", dependencies=[Depends(auth.require_admin)])
 async def apps_list():
     """全部接入应用（含 Key 数量与今日调用量）。"""
-    rows = repo.list_apps()
-    counts = repo.app_key_counts()
-    items = [_app_list_item(r, counts) for r in rows]
-    return {"count": len(items), "apps": items,
-            "scope_catalog": app_scope.SCOPE_CATALOG}
+    return apps_service.list_apps()
 
 
 @app.post("/v1/apps", dependencies=[Depends(auth.require_admin)])
 async def apps_create(body: AppCreateIn):
     """创建接入应用。owner 是应用凭证背后的业务身份（数据隔离仍按 owner 的 user_id）。"""
-    owner = repo.get_user_by_id(body.owner_id)
-    if owner is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "拥有者用户不存在")
-    if owner.get("status") != "active":
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "拥有者用户已停用，不能作为应用 owner")
-    org_id = (body.org_id or "").strip() or None
-    if org_id and repo.get_org_row(org_id) is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "组织不存在")
-    try:
-        scopes = app_scope.normalize_scopes(body.scopes)
-    except ValueError as e:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
-    qm = _app_quota_field("quota_messages_per_day", body.quota_messages_per_day)
-    qs = _app_quota_field("quota_searches_per_day", body.quota_searches_per_day)
-    try:
-        b_cny = _budget_cny(body.budget_cny)
-        b_tok = _budget_tokens(body.budget_tokens)
-        b_act = _budget_action(body.budget_action) if body.budget_action is not None else "alert"
-    except ValueError as e:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
-    app = repo.create_app(body.name, body.owner_id, org_id=org_id,
-                          description=body.description, scopes=scopes,
-                          quota_messages_per_day=qm, quota_searches_per_day=qs,
-                          budget_cny=b_cny, budget_tokens=b_tok, budget_action=b_act)
-    _admin_audit("app_create", app["id"],
-                 f"name={app['name']} owner={body.owner_id} org={org_id or '-'} scopes={scopes}")
-    return {"app": _ser(app), "quota": app_quota_state(app),
-            "budget": budget_mod.app_state(app)}
+    return apps_service.create_app(body.model_dump())
 
 
 @app.get("/v1/apps/{app_id}", dependencies=[Depends(auth.require_admin)])
 async def apps_detail(app_id: str):
     """应用详情：信息 + Key 列表（无哈希）+ 配额快照 + 近 30 天用量/成本。"""
-    try:
-        app = repo.get_app_or_raise(app_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "应用不存在")
-    keys = [_app_key_public(k) for k in repo.list_app_keys(app_id)]
-    return {"app": _ser(app), "keys": keys, "quota": app_quota_state(app),
-            "budget": budget_mod.app_state(app),
-            "usage": _app_cost_view(app_id, 30)}
+    return apps_service.get_app_detail(app_id)
 
 
 @app.patch("/v1/apps/{app_id}", dependencies=[Depends(auth.require_admin)])
 async def apps_update(app_id: str, body: AppUpdateIn):
     """更新应用名称/描述/归属组织/scope/启停/应用级配额（部分更新）。"""
-    try:
-        cur = repo.get_app_or_raise(app_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "应用不存在")
-    raw = body.model_dump(exclude_unset=True)
-    if not raw:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "没有可更新的字段")
-    new: Dict[str, Any] = {}
-    if "name" in raw:
-        nm = str(raw["name"] or "").strip()
-        if not nm or len(nm) > 128:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "name 不能为空且不超过 128 字")
-        new["name"] = nm
-    if "description" in raw:
-        new["description"] = str(raw["description"] or "").strip()[:256]
-    if "org_id" in raw:
-        org_id = str(raw["org_id"] or "").strip() or None
-        if org_id and repo.get_org_row(org_id) is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "组织不存在")
-        new["org_id"] = org_id
-    if "scopes" in raw:
-        try:
-            new["scopes"] = app_scope.normalize_scopes(raw["scopes"] or "")
-        except ValueError as e:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
-    if "status" in raw:
-        st = str(raw["status"] or "").strip()
-        if st not in repo.APP_STATUSES:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "status 必须是 active / disabled 之一")
-        new["status"] = st
-    for qk in ("quota_messages_per_day", "quota_searches_per_day"):
-        if qk in raw:
-            new[qk] = _app_quota_field(qk, raw[qk])
-    # D5-6 成本中心：月度预算（显式 null 清除预算）
-    budget_parsers = {"budget_cny": _budget_cny, "budget_tokens": _budget_tokens,
-                      "budget_action": _budget_action}
-    for bk, parser in budget_parsers.items():
-        if bk in raw:
-            try:
-                new[bk] = parser(raw[bk])
-            except ValueError as e:
-                raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
-    changed = {k: [cur.get(k), v] for k, v in new.items() if cur.get(k) != v}
-    updated = repo.update_app(app_id, new) if new else cur
-    if changed:
-        diff = "; ".join(f"{k}:{old}->{val}" for k, (old, val) in changed.items())
-        _admin_audit("app_update", app_id, diff)
-    return {"app": _ser(updated), "changed": changed, "quota": app_quota_state(updated),
-            "budget": budget_mod.app_state(updated)}
+    return apps_service.update_app(app_id, body.model_dump(exclude_unset=True))
 
 
 @app.delete("/v1/apps/{app_id}", dependencies=[Depends(auth.require_admin)])
 async def apps_delete(app_id: str):
     """删除应用（同时删除其全部 Key；usage/tasks 历史账本保留 app_id 不删）。"""
-    row = repo.delete_app(app_id)
-    if row is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "应用不存在")
-    _admin_audit("app_delete", app_id, f"name={row.get('name')} owner={row.get('owner_id')}")
-    return {"status": "deleted", "app_id": app_id}
+    return apps_service.delete_app(app_id)
 
 
 @app.post("/v1/apps/{app_id}/keys", dependencies=[Depends(auth.require_admin)])
 async def apps_create_key(app_id: str, body: AppKeyCreateIn):
     """为应用签发新 Key（mj_app_ 前缀）。明文只返回这一次，库里只存哈希。"""
-    try:
-        app = repo.get_app_or_raise(app_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "应用不存在")
-    if app.get("status") != "active":
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "应用已停用，不能签发 Key")
-    ttl = _app_ttl_field("expires_in_days", body.expires_in_days)
-    res = repo.create_app_key(app_id, body.label, ttl)
-    kid = res["key"]["id"]
-    _admin_audit("app_key_create", app_id,
-                 f"key={kid} label={body.label or '-'} expires_in_days={ttl if ttl is not None else '默认'}")
-    return {"api_key": res["api_key"], "key": _app_key_public(res["key"]),
-            "note": "明文只显示这一次（服务端只存哈希）"}
+    return apps_service.create_app_key(app_id, body.label, body.expires_in_days)
 
 
 @app.get("/v1/apps/{app_id}/keys", dependencies=[Depends(auth.require_admin)])
 async def apps_list_keys(app_id: str):
     """应用的全部 Key（仅前缀/标签/状态/过期/最后使用时间；绝无明文与哈希）。"""
-    try:
-        repo.get_app_or_raise(app_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "应用不存在")
-    keys = [_app_key_public(k) for k in repo.list_app_keys(app_id)]
-    return {"count": len(keys), "keys": keys}
+    return apps_service.list_app_keys(app_id)
 
 
 @app.post("/v1/apps/{app_id}/keys/{key_id}/rotate",
           dependencies=[Depends(auth.require_admin)])
 async def apps_rotate_key(app_id: str, key_id: str, body: AppKeyRotateIn):
     """轮换应用 Key：旧 Key 进入宽限期（默认 MJ_KEY_GRACE_HOURS），宽限期后可切流。"""
-    try:
-        repo.get_app_or_raise(app_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "应用不存在")
-    ttl = _app_ttl_field("expires_in_days", body.expires_in_days)
-    grace = body.grace_hours
-    if grace is not None:
-        try:
-            grace = int(grace)
-        except (TypeError, ValueError):
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "grace_hours 必须是整数")
-        if grace < 0 or grace > 8760:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "grace_hours 必须在 0~8760 之间")
-    try:
-        plain = repo.rotate_app_key(app_id, key_id, ttl, grace)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "应用 Key 不存在")
-    except ValueError as e:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
-    _admin_audit("app_key_rotate", app_id,
-                 f"key={key_id} grace_hours={grace if grace is not None else '默认'}")
-    return {"api_key": plain,
-            "key": _app_key_public(repo.get_app_key_row(app_id, key_id) or {}),
-            "note": "明文只显示这一次；旧 Key 在宽限期内仍可用，之后自动失效"}
+    return apps_service.rotate_app_key(app_id, key_id, body.expires_in_days, body.grace_hours)
 
 
 @app.delete("/v1/apps/{app_id}/keys/{key_id}", dependencies=[Depends(auth.require_admin)])
 async def apps_revoke_key(app_id: str, key_id: str):
     """吊销应用 Key（立即失效，含宽限期旧 Key；记录保留可审计）。"""
-    try:
-        repo.get_app_or_raise(app_id)
-        row = repo.revoke_app_key(app_id, key_id)
-    except repo.NotFound as e:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(e))
-    _admin_audit("app_key_revoke", app_id, f"key={key_id}")
-    return {"status": "revoked", "key": _app_key_public(row)}
+    return apps_service.revoke_app_key(app_id, key_id)
 
 
 @app.get("/v1/apps/{app_id}/usage", dependencies=[Depends(auth.require_admin)])
 async def apps_usage(app_id: str, since_days: int = 30):
     """应用用量与成本：调用次数（按 kind）、token 按模型、估算成本、配额快照。"""
-    try:
-        app = repo.get_app_or_raise(app_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "应用不存在")
-    return {"app_id": app_id, "name": app.get("name") or "",
-            "quota": app_quota_state(app),
-            "budget": budget_mod.app_state(app),
-            "usage": _app_cost_view(app_id, since_days)}
+    return apps_service.app_usage(app_id, since_days)
 
 
 @app.get("/v1/budgets", dependencies=[Depends(auth.require_admin)])
@@ -1217,40 +895,6 @@ async def _prepare_message_request(user: Dict, session_id: str, body: SendMessag
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
 
     return sess, tier, query, effort, model, replay_id, gate_in
-
-
-BUDGET_ACTIONS = budget_mod.ACTIONS
-
-
-def _budget_cny(val: Any) -> Optional[float]:
-    if val is None:
-        return None
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        raise ValueError("budget_cny 必须是数字（清除预算传 null）")
-    if not (0 < f <= 1_000_000_000):
-        raise ValueError("budget_cny 必须大于 0 且不超过 1e9（清除预算传 null）")
-    return round(f, 6)
-
-
-def _budget_tokens(val: Any) -> Optional[int]:
-    if val is None:
-        return None
-    try:
-        iv = int(val)
-    except (TypeError, ValueError):
-        raise ValueError("budget_tokens 必须是整数（清除预算传 null）")
-    if iv <= 0 or iv > 10 ** 13:
-        raise ValueError("budget_tokens 必须大于 0 且不超过 1e13（清除预算传 null）")
-    return iv
-
-
-def _budget_action(val: Any) -> str:
-    s = "" if val is None else str(val).strip()
-    if s not in BUDGET_ACTIONS:
-        raise ValueError("budget_action 必须是 alert / downgrade / block 之一")
-    return s
 
 
 def _apply_budget(user: Dict, tier: str, model: str, effort: str):
