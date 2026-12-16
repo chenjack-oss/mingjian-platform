@@ -136,6 +136,8 @@ def _public_user(row: Dict[str, Any]) -> Dict[str, Any]:
     """
     out = _ser(row) or {}
     out.pop("api_key_hash", None)
+    # 轮换宽限期内的旧 key 哈希同样不能外泄（与主 key 哈希同性质）
+    out.pop("prev_key_hash", None)
     return out
 
 

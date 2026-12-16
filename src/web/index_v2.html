@@ -213,7 +213,10 @@
                    background:#fafbfc;user-select:none}
   .sources summary:hover{color:var(--text)}
   .sources .srcrow{padding:8px 10px;border-top:1px solid var(--line)}
-  .sources .srchead{font-weight:500;color:var(--text);line-height:1.5}
+  .sources .srchead{font-weight:500;color:var(--text);line-height:1.5;
+                    display:flex;gap:8px;align-items:baseline;justify-content:space-between}
+  .sources .srcscore{color:var(--muted);font-size:11.5px;font-weight:400;flex:0 0 auto}
+  .sources mark{background:#fff3c4;color:inherit;border-radius:2px;padding:0 1px}
   .sources .srcsub{color:var(--muted);font-size:11.5px;margin-top:1px}
   .sources .srcsnippet{color:var(--muted);font-size:12px;margin-top:4px;line-height:1.55;
                        white-space:pre-wrap;word-break:break-word}
@@ -264,6 +267,28 @@
   .stat{border:1px solid var(--line);border-radius:12px;padding:14px 16px}
   .stat b{display:block;font-size:22px;font-weight:500}
   .stat span{font-size:12px;color:var(--muted)}
+  /* 管理后台 */
+  .admform{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px}
+  .admform input,.admform select{height:32px;border:1px solid var(--line);border-radius:8px;
+    padding:0 10px;font:inherit;background:#fff;color:var(--text);outline:none}
+  .admform input:focus,.admform select:focus{border-color:var(--brand)}
+  .admbtn{cursor:pointer;border:1px solid var(--line);background:#fff;color:var(--text);
+    border-radius:8px;padding:6px 12px;font:inherit}
+  .admbtn:hover{background:var(--hover)}
+  .admbtn.primary{background:var(--brand);border-color:var(--brand);color:#fff}
+  .admbtn.primary:hover{opacity:.92;background:var(--brand)}
+  .admbtn[disabled]{opacity:.5;cursor:default}
+  .admtable{width:100%;border-collapse:collapse;font-size:12.5px}
+  .admtable th,.admtable td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);
+    white-space:nowrap}
+  .admtable td.wrap{white-space:normal;word-break:break-all}
+  .admtable th{color:var(--muted);font-weight:500}
+  .admwrap{overflow-x:auto}
+  .keybox{margin-top:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;
+    background:var(--warn-soft);font-size:12.5px;word-break:break-all;line-height:1.8}
+  .keybox code{font-family:ui-monospace,monospace;background:#fff;border:1px solid var(--line);
+    border-radius:5px;padding:1px 6px}
+  .admmuted{color:var(--muted);font-size:12.5px}
 
   /* 登录 */
   .mask{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
@@ -334,6 +359,10 @@
           <path d="M9 3h6l2 2h2a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h2z"/>
           <path d="M9 11h6M9 15h4"/></svg>
         审计日志</button>
+      <button class="nav" data-view="admin" id="navAdmin" style="display:none">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round">
+          <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.2a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.2a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.2a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.2a1.7 1.7 0 0 0-1.4 1z"/></svg>
+        管理后台</button>
     </nav>
 
     <div class="sect">最近</div>
@@ -508,6 +537,59 @@
         <h2>审计日志</h2>
         <div class="sub">关键操作留痕（建用户 / 取消任务 / 续跑 / 删记忆）—— 合规底线</div>
         <div id="auditList"></div>
+      </div>
+    </section>
+
+    <!-- 管理后台（管理员可见）：用户 / Key / 模型配置 / 知识库状态 -->
+    <section class="view" id="view-admin">
+      <div class="page">
+        <h2>管理后台</h2>
+        <div class="sub">用户与 Key 管理需管理员令牌（只存于当前标签页 sessionStorage，关闭即清）；模型与知识库为实时只读配置状态</div>
+
+        <div class="panel">
+          <h3>管理员令牌</h3>
+          <p>用于调用 /v1/users（建用户 / 轮换 Key），不会写入 localStorage。</p>
+          <div class="admform">
+            <input id="admToken" type="password" placeholder="X-Admin-Token" autocomplete="off" style="min-width:260px">
+            <button class="admbtn primary" id="admLoad" type="button">加载用户列表</button>
+            <button class="admbtn" id="admClear" type="button">清除令牌</button>
+          </div>
+          <div id="admMsg" class="admmuted" style="margin-top:8px"></div>
+        </div>
+
+        <div class="panel">
+          <h3>新建用户</h3>
+          <p>创建后 API Key 只返回这一次（服务端仅存哈希），请当场保存。</p>
+          <div class="admform">
+            <input id="admName" placeholder="姓名 / 备注" autocomplete="off">
+            <select id="admRole">
+              <option value="employee">员工</option>
+              <option value="manager">主管</option>
+              <option value="hr">人事</option>
+              <option value="admin">管理员</option>
+            </select>
+            <button class="admbtn primary" id="admCreate" type="button">创建并签发 Key</button>
+          </div>
+          <div id="admNewKey"></div>
+        </div>
+
+        <div class="panel">
+          <h3>用户列表 <span class="admmuted" id="admUserCount"></span></h3>
+          <div id="admUsers" class="admwrap"><p class="admmuted">输入管理员令牌后加载。</p></div>
+        </div>
+
+        <div class="panel">
+          <h3>模型配置（只读） <span class="admmuted" id="admModelSummary"></span></h3>
+          <p>可用模型来自 /v1/models；Key 在服务端 .env 配置，前端不接触密钥。</p>
+          <div id="admModels" class="admwrap"><p class="admmuted">加载中…</p></div>
+        </div>
+
+        <div class="panel">
+          <h3>知识库状态 <span class="admmuted" id="admKbSummary"></span></h3>
+          <p>实时探活 MCP + HTTP 双通道。当前 MCP 仅暴露只读检索工具（kb_lookup / kb_search / kb_stats），文档上传/删除/重建索引需在 Agentic RAG 服务侧维护。</p>
+          <div id="admKb"><p class="admmuted">加载中…</p></div>
+          <div class="admform"><button class="admbtn" id="admKbRefresh" type="button">重新探活</button></div>
+        </div>
       </div>
     </section>
   </main>
@@ -686,6 +768,7 @@ function showView(v){
   if(v==='space') renderMe();
   if(v==='audit') renderAudit();
   if(v==='agents') renderAgents();
+  if(v==='admin') renderAdmin();
 }
 document.querySelectorAll('.nav[data-view]').forEach(b=>{
   b.onclick = ()=>showView(b.dataset.view);
@@ -702,6 +785,8 @@ async function boot(){
   if(!r.ok) return;
   const me = await r.json();
   $('uname').textContent = me.user.name || me.user.id;
+  meRole = (me.user && me.user.role) || '';
+  if($('navAdmin')) $('navAdmin').style.display = (meRole === 'admin') ? 'flex' : 'none';
   $('mask').style.display='none';
   $('app').style.display='flex';
   if(window.innerWidth <= 820){ $('side').classList.add('hide'); $('unfold').style.display='block'; }
@@ -1155,6 +1240,42 @@ function renderArtifacts(w, list, beforeEl){
   else w.appendChild(box);
 }
 
+/* 来源片段高亮：从提问里抽关键词（去停用词 + 长中文串切 2-gram），
+   只做视觉强调，不改变片段内容；所有文本先 esc 再包 <mark>，防注入。 */
+function escRe(s){ return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+function queryTerms(q){
+  let s = String(q || '');
+  const stop = ['请问','一下','有哪些','有什么','是什么','怎么样','怎么','如何','什么',
+                '关于','可以','是否','知识库里','知识库','里的','哪些','吗','呢','的','了',
+                '和','与','在','是','有','里','中','请','问','？','?','，',',','。','.','、'];
+  stop.forEach(w => { s = s.split(w).join(' '); });
+  const parts = s.split(/[\s\p{P}]+/u).map(x => x.trim()).filter(x => x.length >= 2);
+  const terms = new Set();
+  parts.forEach(p => {
+    if(p.length <= 6) terms.add(p);
+    if(p.length > 4){
+      for(let i=0; i<p.length-1 && terms.size<8; i++) terms.add(p.slice(i, i+2));
+    }
+  });
+  return [...terms].filter(t => t.length >= 2).sort((a,b) => b.length - a.length).slice(0, 10);
+}
+function highlightSnippet(text, q){
+  const raw = String(text || '');
+  const terms = queryTerms(q);
+  if(!terms.length) return esc(raw);
+  let out = esc(raw);
+  try{
+    const re = new RegExp('(' + terms.map(t => escRe(esc(t))).join('|') + ')', 'g');
+    out = out.replace(re, '<mark>$1</mark>');
+  }catch(e){}
+  return out;
+}
+function prevQuery(w){
+  const p = w && w.previousElementSibling;
+  if(p && p.classList && p.classList.contains('me')) return p.dataset.content || '';
+  const us = document.querySelectorAll('#log .msg.me');
+  return us.length ? (us[us.length-1].dataset.content || '') : '';
+}
 function renderSources(w, meta_, beforeEl){
   const list = (meta_ && (meta_.sources || (meta_.evidence && meta_.evidence.sources))) || [];
   if(!w || !list.length) return;
@@ -1162,12 +1283,21 @@ function renderSources(w, meta_, beforeEl){
   const box = document.createElement('details'); box.className='sources';
   const sum = document.createElement('summary');
   const inh = !!(meta_ && meta_.evidence && meta_.evidence.inherited);
+  const q = prevQuery(w);
   sum.textContent = '参考来源（' + list.length + (inh ? ' · 沿用上一轮' : '') + '）';
   box.appendChild(sum);
   list.forEach((s, i)=>{
     const row = document.createElement('div'); row.className='srcrow';
     const head = document.createElement('div'); head.className='srchead';
-    head.textContent = (i+1) + '. ' + (s.title || s.source || '未命名来源');
+    // 统一相关度口径：优先展示 dense_score（余弦 0~1），没有才退回通道原始 score，
+    // 并用不同标签区分，避免 0.42 与 1.0 两种量纲混排被误读。
+    const ds = (s.dense_score != null && !isNaN(Number(s.dense_score))) ? Number(s.dense_score) : null;
+    const sc = (s.score != null && !isNaN(Number(s.score))) ? Number(s.score) : null;
+    let scoreTxt = '', scoreTip = '';
+    if(ds != null){ scoreTxt = '相关度 ' + ds.toFixed(2); scoreTip = '向量余弦相似度（0~1，越高越相关）'; }
+    else if(sc != null){ scoreTxt = '检索分 ' + sc.toFixed(2); scoreTip = '检索通道原始分数（量纲依通道而定）'; }
+    head.innerHTML = '<span>' + (i+1) + '. ' + esc(s.title || s.source || '未命名来源') + '</span>'
+      + (scoreTxt ? '<span class="srcscore" title="' + scoreTip + '">' + scoreTxt + '</span>' : '');
     row.appendChild(head);
     if(s.source && s.title && s.title !== s.source){
       const sub = document.createElement('div'); sub.className='srcsub';
@@ -1175,7 +1305,8 @@ function renderSources(w, meta_, beforeEl){
     }
     if(s.snippet){
       const sn = document.createElement('div'); sn.className='srcsnippet';
-      sn.textContent = s.snippet; row.appendChild(sn);
+      sn.innerHTML = highlightSnippet(s.snippet, q);
+      row.appendChild(sn);
     }
     box.appendChild(row);
   });
@@ -1868,6 +1999,162 @@ async function renderAgents(){
   }
 }
 
+/* ---------- 管理后台（管理员可见） ---------- */
+const ADM_TOK = 'mj_admin_token';   // 只存 sessionStorage：关闭标签页即清
+let meRole = '';
+function admTok(){ return sessionStorage.getItem(ADM_TOK) || ''; }
+async function adminFetch(path, opt={}){
+  opt.headers = Object.assign({'X-Admin-Token': admTok(), 'Content-Type':'application/json'}, opt.headers||{});
+  return fetch(BASE + path, opt);
+}
+function copyText(text, btn){
+  const done = ok=>{ if(!btn) return; const old=btn.textContent; btn.textContent= ok?'已复制':'复制失败';
+    setTimeout(()=>{ btn.textContent=old; }, 1200); };
+  try{
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(text).then(()=>done(true), ()=>done(false));
+    }else{
+      const ta=document.createElement('textarea'); ta.value=text; document.body.appendChild(ta);
+      ta.select(); const ok=document.execCommand('copy'); ta.remove(); done(ok);
+    }
+  }catch(e){ done(false); }
+}
+function showSecretKey(title, keyVal, hint){
+  const box = $('admNewKey'); if(!box) return;
+  box.innerHTML = '<div class="keybox"><b>'+esc(title)+'</b><br>'
+    + '<code>'+esc(keyVal)+'</code> '
+    + '<button class="admbtn" id="admCopyKey" type="button">复制</button><br>'
+    + '<span class="admmuted">'+esc(hint || '请立即保存，服务端只存哈希。')+'</span></div>';
+  const cp = $('admCopyKey');
+  if(cp) cp.onclick = ()=>copyText(keyVal, cp);
+}
+async function admLoadUsers(){
+  const box = $('admUsers'); if(!box) return;
+  if(!admTok()){ box.innerHTML = '<p class="admmuted">请先输入管理员令牌。</p>'; return; }
+  $('admMsg').textContent = '';
+  box.innerHTML = '<p class="admmuted">加载中…</p>';
+  let r;
+  try{ r = await adminFetch('/v1/users'); }
+  catch(e){ box.innerHTML = '<p class="admmuted">网络错误：'+esc(String(e))+'</p>'; return; }
+  if(!r.ok){
+    let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
+    $('admMsg').innerHTML = '<span style="color:var(--warn)">加载失败：'+esc(msg)+'</span>';
+    box.innerHTML = '<p class="admmuted">请检查管理员令牌。</p>';
+    return;
+  }
+  const d = await r.json(); const rows = d.users || [];
+  $('admUserCount').textContent = '（' + rows.length + ' 个）';
+  if(!rows.length){ box.innerHTML = '<p class="admmuted">暂无用户。</p>'; return; }
+  box.innerHTML = '<table class="admtable"><thead><tr>'
+    + '<th>姓名</th><th>用户 ID</th><th>角色</th><th>状态</th><th>Key 前缀</th><th>创建时间</th><th>操作</th>'
+    + '</tr></thead><tbody>'
+    + rows.map(u=>'<tr>'
+      + '<td>'+esc(u.name || '-')+'</td>'
+      + '<td><code>'+esc(u.id || '')+'</code></td>'
+      + '<td>'+esc(tierRoleLabel(u.role))+'</td>'
+      + '<td>'+esc(u.status || '')+'</td>'
+      + '<td><code>'+esc((u.api_key_prefix || '') + '…')+'</code></td>'
+      + '<td>'+esc(fmtTime(u.created_at))+'</td>'
+      + '<td><button class="admbtn" data-rotate="'+esc(u.id || '')+'" data-name="'+esc(u.name || u.id || '')+'" type="button">轮换 Key</button></td>'
+      + '</tr>').join('')
+    + '</tbody></table>';
+  box.querySelectorAll('button[data-rotate]').forEach(btn=>{
+    btn.onclick = async ()=>{
+      if(!confirm('确认轮换「' + btn.dataset.name + '」的 API Key？旧 Key 宽限期后失效。')) return;
+      btn.disabled = true;
+      try{
+        const rr = await adminFetch('/v1/users/rotate-key', {
+          method:'POST', body: JSON.stringify({user_id: btn.dataset.rotate})});
+        if(rr.ok){
+          const rd = await rr.json();
+          showSecretKey('新 API Key（' + btn.dataset.name + '）', rd.api_key,
+                        '旧 Key 进入宽限期后失效；请立即保存新 Key（只显示这一次）。');
+          admLoadUsers();
+        }else{
+          btn.disabled = false;
+          let msg = 'HTTP '+rr.status; try{ msg = (await rr.json()).detail || msg; }catch(e){}
+          $('admMsg').innerHTML = '<span style="color:var(--warn)">轮换失败：'+esc(msg)+'</span>';
+        }
+      }catch(e){
+        btn.disabled = false;
+        $('admMsg').innerHTML = '<span style="color:var(--warn)">轮换失败：'+esc(String(e))+'</span>';
+      }
+    };
+  });
+}
+async function admCreateUser(){
+  const name = ($('admName').value || '').trim();
+  const role = $('admRole').value || 'employee';
+  if(!name){ $('admName').focus(); $('admMsg').textContent = '请填写姓名/备注'; return; }
+  if(!admTok()){ $('admMsg').textContent = '请先输入管理员令牌'; return; }
+  const btn = $('admCreate'); btn.disabled = true;
+  try{
+    const r = await adminFetch('/v1/users', {method:'POST', body: JSON.stringify({name, role})});
+    if(!r.ok){
+      let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
+      $('admMsg').innerHTML = '<span style="color:var(--warn)">创建失败：'+esc(msg)+'</span>';
+      return;
+    }
+    const d = await r.json();
+    $('admName').value = '';
+    showSecretKey('新用户「' + name + '」的 API Key', d.api_key,
+                  '只显示这一次，请立即交给用户保存；库中只有哈希。');
+    admLoadUsers();
+  }catch(e){
+    $('admMsg').innerHTML = '<span style="color:var(--warn)">创建失败：'+esc(String(e))+'</span>';
+  }finally{ btn.disabled = false; }
+}
+function renderAdminModels(){
+  const box = $('admModels'); if(!box) return;
+  if(!MODELS.length){ box.innerHTML = '<p class="admmuted">模型目录为空（/v1/models 未返回）。</p>'; return; }
+  const readyCount = MODELS.filter(m=>m.ready).length;
+  $('admModelSummary').textContent = '（' + readyCount + ' / ' + MODELS.length + ' 个可用）';
+  box.innerHTML = '<table class="admtable"><thead><tr>'
+    + '<th>模型</th><th>ID</th><th>供应商</th><th>标签</th><th>状态</th></tr></thead><tbody>'
+    + MODELS.map(m=>'<tr>'
+      + '<td>'+esc(m.label || m.id) + (m.default ? ' <span class="admmuted">默认</span>' : '')+'</td>'
+      + '<td><code>'+esc(m.id || '')+'</code></td>'
+      + '<td>'+esc(m.provider || '-')+'</td>'
+      + '<td>'+esc((m.tags || []).join(' / ') || '-')+'</td>'
+      + '<td>'+(m.ready ? '<span class="st ok">Key 已配置</span>' : '<span class="st no">Key 未配置</span>')+'</td>'
+      + '</tr>').join('')
+    + '</tbody></table>';
+}
+async function renderAdminKb(){
+  const box = $('admKb'); if(!box) return;
+  box.innerHTML = '<p class="admmuted">正在探活…</p>';
+  try{
+    const r = await api('/v1/kb/status');
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    const d = await r.json();
+    const fmt = v => (v===null || v===undefined || v==='') ? '-' : v;
+    const ch = d.channels || {}; const mcp = ch.mcp || {}, http = ch.http || {};
+    $('admKbSummary').textContent = d.connected ? '（已接入 · 文档 ' + fmt(d.doc_count) + ' 条）' : '（未就绪）';
+    box.innerHTML = '<div class="admwrap"><table class="admtable"><tbody>'
+      + '<tr><th>连接</th><td>'+(d.connected ? '<span class="st ok">已接入</span>' : '<span class="st no">未就绪</span>')+'</td></tr>'
+      + '<tr><th>文档条数</th><td>'+esc(String(fmt(d.doc_count)))+'</td></tr>'
+      + '<tr><th>检索后端</th><td>'+esc(String(fmt(d.backend)))+'</td></tr>'
+      + '<tr><th>索引</th><td>'+esc(String(fmt(d.index)))+'</td></tr>'
+      + '<tr><th>向量维度</th><td>'+esc(String(fmt(d.embedding_dim)))+'</td></tr>'
+      + '<tr><th>重排 / 路由</th><td>'+(d.reranker?'开':'关')+' / '+(d.route?'开':'关')+'</td></tr>'
+      + '<tr><th>MCP 通道</th><td>'+(mcp.ok ? '✅ '+esc((mcp.tools||[]).join(' / ')) : '—')+'</td></tr>'
+      + '<tr><th>HTTP 通道</th><td>'+(http.ok ? '✅' : '—')+'</td></tr>'
+      + (d.error ? '<tr><th>错误</th><td class="wrap">'+esc(String(d.error))+'</td></tr>' : '')
+      + '</tbody></table></div>';
+  }catch(e){
+    $('admKbSummary').textContent = '（探活失败）';
+    box.innerHTML = '<p class="admmuted">探活失败：'+esc(String(e))+'</p>';
+  }
+}
+function renderAdmin(){
+  const tokEl = $('admToken');
+  if(tokEl && !tokEl.value) tokEl.value = admTok();
+  renderAdminModels();
+  renderAdminKb();
+  if(admTok()) admLoadUsers();
+  else { $('admUsers').innerHTML = '<p class="admmuted">输入管理员令牌后加载。</p>'; $('admUserCount').textContent=''; }
+}
+
 /* ---------- 事件绑定 ---------- */
 $('login').onclick = async ()=>{
   key = $('key').value.trim(); if(!key) return;
@@ -1893,6 +2180,22 @@ function toggleAdv(){
 }
 $('advBtn').onclick = toggleAdv;
 $('advBtn2').onclick = toggleAdv;
+// 管理后台事件（仅管理员导航可见；接口仍由服务端 X-Admin-Token 强校验）
+if($('admLoad')) $('admLoad').onclick = ()=>{
+  sessionStorage.setItem(ADM_TOK, ($('admToken').value || '').trim());
+  admLoadUsers();
+};
+if($('admClear')) $('admClear').onclick = ()=>{
+  sessionStorage.removeItem(ADM_TOK);
+  $('admToken').value = '';
+  $('admUsers').innerHTML = '<p class="admmuted">令牌已清除。</p>';
+  $('admUserCount').textContent = '';
+  $('admMsg').textContent = '';
+};
+if($('admCreate')) $('admCreate').onclick = admCreateUser;
+if($('admKbRefresh')) $('admKbRefresh').onclick = renderAdminKb;
+if($('admToken')) $('admToken').addEventListener('keydown', e=>{ if(e.key==='Enter') $('admLoad').click(); });
+if($('admName')) $('admName').addEventListener('keydown', e=>{ if(e.key==='Enter') $('admCreate').click(); });
 // 首页示例：点击填入输入框（不直接发送，便于用户修改）
 document.querySelectorAll('#samples button').forEach(b=>{
   b.onclick = ()=>{

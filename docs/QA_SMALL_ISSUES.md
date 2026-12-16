@@ -4,6 +4,12 @@
 
 ## 已修复
 
+### 2026-12-16 · 第十一轮：知识库来源卡片证据质量（已修）
+- **相关度口径混排**：来源卡片看不到分数，且 `score` 在不同通道量纲不同（RRF/混合分/余弦）。→ `kb_analyst._record_evidence` 保留并 round 4 位 `dense_score`/`score`（items 与 citations 两路），前端优先显示「相关度 0.xx」（dense 余弦 0~1），无 dense 时才显示「检索分 0.xx」并用 tooltip 注明量纲。
+- **命中片段高亮**：新增 `queryTerms`（去停用词 + 长中文串切 2-gram，最多 10 词）与 `highlightSnippet`（先 `esc` 再包 `<mark>`），在来源片段中高亮提问关键词。
+- 测试：新增 `tests/test_kb_evidence_quality.py` 5 条，全量 **295 passed** + 8 脚本自检。
+- 实测（本地 uvicorn + 真实模型 + Edge headless）：问「知识库里电池充电有哪些注意事项？」→ 来源卡片 5 行均带 `相关度 0.71/0.71/0.70/0.69/0.68`，高亮词 `电池充电`/`注意事项`；`highlightSnippet('<script>alert(1)</script> 电池充电','script alert 电池')` 输出 `&lt;<mark>script</mark>&gt;<mark>alert</mark>(1)&lt;/<mark>script</mark>&gt; <mark>电池</mark>充电`（已转义），无 img 注入、无 console error。
+
 ### 2026-12-16 · 第十轮：调研异步任务交付体验（已修）
 - **进度反馈**：`trackTask` 占位卡新增不确定进度条（`.taskbar`，不编造百分比）+ 真实心跳标签「心跳 Ns 前」（取任务 `updated_at`，`parseServerTime` 给 naive UTC 补 Z）；进入终态移除进度条。
 - **结果交付**：异步任务成功卡片新增「下载报告 (.md)」按钮（Blob 下载，文件名 `调研报告_<taskid>.md`），即使本轮未调用 `write_document` 也能把 Markdown 报告带走；原有产物卡片/来源卡片保留。
@@ -116,7 +122,7 @@
 - [ ] P2 **管理后台 / 知识库文档管理**：建用户、发 Key、角色、配额、模型配置、知识库文档上传/删除仍只有 API/外部服务；响应式（窄屏/手机）缺失。
 - [ ] P3 **auto 模式简单问题快路径**：`direct` 档的快模型/零工具约束不会自动应用，简单问题延迟偏高（可把 complexity.judge 的 simple 信号用于自动快路径）。
 - [x] P1 **回答过程可观测性**：已修（第八轮，`meta.timing`/`meta.run_stats` + 前端标签：模型轮次/首字/预检索/来源条数）。
-- [ ] P1 **知识库证据质量**：来源卡片只展示 title/snippet/score，缺少「命中片段高亮 + 文档可追溯」；kb_lookup 返回 score 需确认归一化口径，避免 0.42/1.0 混排。
+- [x] P1 **知识库证据质量**：已修（第十一轮，统一「相关度」口径优先 dense_score + 检索分兜底标签 + 提问关键词 `<mark>` 高亮）。
 - [x] P1 **多轮上下文中的证据继承**：已修（第七轮，追问合并检索 + 沿用上一轮 sources，`evidence.inherited`/`kb_inherited`）。
 - [x] P2 **调研任务进度与结果交付**：已修（第十轮，进度条 + 心跳标签 + 失败原因转义展示 + 报告 md 一键下载）。
 - [ ] P2 **模型选择与档位联动**：非 DeepSeek 模型隐藏推理强度已做，但模型切换后默认 effort 是否应回落（low）未校验。

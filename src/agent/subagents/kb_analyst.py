@@ -33,6 +33,12 @@ def _record_evidence(tool_name: str, res: Any) -> None:
     """把 kb 工具返回的来源/置信度写进 ContextVar 探针（供 executor/stream 写 meta）。"""
     if not isinstance(res, dict) or res.get("error"):
         return
+    def _norm_score(v: Any) -> Any:
+        try:
+            return round(float(v), 4) if v is not None else None
+        except (TypeError, ValueError):
+            return None
+
     srcs: List[Dict[str, Any]] = []
     for it in (res.get("items") or []):
         if isinstance(it, dict):
@@ -40,7 +46,10 @@ def _record_evidence(tool_name: str, res: Any) -> None:
                 "source": str(it.get("source") or ""),
                 "title": str(it.get("title") or ""),
                 "snippet": str(it.get("content") or it.get("snippet") or "")[:300],
-                "score": it.get("score"),
+                # score 口径因通道而异（RRF/混合分/余弦），单独保留 dense_score 供前端
+                # 统一展示「相关度」，避免 0.42 与 1.0 两种量纲混排。
+                "score": _norm_score(it.get("score")),
+                "dense_score": _norm_score(it.get("dense_score")),
             })
     if not srcs:
         for c in (res.get("citations") or []):
@@ -49,7 +58,8 @@ def _record_evidence(tool_name: str, res: Any) -> None:
                     "source": str(c.get("source") or c.get("title") or ""),
                     "title": str(c.get("title") or ""),
                     "snippet": str(c.get("snippet") or c.get("content") or "")[:300],
-                    "score": c.get("score"),
+                    "score": _norm_score(c.get("score")),
+                    "dense_score": _norm_score(c.get("dense_score")),
                 })
     evidence_probe.set_evidence({
         "channel": tool_name,
