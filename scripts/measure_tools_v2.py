@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+# 🔴 D10（2026-12-17）起归档：评测口径/裁判/门禁统一归 evalops 中台（scripts/evalops_gate.py 读 evalops 报告；scripts/evalops_adapter.py 只保留适配器契约）。
+# 本脚本仅保留作历史对照/本地排查，不再作为评测口径来源，也不再进 CI。
 """L1 工具+参数评估 v2：100 题评测集（eval_set_agent.jsonl），替代 measure_mcp 的 24 题手编版。
 
 与 v1 的区别：

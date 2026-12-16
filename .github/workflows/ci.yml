@@ -75,6 +75,16 @@ jobs:
           MJ_ADMIN_TOKEN: ci-dummy-admin-token
         run: python scripts/security_eval.py --offline
 
+      - name: evalops 报告门禁（D10：评测口径统一，读 evalops.v1 报告 + GatePolicy）
+        # 被测系统不自带裁判：质量评测由 evalops 中台产出（evals/ 下为真实 evalops 报告
+        # 与基线，dataset=mingjian_v003）；这里离线执行 GatePolicy 语义（guardrail /
+        # threshold / regression），不调 LLM、不依赖 evalops 包。
+        run: |
+          python scripts/evalops_gate.py \
+            --policy evals/gate_policy_mingjian.json \
+            --report evals/evalops_report_mingjian.json \
+            --baseline evals/evalops_baseline_mingjian.json
+
       - name: 脚本式自检（B 类）
         # 13 个文件：模块顶层即断言、末尾 sys.exit()。runner 逐个起子进程，
         # 隔离 sys.exit / 环境变量 / sqlite 文件，任一失败即红。
