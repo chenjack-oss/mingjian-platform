@@ -426,6 +426,38 @@ def add_usage(user_id: str, kind: str, amount: int = 1,
     ))
 
 
+def ops_assistant_rows(since_dt: dt.datetime, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """运营看板数据源：时间窗内 assistant 消息的 meta（可按用户过滤；None=全平台）。"""
+    stmt = (sa.select(messages.c.id, messages.c.user_id, messages.c.tier,
+                      messages.c.meta, messages.c.created_at)
+            .where(messages.c.role == "assistant")
+            .where(messages.c.created_at >= since_dt))
+    if user_id:
+        stmt = stmt.where(messages.c.user_id == user_id)
+    return db.fetch_all(stmt.order_by(messages.c.id))
+
+
+def ops_usage_rows(since_dt: dt.datetime, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """时间窗内 usage 按 kind 汇总（可选按用户）。"""
+    stmt = (sa.select(usage.c.kind, sa.func.sum(usage.c.amount).label("total"))
+            .where(usage.c.created_at >= since_dt))
+    if user_id:
+        stmt = stmt.where(usage.c.user_id == user_id)
+    return db.fetch_all(stmt.group_by(usage.c.kind))
+
+
+def ops_feedback_summary(since_dt: dt.datetime, user_id: Optional[str] = None) -> Dict[str, int]:
+    stmt = sa.select(feedback.c.rating, sa.func.count(feedback.c.id).label("n")) \
+        .where(feedback.c.created_at >= since_dt)
+    if user_id:
+        stmt = stmt.where(feedback.c.user_id == user_id)
+    rows = db.fetch_all(stmt.group_by(feedback.c.rating))
+    out = {1: 0, -1: 0}
+    for r in rows:
+        out[int(r["rating"])] = int(r["n"] or 0)
+    return out
+
+
 def usage_summary(user_id: str) -> Dict[str, int]:
     rows = db.fetch_all(
         sa.select(usage.c.kind, sa.func.sum(usage.c.amount).label("total"))
