@@ -18,7 +18,9 @@ meta.sources，前端会显示参考来源；未命中则完全走原流程，�
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 from typing import Any, Dict, List, Optional
 
 from src.config import settings
@@ -32,6 +34,41 @@ PREFETCH_TIERS = ("auto", "rag")
 _MAX_ITEMS = 5
 # 单条片段截断长度（kb_lookup 原始 content 已截过一次，这里再兜一层）
 _SNIPPET_CHARS = 1200
+
+
+# ---------------------------------------------------------------------------
+# 查询清洗：真实问句常带包装前缀/指令后缀（"每日回归：…简答。"），
+# 直接拿去向量检索会把 dense_score 拉到阈值以下 → 预检索落空 →
+# 主模型改派 kb-analyst 子智能体（实测整个请求 31s）。清洗后再检一次兜底。
+# ---------------------------------------------------------------------------
+_LEAD_LABEL_RE = re.compile(r"^(?:每日回归|回归测试|测试用例|测试|问题|query)\s*[:：]\s*", re.I)
+_LEAD_PREFIXES = ("请", "帮我", "麻烦", "问一下", "查一下", "查询", "告诉我",
+                  "知识库里", "知识库中", "在知识库里", "在知识库中", "根据知识库", "从知识库中")
+_TAIL_INSTR_RE = re.compile(
+    r"[，,。.！!？?\s]*(?:简答|简要回答|简短回答|简单回答|用一句话(?:回答|概括|说明)|"
+    r"一句话(?:回答|概括|说明)|只(?:回答|输出|说)[^，,。.!！?？]{0,12})[。.!！?？\s]*$")
+
+
+def clean_query(query: str) -> str:
+    """去掉问句包装（"每日回归：" 前缀、"简答。" 指令后缀、"知识库里" 引导词）。"""
+    s = (query or "").strip()
+    if not s:
+        return ""
+    s = _LEAD_LABEL_RE.sub("", s).strip()
+    changed = True
+    while changed and s:
+        changed = False
+        for p in _LEAD_PREFIXES:
+            if s.startswith(p):
+                s = s[len(p):].lstrip("，, ：:")
+                changed = True
+                break
+    s = _TAIL_INSTR_RE.sub("", s).strip(" ，,。.")
+    return s or (query or "").strip()
+
+
+def _norm_for_cmp(q: str) -> str:
+    return re.sub(r"[\s，,。.！!？?：:]+", "", (q or "").strip().lower())
 
 
 def _as_dict(res: Any) -> Dict[str, Any]:
@@ -197,9 +234,15 @@ def _format_inherited_block(sources: List[Dict[str, Any]], prev_question: str) -
 
 
 async def _lookup_items(query: str) -> Optional[Dict[str, Any]]:
-    """调一次 kb_lookup 并过滤阈值；失败/未命中返回 None（不抛异常）。"""
+    """调一次 kb_lookup 并过滤阈值；失败/未命中/超时返回 None（不抛异常）。"""
     try:
-        res = await _lookup(query)
+        # 必须有短超时：MCP 卡死时的默认超时是 120s，会把整轮问答拖住两分钟
+        res = await asyncio.wait_for(_lookup(query),
+                                     timeout=max(0.5, float(settings.kb_prefetch_timeout)))
+    except asyncio.TimeoutError:
+        logger.warning("[kb_prefetch] 预检索超时（>%.1fs），跳过注入",
+                       settings.kb_prefetch_timeout)
+        return None
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[kb_prefetch] 预检索失败（降级原流程）: {type(e).__name__}: {e}")
         return None
@@ -244,6 +287,13 @@ async def prefetch(query: str, tier: str,
     # ② 未命中（或非追问）时用原问题检索
     if hit is None:
         hit = await _lookup_items(query)
+    # ②b 仍未命中：去掉包装前缀/指令后缀再试一次（如「每日回归：…简答。」）
+    if hit is None:
+        cleaned = clean_query(query)
+        if cleaned and _norm_for_cmp(cleaned) != _norm_for_cmp(query):
+            hit = await _lookup_items(cleaned)
+            if hit is not None:
+                mode = "cleaned"
 
     if hit is not None:
         items = hit["items"]

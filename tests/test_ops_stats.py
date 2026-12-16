@@ -76,10 +76,14 @@ def test_ops_stats_collect_aggregates():
     assert o["ok"] == 3 and o["degraded"] == 2
     assert o["success_rate"] == 0.6
     assert o["degraded_rate"] == 0.4
-    # 延迟样本 [2,3,4,6]：均值 3.75；最近秩 P50=3.0、P95=6.0
-    assert o["avg_sec"] == 3.75
+    # 延迟口径：仅成功且非研究（2s auto、4s rag、3s direct）→ 均值 3.0；P50=3.0、P95=4.0
+    # 降级 6s 与中断样本不计入分位，但计入成功率/降级分布
+    assert o["avg_sec"] == 3.0
     assert o["p50_sec"] == 3.0
-    assert o["p95_sec"] == 6.0
+    assert o["p95_sec"] == 4.0
+    assert o["latency_sample_n"] == 3
+    assert o["latency_basis"] == "successful_chat_excluding_research"
+    assert d["research"]["requests"] == 0 and d["research"]["avg_sec"] is None
     # 只有第 1 条带 sources
     assert o["source_coverage"] == 0.2
     assert o["tokens_input"] == 100 and o["tokens_output"] == 50
@@ -94,12 +98,14 @@ def test_ops_stats_collect_aggregates():
     assert tools == {"task": 1}
     tiers = d["by_tier"]
     assert tiers["auto"]["requests"] == 2 and tiers["auto"]["degraded"] == 1
-    assert tiers["rag"]["requests"] == 2
+    assert tiers["auto"]["avg_sec"] == 2.0          # 只看成功样本
+    assert tiers["rag"]["requests"] == 2 and tiers["rag"]["avg_sec"] == 4.0
     assert tiers["direct"]["requests"] == 1
     # 日桶：固定 7 天，今天的桶里有 5 次请求
     assert len(d["by_day"]) == 7
     assert d["by_day"][-1]["requests"] == 5
     assert d["by_day"][-1]["degraded"] == 2
+    assert d["by_day"][-1]["avg_sec"] == 3.0
 
     # 按用户过滤：只看 emp1
     d1 = ops_stats.collect(user_id=uid1, days=7)
@@ -152,3 +158,24 @@ def test_ops_api_scope_acl_and_ui_contract():
     html = (Path(__file__).resolve().parent.parent / "src" / "web" / "index_v2.html").read_text(encoding="utf-8")
     for needle in ("opsGrid", "renderOpsOverview", "/v1/stats/overview", "opsDays", "opsScope"):
         assert needle in html, f"运营看板缺少契约 {needle}"
+
+def test_ops_stats_separates_research_from_chat_latency():
+    from src.capabilities import ops_stats
+    from src.db import repo
+
+    u = repo.create_user("research_user", "employee")
+    uid = u["user"]["id"]
+    sid = repo.create_session(uid, "rs")["id"]
+    repo.add_message(sid, uid, "assistant", "长报告", tier="research", meta={
+        "ok": True, "degradation": "", "elapsed_sec": 100.0})
+    repo.add_message(sid, uid, "assistant", "短答", tier="auto", meta={
+        "ok": True, "degradation": "", "elapsed_sec": 2.0})
+    d = ops_stats.collect(user_id=uid, days=7)
+    o = d["overview"]
+    assert o["requests"] == 2
+    # 对话延迟只取 auto 的 2s，不被 100s 调研拉爆
+    assert o["avg_sec"] == 2.0 and o["p95_sec"] == 2.0 and o["latency_sample_n"] == 1
+    assert d["research"]["requests"] == 1
+    assert d["research"]["avg_sec"] == 100.0 and d["research"]["p95_sec"] == 100.0
+    assert d["by_tier"]["research"]["avg_sec"] == 100.0
+

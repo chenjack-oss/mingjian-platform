@@ -182,6 +182,11 @@
 - **实现**：`src/capabilities/ops_stats.py` 纯聚合（口径写清：success=未标 ok=false 且 degradation 空；P50/P95 最近秩；来源覆盖率=有 sources 或 evidence.citations>0；日桶按北京时间），`GET /v1/stats/overview` 支持 `days=1..90`、`scope=self|all`（all 仅 admin，非管理员 403）；前端「运营看板」页 8 KPI + 每日趋势柱状图 + 降级原因分布 + 档位表现表 + 高频工具，保留原有成本/累计/配额。
 - **实测**：单测 3 条（聚合数值/空数据/接口 ACL 与 UI 契约）；浏览器实测本地真实数据：仅我 50 请求/82.0% 成功率/9 降级/平均 24.4s/P95 112.7s/来源覆盖 28.0%，降级原因「已中断 8」「未触发知识库检索 1」，档位表正常；管理员切全平台 58 请求/3 活跃用户/84.5% 成功率；无 console error；全量 **333 passed**。
 
+### 2026-12-16 · 第十四轮：P50/P95 过高（MCP 取消污染会话 + 预检索无超时 + 包装词检索落空 + 口径混杂，已修）
+- **实测根因**：本地复现 `prefetch_ms=120027`（auto 问 1+1 卡 121s）——客户端中止一次请求后，`_Runner._submit` 的 `wait_for(wrap_future(fut))` 取消传播到 runner loop 里 in-flight 的 `call_tool`，stdio 会话请求/响应流错位，之后所有 kb 调用挂满 120s 直到重启。线上 rag 132s「未检索到」、P95 两百秒同源。
+- **修复**：`asyncio.shield` 保护底层调用（取消立即返回，底层跑完、锁释放、响应仍被正确消费）；单次 timeout/transport 后 `_recover()` 重建 MCP 连接；`MJ_KB_PREFETCH_TIMEOUT=6s` 给预检索封顶；`clean_query()` 去包装词（每日回归：/知识库里/简答。）并重试一次，避免退回 kb-analyst 子智能体慢路径；看板延迟只统计成功且非 research，research 单列（`overview.latency_sample_n/latency_basis` + `research` 块 + 前端「深度调研（异步）」卡）。
+- **实测**：rag 带前缀问句 31.4s → 3.2s（kb_prefetch 命中、tools=[]）；rag 干净问句 4.3s；auto 1+1 1.0~2.4s；direct 1+1 1.3s；客户端 0.25s 断开后再问 3.5s 正常（旧行为 120s 挂死）。新增 `tests/test_mcp_cancel.py` 2 条、预检索/看板测试扩展，全量 **339 passed**。
+
 ## 待办（按优先级）
 - [x] P2 **历史数据清洗**：已修（第九轮，`scripts/clean_artifact_paths.py` dry-run/--apply，幂等剥离旧 `meta.artifacts[].path`）。
 - [x] P2 **同名产物覆盖**：已修（第九轮，同名自动 `_v2/_v3` 后缀 + `versioned` 标记 + 产物探针避免旧版串轮）。

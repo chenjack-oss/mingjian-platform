@@ -122,3 +122,50 @@ def test_kb_retrieved_counts_task_and_prefetch():
     assert executor.kb_retrieved([]) is True
     evidence_probe.reset()
     assert executor.kb_retrieved([]) is False
+
+def test_clean_query_strips_wrappers():
+    from src.routing.kb_prefetch import clean_query, _norm_for_cmp
+
+    assert clean_query("每日回归：知识库里万用表的基本使用步骤是什么？简答。") == "万用表的基本使用步骤是什么"
+    assert clean_query("请帮我查一下电池充电注意事项") == "电池充电注意事项"
+    # 纯问句（只差标点）规范对比后相同 → 不会触发第二次多余检索
+    assert _norm_for_cmp(clean_query("1+1等于几？")) == _norm_for_cmp("1+1等于几？")
+    assert clean_query("每日回归：1+1等于几？") == "1+1等于几？"
+
+
+def test_prefetch_retries_cleaned_query_when_noisy(monkeypatch):
+    from src.routing import kb_prefetch as P
+    from src.capabilities import evidence_probe
+
+    seen = []
+
+    async def fake_lookup(q, top_k=5):
+        seen.append(q)
+        if "每日回归" in q or "知识库里" in q:
+            return _fake_res([0.45, 0.50])      # 包装词把分数拉到阈值下
+        return _fake_res([0.75, 0.71])
+
+    monkeypatch.setattr(P, "_lookup", fake_lookup)
+    evidence_probe.begin()
+    out = asyncio.run(P.prefetch("每日回归：知识库里万用表的基本使用步骤是什么？简答。", "rag"))
+    assert out is not None, "清洗后的查询应命中预检索"
+    assert len(seen) >= 2 and any("每日回归" in q for q in seen) and any("万用表的基本使用步骤" in q for q in seen)
+    assert out["sources"][0]["source"].startswith("手册")
+
+
+def test_prefetch_timeout_is_capped(monkeypatch):
+    import time
+    from src.routing import kb_prefetch as P
+    from src import config as _cfg
+
+    async def slow(q, top_k=5):
+        await asyncio.sleep(5)
+        return _fake_res([0.9])
+
+    monkeypatch.setattr(P, "_lookup", slow)
+    monkeypatch.setattr(_cfg.settings, "kb_prefetch_timeout", 0.2)
+    t0 = time.time()
+    out = asyncio.run(P.prefetch("电池安全", "auto"))
+    assert out is None
+    assert time.time() - t0 < 1.5, "预检索必须按 kb_prefetch_timeout 快速降级，不能被 MCP 默认超时拖住"
+

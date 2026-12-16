@@ -86,7 +86,10 @@ def collect(user_id: Optional[str] = None, days: int = 7) -> Dict[str, Any]:
     ok_count = 0
     degraded = 0
     degr_counter: Counter = Counter()
-    latencies: List[float] = []
+    latencies: List[float] = []          # 仅「成功且非深度调研」的对话延迟（P50/P95 口径）
+    research_lat: List[float] = []       # 深度调研单独统计（异步长任务，不混进对话延迟）
+    research_requests = 0
+    research_ok = 0
     source_hits = 0
     tool_counter: Counter = Counter()
     tier_acc: Dict[str, Dict[str, Any]] = {}
@@ -118,8 +121,6 @@ def collect(user_id: Optional[str] = None, days: int = 7) -> Dict[str, Any]:
             sec = float(m.get("elapsed_sec") or 0)
         except (TypeError, ValueError):
             sec = 0.0
-        if sec > 0:
-            latencies.append(sec)
 
         has_src = _has_sources(m)
         if has_src:
@@ -132,13 +133,24 @@ def collect(user_id: Optional[str] = None, days: int = 7) -> Dict[str, Any]:
                     tool_counter[str(t)] += 1
 
         tier = str(r.get("tier") or ((m.get("decision") or {}) if isinstance(m.get("decision"), dict) else {}).get("tier") or "unknown")
+        if tier == "research":
+            research_requests += 1
+            if is_ok:
+                research_ok += 1
+                if sec > 0:
+                    research_lat.append(sec)
+        elif is_ok and sec > 0:
+            # 只把「成功且非研究」的回复计入对话延迟：中断/出错/研究任务不是「慢」，
+            # 是「失败」或「另一种产品形态」，混进来会把 P95 拉成 70~200s 误导决策。
+            latencies.append(sec)
+
         ta = tier_acc.setdefault(tier, {"requests": 0, "degraded": 0, "sources": 0, "_lat": []})
         ta["requests"] += 1
         if not is_ok:
             ta["degraded"] += 1
         if has_src:
             ta["sources"] += 1
-        if sec > 0:
+        if is_ok and sec > 0:
             ta["_lat"].append(sec)
 
         model = str(m.get("model") or "").strip()
@@ -154,7 +166,7 @@ def collect(user_id: Optional[str] = None, days: int = 7) -> Dict[str, Any]:
                     day_acc[dk]["degraded"] += 1
                 if has_src:
                     day_acc[dk]["sources"] += 1
-                if sec > 0:
+                if is_ok and tier != "research" and sec > 0:
                     day_acc[dk]["_lat"].append(sec)
 
     usage = {str(r["kind"]): int(r["total"] or 0) for r in usage_rows}
@@ -205,6 +217,17 @@ def collect(user_id: Optional[str] = None, days: int = 7) -> Dict[str, Any]:
             "cache_hits": usage.get("cache_hit", 0),
             "tokens_input": usage.get("token_input", 0),
             "tokens_output": usage.get("token_output", 0),
+            # 透明口径：耗时只统计成功且非深度调研的回复（失败/中断/异步研究不混入分位）
+            "latency_sample_n": len(latencies),
+            "latency_basis": "successful_chat_excluding_research",
+        },
+        "research": {
+            "requests": research_requests,
+            "ok": research_ok,
+            "degraded": research_requests - research_ok,
+            "avg_sec": round(sum(research_lat) / len(research_lat), 2) if research_lat else None,
+            "p50_sec": _pct(research_lat, 50),
+            "p95_sec": _pct(research_lat, 95),
         },
         "feedback": {
             "up": up, "down": down, "total": fb_total,

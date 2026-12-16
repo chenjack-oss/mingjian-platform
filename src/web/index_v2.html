@@ -594,7 +594,7 @@
     <section class="view" id="view-stats">
       <div class="page">
         <h2>运营看板</h2>
-        <div class="sub">实时聚合 messages.meta / usage / feedback 客观记录：成功率、降级分布、P50/P95 耗时、来源覆盖率、反馈好评率</div>
+        <div class="sub">实时聚合 messages.meta / usage / feedback 客观记录：成功率、降级分布、P50/P95 耗时、来源覆盖率、反馈好评率（耗时只统计成功且非深度调研的对话；调研异步任务单列）</div>
         <div class="admform" style="margin-bottom:10px">
           <select id="opsDays">
             <option value="7">近 7 天</option>
@@ -2096,11 +2096,12 @@ async function renderOpsOverview(){
     ['请求数', opsNum(o.requests), (d.scope==='all' ? '活跃用户 '+opsNum(o.active_users) : '时间窗内 assistant 回复')],
     ['成功率', opsPct(o.success_rate), '未降级 / 总请求'],
     ['降级数', opsNum(o.degraded), '降级率 '+opsPct(o.degraded_rate)],
-    ['平均耗时', opsSec(o.avg_sec), 'P50 '+opsSec(o.p50_sec)],
-    ['P95 耗时', opsSec(o.p95_sec), '最近秩法'],
+    ['平均耗时', opsSec(o.avg_sec), 'P50 '+opsSec(o.p50_sec)+' · 成功对话'],
+    ['P95 耗时', opsSec(o.p95_sec), '样本 '+opsNum(o.latency_sample_n)+' · 不含调研/中断'],
     ['来源覆盖率', opsPct(o.source_coverage), '带结构化来源的回复占比'],
     ['反馈好评率', opsPct(fb.positive_rate), '👍 '+opsNum(fb.up)+' / 👎 '+opsNum(fb.down)],
     ['缓存命中', opsNum(o.cache_hits), 'Tokens 入 '+opsNum(o.tokens_input)+' / 出 '+opsNum(o.tokens_output)],
+    ['深度调研（异步）', opsNum((d.research||{}).requests), '平均 '+opsSec((d.research||{}).avg_sec)+' / P95 '+opsSec((d.research||{}).p95_sec)],
   ];
   grid.innerHTML = items.map(([k,v,sub])=>
     '<div class="stat"><b>'+esc(String(v))+'</b><span>'+esc(k)+'</span><span class="admmuted" style="display:block;margin-top:2px">'+esc(sub)+'</span></div>').join('');
