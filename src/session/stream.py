@@ -141,7 +141,12 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
     ck = ""
     if _cacheable(tier) and not reuse_user_message:
         digest = "" if not needs_context(query) else history_digest(history)
-        ck = cache_key(tier, _model, query, digest, user_id=user_id)
+        try:
+            from src.prompts import store as _prompts
+            _psig = _prompts.prompt_signature(tier, user_id)
+        except Exception:      # noqa: BLE001 版本签名失败回退旧缓存键格式
+            _psig = ""
+        ck = cache_key(tier, _model, query, digest, user_id=user_id, prompt_sig=_psig)
         hit = cache_get(ck)
         if isinstance(hit, dict) and hit.get("content"):
             content = hit["content"]

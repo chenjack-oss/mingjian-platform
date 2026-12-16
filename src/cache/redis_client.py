@@ -88,7 +88,7 @@ def normalize_query(q: str) -> str:
 
 
 def cache_key(tier: str, model: str, query: str, hist_digest: str = "",
-              user_id: str = "") -> str:
+              user_id: str = "", prompt_sig: str = "") -> str:
     """
     缓存 key 结构：`mj:cache:{scope}:{tier}:{model}:{user}:{hist}:{query}`
 
@@ -109,7 +109,13 @@ def cache_key(tier: str, model: str, query: str, hist_digest: str = "",
     """
     qd = hashlib.sha256(normalize_query(query).encode("utf-8")).hexdigest()[:32]
     uid = user_id or "anon"
-    return f"mj:cache:{settings.cache_scope}:{tier}:{model}:{uid}:{hist_digest or 'x'}:{qd}"
+    key = f"mj:cache:{settings.cache_scope}:{tier}:{model}:{uid}:{hist_digest or 'x'}:{qd}"
+    # prompt_sig（D1-2）：Prompt 版本签名（如 b1-t2c-p1）。换版本/灰度命中/回滚后
+    # 旧答案不该继续命中 —— 否则「切了 prompt 但用户拿到的还是旧缓存」，灰度失真。
+    # 不传（旧调用/单测）时与历史 key 完全一致，保持向后兼容。
+    if prompt_sig:
+        key += f":{prompt_sig}"
+    return key
 
 
 def history_digest(history) -> str:

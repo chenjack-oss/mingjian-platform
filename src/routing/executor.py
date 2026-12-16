@@ -66,6 +66,11 @@ def attach_run_summary(meta: Dict[str, Any], elapsed_sec: float,
         "sources": len(meta.get("sources") or []),
         "chars": len(content or ""),
     }
+    # Prompt 资产版本留痕（D1-2）：本轮实际生效的 system.base / tier.* / tier_prefetch.*
+    # 版本号与通道（production / canary / builtin），便于回答级溯源与灰度对比。
+    pv = st.get("prompt_versions")
+    if isinstance(pv, dict) and pv:
+        meta["prompt_versions"] = pv
     return meta
 
 

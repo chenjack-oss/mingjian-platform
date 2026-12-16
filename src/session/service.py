@@ -127,7 +127,12 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
         # 自包含的提问才敢不带上文（见 redis_client.needs_context 里的实测说明）；
         # 否则必须带上文摘要 —— 宁可不命中，也不能把上一轮的答案错喂出来。
         digest = "" if not needs_context(query) else history_digest(history)
-        ck = cache_key(tier, _model, query, digest, user_id=user_id)
+        try:
+            from src.prompts import store as _prompts
+            _psig = _prompts.prompt_signature(tier, user_id)
+        except Exception:      # noqa: BLE001 版本签名失败回退旧缓存键格式
+            _psig = ""
+        ck = cache_key(tier, _model, query, digest, user_id=user_id, prompt_sig=_psig)
         hit = cache_get(ck)
         if isinstance(hit, dict) and hit.get("content"):
             out = _finish_cached(user_id, session_id, query, tier, decision, hit,

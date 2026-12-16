@@ -333,6 +333,33 @@ audit_logs = sa.Table(
     sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
 )
 
+# ---------------------------------------------------------------------------
+# Prompt 资产与发布（D1-2，2026-12-16）
+#
+# 为什么单独建表而不是继续当模块常量：
+#   Prompt 改一个词就影响全量回答 —— 配置化 + 版本化 + 灰度 + 回滚，才让「改提示词」
+#   从「发版冒险」变成可灰度、可回滚、可审计的发布动作。
+# 版本内容**不可变**（只增不改）；状态机（应用层校验，SQLite/PG 语法一致）：
+#   draft      草稿：线上不可见，可灰度 / 可发布
+#   canary     灰度：按 rollout_pct（1~99）对确定性分桶（按 user_id）的用户生效，每 key 至多 1 条
+#   production 生产：全量生效，每 key 至多 1 条（发布/回滚只改这一行的归属）
+#   archived   历史：被替换下来的版本，仍可查、可重新 promote 实现回滚
+# ---------------------------------------------------------------------------
+prompt_versions = sa.Table(
+    "prompt_versions", metadata,
+    sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
+    sa.Column("key", sa.String(64), nullable=False, index=True),          # system.base / tier.auto ...
+    sa.Column("version", sa.Integer, nullable=False),                     # 每 key 从 1 递增
+    sa.Column("content", sa.Text, nullable=False),
+    sa.Column("note", sa.String(256), nullable=False, default=""),        # 变更说明（changelog）
+    sa.Column("state", sa.String(16), nullable=False, default="draft", index=True),
+    sa.Column("rollout_pct", sa.Integer, nullable=False, default=0),      # canary 流量百分比 1~99；production=100
+    sa.Column("created_by", sa.String(64), nullable=True),
+    sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    sa.UniqueConstraint("key", "version", name="uq_prompt_key_version"),
+)
+
 
 # ---------------------------------------------------------------------------
 # 引擎
@@ -383,6 +410,14 @@ def init_db() -> None:
         _ensure_parent_dir(settings.db_url)
         metadata.create_all(get_engine())
         _migrate_add_column_if_missing()
+        # Prompt 资产种子（D1-2，幂等）：prompt_versions 为空时把内置默认写入
+        # version=1 production（建表已由 create_all 完成）。失败不阻断启动 ——
+        # 解析侧对空表/异常有内置默认兜底。
+        try:
+            from src.prompts import store as _prompt_store
+            _prompt_store.seed_builtin_prompts()
+        except Exception:          # noqa: BLE001 种子失败不影响建表与启动
+            pass
         _initialized = True
 
 

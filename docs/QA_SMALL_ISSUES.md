@@ -4,6 +4,15 @@
 
 ## 已修复
 
+### 2026-12-16 · 第二十三轮：Prompt 资产化 + 版本 + 灰度 + 回滚（D1-2，已修）
+- **问题核实**：Prompt 是 `core.py` 模块常量（`BASE_SYSTEM_PROMPT` / `TIER_GUIDANCE` / `TIER_GUIDANCE_PREFETCH`），改一个词要发版，没有版本号、灰度比例、回滚或审计 —— 属于「资产不是资产」的接入面/资产面缺口。
+- **资产化**：新增 `src/prompts/builtin.py`（7 个 key 的内置默认与元信息：`system.base`、`tier.{tool,rag,auto,research}`、`tier_prefetch.{auto,rag}`，与原常量逐字节一致——用 JSON 导出比对过）；`core.py` 保留同名常量导出向后兼容。新表 `prompt_versions`（key/version/content/note/state/rollout_pct/created_by，唯一约束 `(key, version)`，内容不可变）；`init_db()` 幂等种子 `v1 production`，并发种子冲突按已存在跳过。
+- **版本与发布**（`src/prompts/store.py`）：`create_version`（草稿）→ `promote_version`（生产，归档旧生产/灰度）→ `set_canary`（灰度 1~99%，归档旧灰度）→ `rollback`（有灰度先停灰度，否则退回更早历史版本）；单事务保证每 key 至多一条 production / canary；任意历史版本可重新 promote 回滚。解析 `resolve_prompt(key, bucket)`：生产版本为基线，灰度命中（`sha256(f"{user_id}:{key}") % 100 < rollout_pct`，按 user 确定性分桶、无用户上下文不参与）则用灰度版本；进程内 TTL 缓存（`MJ_PROMPT_CACHE_TTL` 默认 5s，写操作清缓存）；读库失败/无生产版本回落内置默认（fail-open，记 warning）。
+- **运行时接线**：`core.get_graph()` 缓存键加入 `system.base` 版本+通道（切版本/回滚重建图）；`compose_input()` 每请求解析当前生效的档位/预检索引导语；`cache_key(..., prompt_sig=...)` 把 prompt 签名（如 `b1-t2c-p1`）打进语义缓存键（否则切 prompt 后命中旧答案）；`run_agent` 把 `prompt_info` 放进 done.stats，`attach_run_summary` 写 `meta.prompt_versions`（executor/stream 两条通道一致）。
+- **运营面**：`/v1/prompts` 列表、`/v1/prompts/{key}` 详情、`POST .../versions` 新建草稿、`POST .../{v}/promote` 发布、`POST .../{v}/canary` 灰度、`POST .../rollback` 回滚（全部 `X-Admin-Token`；审计 `prompt_create/prompt_promote/prompt_canary/prompt_rollback`，actor 取活跃管理员并注 `by=admin`）。管理后台新增「Prompt 资产与发布」面板（资产列表 / 版本表 / 新建草稿 / 设为生产 / 灰度 / 取消灰度回滚），审计标签中文化。
+- **测试**：新增 `tests/test_prompts.py` 6 条（种子幂等与内置兜底 / 版本生命周期与回滚 / 灰度分桶+签名+compose_input / API ACL+校验+审计 / meta 与缓存键 / 前端契约）；全量 **362 项**（本地 361 passed + 1 skipped）+ 13 脚本自检。
+- **诚实边界**：4 个子智能体 system prompt（`subagents/*.py`）尚未迁入资产库（阶段二）；灰度按 user 分桶而非请求百分比；多 worker 生效延迟 ≤ TTL；DB 不可用回落代码内置默认（不是回滚到上一生产版本）。
+
 ### 2026-12-16 · 第二十二轮：安全响应头 + CORS 最小权限 + 配额拒绝指标 + CI 补链 5 个「幽灵自检」（已修）
 - **线上实测缺口**：`curl -D - /mj/health` 响应只有 `Server: nginx` 与 `vary: Origin`，**没有任何安全响应头**（无 CSP / X-Frame-Options / nosniff / Referrer-Policy / Permissions-Policy / HSTS），且 `/v1/*` 响应未禁止缓存。
 - **修复**：新增 `src/api/security.py`（`build_security_headers()` 纯函数可单测）并在 `server.py` 注册中间件注入安全头；`/v1/*` 加 `Cache-Control: no-store`（`setdefault` 不覆盖 SSE 的 `no-cache`）；HSTS 仅在 HTTPS / `X-Forwarded-Proto: https` 时下发；不设 CORP 以免与 CORS 白名单冲突（取舍写入注释与 SECURITY.md）。CSP 因单文件前端需 `'unsafe-inline'`，诚实写进已知边界。
