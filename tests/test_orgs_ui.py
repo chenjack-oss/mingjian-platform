@@ -113,3 +113,12 @@ def test_orgs_frontend_contract():
     # 所有用户输入/名称渲染都经过 esc
     assert "esc(o.name || '-')" in html and "esc(m.name || '-')" in html
     assert "esc(m.name || m.user_id || '')" in html
+    # 租户配额（P7）：组织页配额卡片 + 编辑/保存契约
+    assert 'id="orgQuotaInfo"' in html and 'id="orgQuotaSave"' in html
+    assert "async function orgLoadQuota()" in html and "async function orgSaveQuota()" in html
+    assert "'/quota'" in html and "await orgLoadQuota();" in html
+    # 个人配额覆盖：管理后台编辑表单两个字段 + 提交 payload
+    assert 'id="admEditQMsg"' in html and 'id="admEditQSearch"' in html
+    assert "quota_messages_per_day" in html and "quota_searches_per_day" in html
+    # 审计动作中文标签
+    assert "org_quota_update:'修改组织配额'" in html

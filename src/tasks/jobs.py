@@ -26,6 +26,7 @@ from typing import Any, Dict
 
 from celery.exceptions import SoftTimeLimitExceeded
 
+from src import context
 from src.agent.exceptions import PlanInterrupted
 from src.config import settings
 from src.db import engine as dbeng
@@ -80,7 +81,8 @@ async def _run_with_heartbeat(task_id: str, coro,
 
 
 async def _arun(user_id: str, session_id: str, query: str, tier: str,
-                model: str = "", reuse_user_message: bool = False) -> Dict[str, Any]:
+                model: str = "", reuse_user_message: bool = False,
+                org_id: str = "") -> Dict[str, Any]:
     """
     worker 是独立进程，没有 FastAPI 的 startup 钩子，所以这里自己补两件事：
     建表（幂等）与初始化 checkpointer —— 漏了前者第一次跑会 no such table，
@@ -89,6 +91,9 @@ async def _arun(user_id: str, session_id: str, query: str, tier: str,
     🔴 PlanInterrupted（规划确认中断）会从这里自然往上抛：
     Celery 路径由 run_message 捕获标 interrupted；eager 路径由 dispatch.create 捕获。
     _arun 自己不需要知道 task_id —— 它只管把控制流信号继续往上抛。
+
+    租户配额 P7：org_id 来自任务行（派发时写入）。worker 进程/线程里没有请求
+    上下文的 ContextVar，这里显式重新绑定，service 记 usage 时才能归属到租户。
     """
     dbeng.init_db()
     from src.session import checkpointer
@@ -99,8 +104,9 @@ async def _arun(user_id: str, session_id: str, query: str, tier: str,
         raise ValueError(f"用户不存在: {user_id}")
 
     from src.session import service
-    return await service.send_message(user, session_id, query, tier, model=model,
-                                      reuse_user_message=reuse_user_message)
+    with context.bind(org_id=org_id or ""):
+        return await service.send_message(user, session_id, query, tier, model=model,
+                                          reuse_user_message=reuse_user_message)
 
 
 @app.task(bind=True, name="mingjian.message", acks_late=True,
@@ -108,7 +114,8 @@ async def _arun(user_id: str, session_id: str, query: str, tier: str,
           time_limit=settings.task_time_limit)
 def run_message(self, task_id: str, user_id: str, session_id: str,
                 query: str, tier: str, model: str = "",
-                reuse_user_message: bool = False) -> Dict[str, Any]:
+                reuse_user_message: bool = False,
+                org_id: str = "") -> Dict[str, Any]:
     """
     执行一轮对话。参数全是 id 与字符串：**不传对象** ——
     Celery 的消息要走 JSON 序列化，传 dict/对象会出现"本地能跑、队列里跑不了"的怪问题。
@@ -119,7 +126,8 @@ def run_message(self, task_id: str, user_id: str, session_id: str,
         result = _get_loop().run_until_complete(
             _run_with_heartbeat(
                 task_id, _arun(user_id, session_id, query, tier, model,
-                               reuse_user_message=reuse_user_message)))
+                               reuse_user_message=reuse_user_message,
+                               org_id=org_id)))
     except PlanInterrupted as pi:
         # 规划确认中断：不是失败，任务还活着，等人工确认后从断点续跑。
         # 🔴 必须放在 except Exception 之前，否则被兜底吞成 failure（经典坑）。

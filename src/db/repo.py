@@ -22,6 +22,7 @@ from src.db.engine import (audit, departments, entities, feedback, files,
                            org_members, orgs, sessions, tasks, usage, users)
 from src.identity import keys
 from src.config import settings
+from src import context
 
 
 class NotFound(Exception):
@@ -122,7 +123,9 @@ def update_user(user_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]
     （ABAC 密级、Tool Gateway 角色白名单、get_user_by_key 的 active 判定），
     变更入口必须唯一，才能保证「改完立刻生效、且每条变更都有审计」。
     """
-    allowed = {"name", "role", "status", "dept_id", "secret_clearance"}
+    allowed = {"name", "role", "status", "dept_id", "secret_clearance",
+               # 租户配额 P7：个人每日配额覆盖（NULL=继承平台默认，0=不限制）
+               "quota_messages_per_day", "quota_searches_per_day"}
     values = {k: v for k, v in (fields or {}).items() if k in allowed}
     if not values:
         return get_user_by_id(user_id)
@@ -419,10 +422,23 @@ def delete_file(user_id: str, file_id: str) -> Dict[str, Any]:
 # 用量
 # ---------------------------------------------------------------------------
 def add_usage(user_id: str, kind: str, amount: int = 1,
-              session_id: Optional[str] = None, model: Optional[str] = None) -> None:
+              session_id: Optional[str] = None, model: Optional[str] = None,
+              org_id: Optional[str] = None) -> None:
+    """记一笔用量。写入时定性归属：org_id 为空则读请求级租户上下文。
+
+    为什么 attributing 在写入时做（而不是统计时按组织成员反推）：
+      ① 成员离组会改写历史归属（今天用爆的成员被移出，组织用量凭空变少）；
+      ② 一人多组织时，反推无法区分这笔消耗发生在哪个租户上下文。
+    个人工作区（没有 X-Org-Id 支持）的调用 org_id 留 NULL，只受个人配额约束。
+    """
+    if not org_id:
+        try:
+            org_id = context.get_org_id() or None
+        except Exception:        # noqa: BLE001 上下文异常不能影响记账主流程
+            org_id = None
     db.execute(usage.insert().values(
         user_id=user_id, session_id=session_id, kind=kind, amount=amount,
-        model=model,
+        model=model, org_id=org_id,
     ))
 
 
@@ -466,6 +482,12 @@ def usage_summary(user_id: str) -> Dict[str, int]:
     return {r["kind"]: int(r["total"] or 0) for r in rows}
 
 
+def _utc_day_start() -> dt.datetime:
+    """UTC 日界（今日 00:00:00Z）。个人配额与租户配额共用同一把尺，避免两套边界。"""
+    return dt.datetime.now(dt.timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+
+
 def usage_today(user_id: str, kinds: tuple) -> Dict[str, int]:
     """今日（UTC 日界）某几类用量的合计，用于配额硬限流。
 
@@ -474,19 +496,61 @@ def usage_today(user_id: str, kinds: tuple) -> Dict[str, int]:
     UTC 日界是唯一全局一致、可复现的切分点。
     返回 {kind: count}（只含 kinds 里出现的）。
     """
-    day_start = dt.datetime.now(dt.timezone.utc).replace(
-        hour=0, minute=0, second=0, microsecond=0)
     rows = db.fetch_all(
         sa.select(usage.c.kind, sa.func.sum(usage.c.amount).label("total"))
         .where(usage.c.user_id == user_id)
         .where(usage.c.kind.in_(kinds))
-        .where(usage.c.created_at >= day_start)
+        .where(usage.c.created_at >= _utc_day_start())
         .group_by(usage.c.kind)
     )
     out = {k: 0 for k in kinds}
     for r in rows:
         out[r["kind"]] = int(r["total"] or 0)
     return out
+
+
+def usage_today_org(org_id: str, kinds: tuple) -> Dict[str, int]:
+    """租户（组织）今日用量：只统计写入时 org_id=该组织的账。
+
+    与「按当前组织成员汇总」的差别：成员在个人工作区（不带 X-Org-Id）的消耗
+    不进共享池；成员离组也不改写今天已经发生过的租户消耗。口径写在写入时，
+    查询只做加法 —— 这是账本，不是推测。
+    """
+    rows = db.fetch_all(
+        sa.select(usage.c.kind, sa.func.sum(usage.c.amount).label("total"))
+        .where(usage.c.org_id == org_id)
+        .where(usage.c.kind.in_(kinds))
+        .where(usage.c.created_at >= _utc_day_start())
+        .group_by(usage.c.kind)
+    )
+    out = {k: 0 for k in kinds}
+    for r in rows:
+        out[r["kind"]] = int(r["total"] or 0)
+    return out
+
+
+def usage_today_org_members(org_id: str, kinds: tuple) -> List[Dict[str, Any]]:
+    """租户今日按成员的用量明细（附姓名），供组织 owner/admin 看谁在消耗共享池。"""
+    rows = db.fetch_all(
+        sa.select(usage.c.user_id, users.c.name, usage.c.kind,
+                  sa.func.sum(usage.c.amount).label("total"))
+        .select_from(usage.join(users, usage.c.user_id == users.c.id))
+        .where(usage.c.org_id == org_id)
+        .where(usage.c.kind.in_(kinds))
+        .where(usage.c.created_at >= _utc_day_start())
+        .group_by(usage.c.user_id, users.c.name, usage.c.kind)
+    )
+    agg: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        item = agg.setdefault(r["user_id"], {
+            "user_id": r["user_id"], "name": r["name"] or "",
+            "messages": 0, "searches": 0})
+        if r["kind"] == "message":
+            item["messages"] = int(r["total"] or 0)
+        elif r["kind"] == "tool:internet_search":
+            item["searches"] = int(r["total"] or 0)
+    return sorted(agg.values(),
+                  key=lambda x: (-(x["messages"] + x["searches"]), x["user_id"]))
 
 
 def seconds_until_utc_midnight() -> int:
@@ -533,12 +597,14 @@ INTERRUPTED = "interrupted"
 
 
 def create_task(user_id: str, session_id: str, tier: str, query: str,
-                dedupe_key: str = "", model: str = "") -> Dict[str, Any]:
+                dedupe_key: str = "", model: str = "",
+                org_id: Optional[str] = None) -> Dict[str, Any]:
     tid = keys.new_id("task")
     db.execute(tasks.insert().values(
         id=tid, user_id=user_id, session_id=session_id, celery_id="",
         status="pending", tier=tier, query=query, dedupe_key=dedupe_key,
         model=model or None,
+        org_id=org_id or None,     # 租户配额 P7：异步任务跨进程时靠它重启租户上下文
     ))
     return get_task(tid)
 
@@ -1071,6 +1137,29 @@ def get_org(user_id: str, org_id: str) -> Dict[str, Any]:
     """查组织详情。非成员一律 Forbidden（不泄露组织是否存在）。"""
     _require_member(org_id, user_id)
     row = db.fetch_one(orgs.select().where(orgs.c.id == org_id))
+    if row is None:
+        raise NotFound(f"组织不存在: {org_id}")
+    return row
+
+
+def get_org_row(org_id: str) -> Optional[Dict[str, Any]]:
+    """按 id 取组织行（不做成员校验，仅供租户解析/配额判定等内部路径使用）。
+
+    对外接口一律走 get_org(user_id, org_id)（含成员校验，越权抛 Forbidden）。
+    """
+    return db.fetch_one(orgs.select().where(orgs.c.id == org_id))
+
+
+def update_org_quota(org_id: str, fields: Dict[str, Any]) -> Dict[str, Any]:
+    """更新组织级每日配额（已由调用方做 owner/admin 鉴权与取值校验）。
+
+    fields 只认 quota_* 两列；值语义：None=继承平台默认，0=不限制，>0=上限。
+    """
+    allowed = {"quota_messages_per_day", "quota_searches_per_day"}
+    values = {k: v for k, v in (fields or {}).items() if k in allowed}
+    if values:
+        db.execute(orgs.update().where(orgs.c.id == org_id).values(**values))
+    row = get_org_row(org_id)
     if row is None:
         raise NotFound(f"组织不存在: {org_id}")
     return row

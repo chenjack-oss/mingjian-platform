@@ -25,7 +25,8 @@ from pydantic import BaseModel, Field
 
 from src import __version__
 from src.api.ratelimit import rate_limit
-from src.api.quota import check_quota
+from src.api.quota import check_quota, org_quota_state, quota_state, KINDS
+from src.api.tenant import tenant_scope
 from src.cache import health as cache_health
 from src.cache import rate_remaining
 from src.config import settings
@@ -483,6 +484,9 @@ class UpdateUserIn(BaseModel):
     status: Optional[str] = None
     dept_id: Optional[str] = None
     secret_clearance: Optional[int] = None
+    # 租户配额 P7：个人每日配额覆盖（null=清除覆盖继承平台默认，0=不限制）
+    quota_messages_per_day: Optional[int] = None
+    quota_searches_per_day: Optional[int] = None
 
 
 @app.patch("/v1/users/{user_id}", dependencies=[Depends(auth.require_admin)])
@@ -525,6 +529,24 @@ async def update_user(user_id: str, body: UpdateUserIn):
         if lvl < 1 or lvl > 3:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "secret_clearance 必须是 1~3")
         new["secret_clearance"] = lvl
+    # 租户配额 P7：个人每日配额覆盖。显式 null = 清除覆盖（继承平台默认）；
+    # 0 = 不限制；正整数 = 上限。只影响「个人层」，与组织共享池是两层独立限制。
+    for qk in ("quota_messages_per_day", "quota_searches_per_day"):
+        if qk not in raw:
+            continue
+        qv = raw[qk]
+        if qv is None:
+            new[qk] = None
+            continue
+        try:
+            qv = int(qv)
+        except (TypeError, ValueError):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                                f"{qk} 必须是整数（0=不限制，null=继承平台默认）")
+        if qv < 0 or qv > 1000000:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                                f"{qk} 必须在 0~1000000 之间（0=不限制，null=继承平台默认）")
+        new[qk] = qv
 
     # 防止锁死：目标是当前唯一活跃管理员，且本操作会撤销其管理员/活跃身份 → 拒绝
     was_active_admin = (cur.get("role") == "admin" and cur.get("status") == "active")
@@ -781,9 +803,11 @@ async def remove_session(session_id: str, user: Dict = Depends(auth.current_user
 @app.post("/v1/sessions/{session_id}/messages")
 async def send_message(session_id: str, body: SendMessageIn,
                        user: Dict = Depends(rate_limit),
+                       tenant: Dict = Depends(tenant_scope),
                        _quota: Dict = Depends(check_quota)):
     sess, tier, query, effort, model, replay_id = _prepare_message_request(
         user, session_id, body)
+    org_id = tenant.get("org_id") or ""
 
     # 何时自动转异步：research 档实测 125 秒，远超网关与浏览器超时，同步必死。
     # 手动 async=true 则任何档都能转。
@@ -795,8 +819,9 @@ async def send_message(session_id: str, body: SendMessageIn,
         #   说明**每条分支都要有自己的测试**，靠一条路径通过不能推断另一条也对。）
         if replay_id is not None:
             return await _dispatch_async(user, session_id, query, tier, model,
-                                         reuse_user_message=True, force_new=True)
-        return await _dispatch_async(user, session_id, query, tier, model)
+                                         reuse_user_message=True, force_new=True,
+                                         org_id=org_id)
+        return await _dispatch_async(user, session_id, query, tier, model, org_id=org_id)
 
     try:
         if replay_id is not None:
@@ -816,6 +841,7 @@ async def send_message(session_id: str, body: SendMessageIn,
 @app.post("/v1/sessions/{session_id}/messages/stream")
 async def stream_message(session_id: str, body: SendMessageIn,
                          user: Dict = Depends(rate_limit),
+                         tenant: Dict = Depends(tenant_scope),
                          _quota: Dict = Depends(check_quota)):
     """
     SSE 流式发消息（打字机效果的后端一半）。
@@ -844,11 +870,14 @@ async def stream_message(session_id: str, body: SendMessageIn,
     want_async = body.run_async or (tier == RESEARCH and settings.async_auto_research)
     if want_async:
         import json as _json
+        org_id = tenant.get("org_id") or ""
         if replay_id is not None:
             resp = await _dispatch_async(user, session_id, query, tier, model,
-                                         reuse_user_message=True, force_new=True)
+                                         reuse_user_message=True, force_new=True,
+                                         org_id=org_id)
         else:
-            resp = await _dispatch_async(user, session_id, query, tier, model)
+            resp = await _dispatch_async(user, session_id, query, tier, model,
+                                         org_id=org_id)
         payload = _json.loads(resp.body.decode("utf-8"))
         async def _task_stream():
             yield ("event: task\n"
@@ -925,7 +954,8 @@ class CreateTaskIn(BaseModel):
 async def _dispatch_async(user: Dict, session_id: str, content: str, tier: str,
                           model: str = "",
                           reuse_user_message: bool = False,
-                          force_new: bool = False):
+                          force_new: bool = False,
+                          org_id: str = ""):
     """
     建任务并派发。
 
@@ -933,10 +963,14 @@ async def _dispatch_async(user: Dict, session_id: str, content: str, tier: str,
       - 202：任务已受理但还没跑完（正常异步）
       - 200：eager 模式下任务已内联跑完，直接带结果返回（行为等价，只是没跨进程）
     两种都返回同一个 task 结构，客户端用 status 字段判断即可，不用区分模式。
+
+    org_id：租户上下文（P7）。任务行会持久化它，Celery worker 取出后重新绑定，
+    保证 research 等异步消耗仍记到租户共享池账上（ContextVar 过不了队列）。
     """
     row, reused = await tasks.create(user, session_id, content, tier, model=model,
                                      force_new=force_new,
-                                     reuse_user_message=reuse_user_message)
+                                     reuse_user_message=reuse_user_message,
+                                     org_id=org_id or None)
     payload = {
         "async": True,
         "reused": reused,          # True = 命中幂等键，复用了已有任务
@@ -955,6 +989,7 @@ async def _dispatch_async(user: Dict, session_id: str, content: str, tier: str,
 
 @app.post("/v1/tasks", status_code=status.HTTP_202_ACCEPTED)
 async def create_task(body: CreateTaskIn, user: Dict = Depends(rate_limit),
+                      tenant: Dict = Depends(tenant_scope),
                       _quota: Dict = Depends(check_quota)):
     try:
         sess = repo.get_session(user["id"], body.session_id)
@@ -967,7 +1002,8 @@ async def create_task(body: CreateTaskIn, user: Dict = Depends(rate_limit),
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     model = _check_model(body.model)
-    return await _dispatch_async(user, body.session_id, body.content, tier, model)
+    return await _dispatch_async(user, body.session_id, body.content, tier, model,
+                                 org_id=tenant.get("org_id") or "")
 
 
 @app.get("/v1/tasks")
@@ -1164,14 +1200,28 @@ async def remove_file(file_id: str, user: Dict = Depends(auth.current_user)):
 # 用量
 # ---------------------------------------------------------------------------
 @app.get("/v1/usage")
-async def usage(user: Dict = Depends(auth.current_user)):
+async def usage(user: Dict = Depends(auth.current_user),
+                tenant: Dict = Depends(tenant_scope)):
+    """累计用量 + 当日配额快照（个人层 + 可选租户层，带 X-Org-Id 时给出组织共享池）。"""
     summary = repo.usage_summary(user["id"])
+    state = quota_state(user, tenant)
+    u = state["user"]
     return {
         "user_id": user["id"],
         "summary": summary,
-        "quota": {"searches_per_day": settings.quota_searches_per_day,
-                  "messages_per_day": settings.quota_messages_per_day},
-        "note": "P1 只记帐不做硬限流；硬限流在 P2 与控制层一起落地",
+        "quota": {
+            # 兼容旧字段：个人配额生效值（已含按用户覆盖）
+            "searches_per_day": u["searches"]["limit"],
+            "messages_per_day": u["messages"]["limit"],
+            "source": {"messages": u["messages"]["source"],
+                       "searches": u["searches"]["source"]},
+            "today": {"messages": u["messages"]["used"],
+                      "searches": u["searches"]["used"]},
+            "user": u,
+            "org": state["org"],
+        },
+        "note": "每日配额硬限流已生效：个人配额（按 user）+ 租户共享池（X-Org-Id 上下文，按 org）；"
+                "0 = 不限制，NULL 配置 = 继承平台默认",
     }
 
 
@@ -1424,6 +1474,88 @@ async def org_usage(org_id: str, since_days: int = 30,
                    "cost": total_cost},
         "by_model": by_model,
     }
+
+
+# ---------------------------------------------------------------------------
+# 租户配额（P7）：组织级每日共享池配置 + 当日用量
+#
+# 语义：成员带 X-Org-Id 的请求同时消耗「个人配额」与「组织共享池」；
+#   个人工作区（不带 X-Org-Id）只消耗个人配额，不进组织账。
+#   配置值 NULL=继承平台默认；0=不限制；>0=每日上限；按 UTC 日界重置。
+# 权限：成员可读（透明知道池子多大、还剩多少）；仅 owner/admin 可改（并落审计）。
+# ---------------------------------------------------------------------------
+class OrgQuotaIn(BaseModel):
+    """组织配额部分更新：显式 null = 继承平台默认；0 = 不限制；正数 = 上限。"""
+    quota_messages_per_day: Optional[int] = None
+    quota_searches_per_day: Optional[int] = None
+
+
+def _org_quota_payload(org: Dict[str, Any], role: str, include_members: bool) -> Dict[str, Any]:
+    payload = org_quota_state(org)
+    payload["name"] = org.get("name", "")
+    payload["my_role"] = role or "member"
+    payload["can_edit"] = role in ("owner", "admin")
+    if include_members and payload["can_edit"]:
+        # 谁在消耗共享池：仅 owner/admin 可见（普通成员只看到池子的总量）
+        payload["members_today"] = repo.usage_today_org_members(org["id"], KINDS)
+    return payload
+
+
+@app.get("/v1/orgs/{org_id}/quota")
+async def org_quota_get(org_id: str, user: Dict = Depends(auth.current_user)):
+    """组织配额与今日共享池用量。组织成员可读；成员消耗明细仅 owner/admin 可见。"""
+    try:
+        org = repo.get_org(user["id"], org_id)
+    except repo.Forbidden:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该组织")
+    except repo.NotFound:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "组织不存在")
+    membership = repo.get_membership(org_id, user["id"]) or {}
+    return _org_quota_payload(org, membership.get("role") or "member", include_members=True)
+
+
+@app.patch("/v1/orgs/{org_id}/quota")
+async def org_quota_update(org_id: str, body: OrgQuotaIn,
+                           user: Dict = Depends(auth.current_user)):
+    """修改组织每日共享池上限（仅 owner/admin）。显式 null=继承默认，0=不限制。"""
+    try:
+        _require_org_admin(org_id, user["id"])
+    except repo.Forbidden:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅组织 owner/admin 可修改租户配额")
+    cur = repo.get_org_row(org_id)
+    if cur is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "组织不存在")
+    raw = body.model_dump(exclude_unset=True)
+    if not raw:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "没有可更新的字段")
+
+    new: Dict[str, Any] = {}
+    for qk in ("quota_messages_per_day", "quota_searches_per_day"):
+        if qk not in raw:
+            continue
+        qv = raw[qk]
+        if qv is None:
+            new[qk] = None          # 清除覆盖 → 继承平台默认
+            continue
+        try:
+            qv = int(qv)
+        except (TypeError, ValueError):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                                f"{qk} 必须是整数（0=不限制，null=继承平台默认）")
+        if qv < 0 or qv > 10_000_000:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                                f"{qk} 必须在 0~10000000 之间（0=不限制，null=继承平台默认）")
+        new[qk] = qv
+
+    changed = {k: [cur.get(k), v] for k, v in new.items() if cur.get(k) != v}
+    org = repo.update_org_quota(org_id, new) if new else cur
+    if changed:
+        diff = "; ".join(f"{k}:{old}->{val}" for k, (old, val) in changed.items())
+        repo.add_audit(user["id"], "org_quota_update", target=org_id, detail=diff)
+    membership = repo.get_membership(org_id, user["id"]) or {}
+    payload = _org_quota_payload(org, membership.get("role") or "admin", include_members=True)
+    payload["changed"] = changed
+    return payload
 
 
 # ---------------------------------------------------------------------------
