@@ -649,7 +649,32 @@
 
         <div class="panel">
           <h3>用户列表 <span class="admmuted" id="admUserCount"></span></h3>
+          <p>角色 / 部门 / 密级 / 启用状态可编辑，改动即时生效并写入审计日志；停用后该用户所有 Key 立刻失效。</p>
           <div id="admUsers" class="admwrap"><p class="admmuted">输入管理员令牌后加载。</p></div>
+          <div id="admUserEdit" style="display:none;margin-top:10px;border-top:1px dashed var(--line);padding-top:10px">
+            <div class="admmuted" id="admEditWho" style="margin-bottom:4px"></div>
+            <div class="admform">
+              <input id="admEditName" placeholder="姓名" autocomplete="off">
+              <select id="admEditRole">
+                <option value="employee">员工</option>
+                <option value="manager">主管</option>
+                <option value="hr">人事</option>
+                <option value="admin">管理员</option>
+              </select>
+              <input id="admEditDept" placeholder="部门 ID（可留空）" autocomplete="off">
+              <select id="admEditClear">
+                <option value="1">密级 1 · 公开</option>
+                <option value="2">密级 2 · 部门内</option>
+                <option value="3">密级 3 · 机密</option>
+              </select>
+              <select id="admEditStatus">
+                <option value="active">启用</option>
+                <option value="disabled">停用</option>
+              </select>
+              <button class="admbtn primary" id="admSave" type="button">保存</button>
+              <button class="admbtn" id="admCancel" type="button">取消</button>
+            </div>
+          </div>
         </div>
 
         <div class="panel">
@@ -2089,7 +2114,7 @@ async function renderKbStatus(){
 
 /* ---------- 审计日志（P-4） ---------- */
 const AUDIT_LABEL = {
-  user_create:'创建用户', task_cancel:'取消任务', task_resume:'续跑任务',
+  user_create:'创建用户', user_update:'修改用户', user_rotate_key:'轮换 Key', task_cancel:'取消任务', task_resume:'续跑任务',
   memory_delete:'删除记忆',
   org_create:'创建组织', org_delete:'删除组织',
   org_add_member:'添加组织成员', org_update_member:'修改成员角色',
@@ -2567,21 +2592,31 @@ async function admLoadUsers(){
     return;
   }
   const d = await r.json(); const rows = d.users || [];
+  admUsersCache = rows;
   $('admUserCount').textContent = '（' + rows.length + ' 个）';
   if(!rows.length){ box.innerHTML = '<p class="admmuted">暂无用户。</p>'; return; }
   box.innerHTML = '<table class="admtable"><thead><tr>'
-    + '<th>姓名</th><th>用户 ID</th><th>角色</th><th>状态</th><th>Key 前缀</th><th>创建时间</th><th>操作</th>'
+    + '<th>姓名</th><th>用户 ID</th><th>角色</th><th>部门 / 密级</th><th>状态</th><th>Key 前缀</th><th>操作</th>'
     + '</tr></thead><tbody>'
     + rows.map(u=>'<tr>'
-      + '<td>'+esc(u.name || '-')+'</td>'
+      + '<td title="创建于 '+esc(fmtTime(u.created_at))+'">'+esc(u.name || '-')+'</td>'
       + '<td><code>'+esc(u.id || '')+'</code></td>'
       + '<td>'+esc(tierRoleLabel(u.role))+'</td>'
-      + '<td>'+esc(u.status || '')+'</td>'
+      + '<td>'+esc(u.dept_id || '-')+' <span class="admmuted">/ ' + esc(String(u.secret_clearance == null ? '-' : u.secret_clearance)) + '</span></td>'
+      + '<td>'+(u.status === 'active' ? '<span class="st ok">启用</span>' : '<span class="st no">停用</span>')+'</td>'
       + '<td><code>'+esc((u.api_key_prefix || '') + '…')+'</code></td>'
-      + '<td>'+esc(fmtTime(u.created_at))+'</td>'
-      + '<td><button class="admbtn" data-rotate="'+esc(u.id || '')+'" data-name="'+esc(u.name || u.id || '')+'" type="button">轮换 Key</button></td>'
+      + '<td style="white-space:nowrap"><button class="admbtn" data-edit="'+esc(u.id || '')+'" type="button">编辑</button> '
+      + '<button class="admbtn" data-toggle="'+esc(u.id || '')+'" data-status="'+esc(u.status || 'active')+'" data-name="'+esc(u.name || u.id || '')+'" type="button">'
+      + (u.status === 'active' ? '停用' : '启用') + '</button> '
+      + '<button class="admbtn" data-rotate="'+esc(u.id || '')+'" data-name="'+esc(u.name || u.id || '')+'" type="button">轮换 Key</button></td>'
       + '</tr>').join('')
     + '</tbody></table>';
+  box.querySelectorAll('button[data-edit]').forEach(btn=>{
+    btn.onclick = ()=>admEditUser(btn.dataset.edit);
+  });
+  box.querySelectorAll('button[data-toggle]').forEach(btn=>{
+    btn.onclick = ()=>admToggleUser(btn.dataset.toggle, btn.dataset.status, btn.dataset.name);
+  });
   box.querySelectorAll('button[data-rotate]').forEach(btn=>{
     btn.onclick = async ()=>{
       if(!confirm('确认轮换「' + btn.dataset.name + '」的 API Key？旧 Key 宽限期后失效。')) return;
@@ -2605,6 +2640,69 @@ async function admLoadUsers(){
       }
     };
   });
+}
+let admUsersCache = [];
+let admEditId = '';
+function admEditUser(uid){
+  const u = admUsersCache.find(x=>x.id === uid);
+  const box = $('admUserEdit'); if(!u || !box) return;
+  admEditId = uid;
+  $('admEditWho').textContent = '编辑用户：' + (u.name || u.id) + '（' + u.id + '）';
+  $('admEditName').value = u.name || '';
+  $('admEditRole').value = u.role || 'employee';
+  $('admEditDept').value = u.dept_id || '';
+  $('admEditClear').value = String(u.secret_clearance == null ? 1 : u.secret_clearance);
+  $('admEditStatus').value = u.status || 'active';
+  box.style.display = '';
+  $('admEditName').focus();
+}
+function admCancelEdit(){
+  admEditId = '';
+  const box = $('admUserEdit'); if(box) box.style.display = 'none';
+}
+async function admPatchUser(uid, payload){
+  const r = await adminFetch('/v1/users/' + encodeURIComponent(uid), {
+    method:'PATCH', body: JSON.stringify(payload)});
+  if(!r.ok){
+    let msg = 'HTTP ' + r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
+    throw new Error(msg);
+  }
+  return r.json();
+}
+async function admSaveUser(){
+  if(!admEditId) return;
+  const payload = {
+    name: ($('admEditName').value || '').trim(),
+    role: $('admEditRole').value,
+    dept_id: ($('admEditDept').value || '').trim(),
+    secret_clearance: parseInt($('admEditClear').value, 10),
+    status: $('admEditStatus').value,
+  };
+  if(!payload.name){ $('admEditName').focus(); $('admMsg').textContent = '姓名不能为空'; return; }
+  const btn = $('admSave'); btn.disabled = true;
+  try{
+    const d = await admPatchUser(admEditId, payload);
+    const n = Object.keys(d.changed || {}).length;
+    const savedId = admEditId;
+    admCancelEdit();
+    await admLoadUsers();   // 注意顺序：admLoadUsers 开头会清空 admMsg，成功提示必须放它后面
+    $('admMsg').innerHTML = '<span style="color:var(--ok, #1f8f4e)">已更新用户 ' + esc(savedId)
+      + (n ? '（' + esc(Object.keys(d.changed).join(' / ')) + '）' : '（无变化）') + '</span>';
+  }catch(e){
+    $('admMsg').innerHTML = '<span style="color:var(--warn)">保存失败：' + esc(String(e.message || e)) + '</span>';
+  }finally{ btn.disabled = false; }
+}
+async function admToggleUser(uid, curStatus, name){
+  const next = curStatus === 'active' ? 'disabled' : 'active';
+  if(next === 'disabled' && !confirm('确认停用「' + name + '」？停用后该用户所有 API Key 立刻失效。')) return;
+  try{
+    await admPatchUser(uid, {status: next});
+    await admLoadUsers();
+    $('admMsg').innerHTML = '<span style="color:var(--ok, #1f8f4e)">已' + (next === 'active' ? '启用' : '停用')
+      + '用户 ' + esc(name) + '</span>';
+  }catch(e){
+    $('admMsg').innerHTML = '<span style="color:var(--warn)">操作失败：' + esc(String(e.message || e)) + '</span>';
+  }
 }
 async function admCreateUser(){
   const name = ($('admName').value || '').trim();
@@ -2735,6 +2833,8 @@ if($('admClear')) $('admClear').onclick = ()=>{
   $('admMsg').textContent = '';
 };
 if($('admCreate')) $('admCreate').onclick = admCreateUser;
+if($('admSave')) $('admSave').onclick = admSaveUser;
+if($('admCancel')) $('admCancel').onclick = admCancelEdit;
 if($('admKbRefresh')) $('admKbRefresh').onclick = renderAdminKb;
 if($('admToken')) $('admToken').addEventListener('keydown', e=>{ if(e.key==='Enter') $('admLoad').click(); });
 if($('admName')) $('admName').addEventListener('keydown', e=>{ if(e.key==='Enter') $('admCreate').click(); });

@@ -430,7 +430,89 @@ class RotateIn(BaseModel):
 async def rotate_key(body: RotateIn):
     if repo.get_user_by_id(body.user_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "用户不存在")
-    return {"user_id": body.user_id, "api_key": repo.rotate_api_key(body.user_id)}
+    plain = repo.rotate_api_key(body.user_id)
+    repo.add_audit(body.user_id, "user_rotate_key", target=body.user_id,
+                   detail="by=admin；旧 Key 进入宽限期")
+    return {"user_id": body.user_id, "api_key": plain}
+
+
+class UpdateUserIn(BaseModel):
+    """用户字段部分更新（PATCH）：只改传入的字段。
+
+    role / status / dept_id / secret_clearance 同时是鉴权输入：
+      - role → Tool Gateway 工具白名单
+      - secret_clearance / dept_id → ABAC 文档访问判定
+      - status=disabled → get_user_by_key 立即拒签（该用户所有 Key 立刻 401）
+    所以这里必须集中校验 + 落审计，且禁止把最后一个活跃管理员停用/降级。
+    """
+    name: Optional[str] = None
+    role: Optional[str] = None
+    status: Optional[str] = None
+    dept_id: Optional[str] = None
+    secret_clearance: Optional[int] = None
+
+
+@app.patch("/v1/users/{user_id}", dependencies=[Depends(auth.require_admin)])
+async def update_user(user_id: str, body: UpdateUserIn):
+    cur = repo.get_user_by_id(user_id)
+    if cur is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "用户不存在")
+    raw = body.model_dump(exclude_unset=True)
+    if not raw:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "没有可更新的字段")
+
+    new: Dict[str, Any] = {}
+    if "name" in raw:
+        name = str(raw["name"] or "").strip()
+        if not name or len(name) > 128:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "name 不能为空且不超过 128 字")
+        new["name"] = name
+    if "role" in raw:
+        role = str(raw["role"] or "").strip()
+        if role not in repo.USER_ROLES:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                                "role 必须是 employee / manager / hr / admin 之一")
+        new["role"] = role
+    if "status" in raw:
+        st = str(raw["status"] or "").strip()
+        if st not in repo.USER_STATUSES:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                                "status 必须是 active / disabled 之一")
+        new["status"] = st
+    if "dept_id" in raw:
+        dept = str(raw["dept_id"] or "").strip()
+        if len(dept) > 64:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "dept_id 不超过 64 字")
+        new["dept_id"] = dept or None
+    if "secret_clearance" in raw:
+        try:
+            lvl = int(raw["secret_clearance"])
+        except (TypeError, ValueError):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "secret_clearance 必须是整数 1~3")
+        if lvl < 1 or lvl > 3:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "secret_clearance 必须是 1~3")
+        new["secret_clearance"] = lvl
+
+    # 防止锁死：目标是当前唯一活跃管理员，且本操作会撤销其管理员/活跃身份 → 拒绝
+    was_active_admin = (cur.get("role") == "admin" and cur.get("status") == "active")
+    will_be_active_admin = (
+        (new.get("role", cur.get("role")) == "admin")
+        and (new.get("status", cur.get("status")) == "active")
+    )
+    if was_active_admin and not will_be_active_admin and repo.count_active_admins() <= 1:
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            "不能停用或降级最后一个活跃管理员（否则管理后台将无人可用）")
+
+    changed = {}
+    for k, v in new.items():
+        if cur.get(k) != v:
+            changed[k] = [cur.get(k), v]
+    if not changed:
+        return {"user": _public_user(cur), "changed": {}}
+    updated = repo.update_user(user_id, new)
+    diff = "; ".join(f"{k}:{old}->{val}" for k, (old, val) in changed.items())
+    repo.add_audit(user_id, "user_update", target=user_id, detail=f"by=admin; {diff}")
+    return {"user": _public_user(updated), "changed": changed}
 
 
 # ---------------------------------------------------------------------------

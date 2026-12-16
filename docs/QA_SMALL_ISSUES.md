@@ -167,6 +167,11 @@
 - **个人空间页占位文案**：去掉「规划中/未接入」，改为实时 `/v1/me` 字段（姓名/ID/角色/部门/密级/Key 前缀）与默认设置（自动档位/默认模型/上下文轮数，`/v1/meta` 新增 `context_turns`）。
 - 浏览器实测：知识库页显示「已接入 · 文档条数 5734 · local · local_norefine · 维度 1024 · 重排开 · 路由开 · MCP ✅」；个人空间显示真实账户与默认设置；任务结果渲染 `md` 类、无裸 `**`、带反馈按钮；无 console error。新增 `tests/test_kb_status.py` 3 条，全量 **263 passed**。
 
+### 2026-12-16 · 第十一轮（用户治理）：用户只能建/轮换、不能改角色/部门/密级/停用（已修）
+- **审查发现**：管理后台只有「建用户 / 列用户 / 轮换 Key」，而 Tool Gateway 角色白名单、ABAC 的 dept_id/secret_clearance 都来自用户表 —— 真要调权限只能手写 SQL，且无审计。
+- **修复**：`PATCH /v1/users/{user_id}` 部分更新 `name/role/status/dept_id/secret_clearance`；校验 role∈{employee,manager,hr,admin}、status∈{active,disabled}、secret_clearance∈1..3、name 非空≤128、dept_id≤64（空串归一 None）；支持显式 `null` 清空部门；无字段变化不写审计；**最后一个活跃管理员不可停用/降级（409）**；审计 `user_update`（含 `by=admin; field:old->new`）与 `user_rotate_key`；管理后台用户表加编辑表单 + 停用/启用按钮（confirm 提示 Key 立即失效）+ 审计标签中文化。
+- **实测**：浏览器（Edge headless）编辑 ui-target 员工→主管/d_qa/密级2 成功并显示变化字段，停用后该用户 Key 调 `/v1/me` 立即 401，再启用恢复；无 console error。新增 `tests/test_user_lifecycle.py` 4 条（字段+审计+非法值 400+停用即 401+最后管理员 409+轮换审计+UI 契约），全量 **326 passed**。
+
 ## 待办（按优先级）
 - [x] P2 **历史数据清洗**：已修（第九轮，`scripts/clean_artifact_paths.py` dry-run/--apply，幂等剥离旧 `meta.artifacts[].path`）。
 - [x] P2 **同名产物覆盖**：已修（第九轮，同名自动 `_v2/_v3` 后缀 + `versioned` 标记 + 产物探针避免旧版串轮）。
@@ -182,3 +187,8 @@
 - [x] P2 **预检索命中但仍调 kb-analyst 的浪费**：已修（第十四轮，探针 `prefetched` 标记 + `meta.evidence.redundant_task` + Prometheus 指标 + usage `waste:kb_prefetch_task`）。
 - [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。
 - [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。
+- [ ] P1 **部门/组织树管理**：departments 表只有 schema 没有 API/UI；用户 dept_id 目前靠手填（与 ABAC 文档权限强相关），需要部门 CRUD + 成员归部门。
+- [ ] P1 **运营看板（数据总览升级）**：现在只有消息数/降级次数/token 成本；缺成功率、降级分类分布、P50/P95 耗时、来源覆盖率、好评率等线上质量视图。
+- [ ] P1 **CORS 与安全头**：服务器日志仍警告未配置 MJ_CORS_ORIGINS（放行所有来源）；需显式配置域名 + 安全响应头 + 上传白名单复核。
+- [ ] P2 **知识库文档级权限 / 多租户隔离**：KB 检索路径尚未携带用户身份做 chunk 级过滤；组织目前是成员集合，不完全等于租户数据隔离。
+- [ ] P2 **自助数据治理**：会话/文件删除是否联动磁盘与记忆、用户数据一键导出/清空 + 审计。

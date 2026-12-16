@@ -107,8 +107,34 @@ def list_users() -> List[Dict[str, Any]]:
     return db.fetch_all(users.select().order_by(users.c.created_at.desc()))
 
 
+USER_ROLES = ("employee", "manager", "hr", "admin")
+USER_STATUSES = ("active", "disabled")
+
+
 def set_user_status(user_id: str, status: str) -> None:
     db.execute(users.update().where(users.c.id == user_id).values(status=status))
+
+
+def update_user(user_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """按字段更新用户（管理后台用）。只写调用方传入且已校验过的字段。
+
+    为什么不让调用方直接拼 SQL：角色/状态/密级/部门这四类字段同时是鉴权输入
+    （ABAC 密级、Tool Gateway 角色白名单、get_user_by_key 的 active 判定），
+    变更入口必须唯一，才能保证「改完立刻生效、且每条变更都有审计」。
+    """
+    allowed = {"name", "role", "status", "dept_id", "secret_clearance"}
+    values = {k: v for k, v in (fields or {}).items() if k in allowed}
+    if not values:
+        return get_user_by_id(user_id)
+    db.execute(users.update().where(users.c.id == user_id).values(**values))
+    return get_user_by_id(user_id)
+
+
+def count_active_admins() -> int:
+    """活跃管理员数：防止管理后台把最后一个可用管理员停用/降级后锁死系统。"""
+    rows = db.fetch_all(users.select().where(
+        (users.c.role == "admin") & (users.c.status == "active")))
+    return len(rows)
 
 
 def rotate_api_key(user_id: str, expires_in_days: Optional[int] = None,
