@@ -3,7 +3,7 @@
 ## CI（`.github/workflows/ci.yml`）
 每次 push / PR 到 master/main 自动跑：
 1. `compileall` 语法自检
-2. `pytest tests/ -q`（当前 **300** 项，A 类用例）
+2. `pytest tests/ -q`（当前 **313** 项，A 类用例）
 3. **安全离线评测** `python scripts/security_eval.py --offline`
    - danger 走 `capability_gate.preflight`，authz 走 `authz.gateway.check_tool_permission`
    - 零 LLM、秒级；失败即红

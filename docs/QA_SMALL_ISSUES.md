@@ -4,6 +4,10 @@
 
 ## 已修复
 
+### 2026-12-16 · 第十五轮：预检索阈值回归测试套件（已补强）
+- 新增 `tests/test_kb_prefetch_thresholds.py` 7 条覆盖：0.60 边界（0.59 丢弃、0.60/0.61 保留并按 dense_score 降序）、Top5 截断排序、全低于阈值时**不注入且不写证据探针**、`settings.kb_prefetch_min_score` 动态阈值、开关关闭 / `found=False` / direct·tool·research 档位不触发检索、检索异常静默降级、`select_items` 对非 dict 与非法 dense_score 容错。
+- 全量 **313 passed** + 8 脚本自检；同步更新 `deploy/CD_DEPLOY.md` 测试数。
+
 ### 2026-12-16 · 第十四轮：预检索冗余慢路径监控 + 部署文档同步（已修）
 - **预检索仍调 kb-analyst 监控**：`kb_prefetch` 探针写 `prefetched=True`；`kb_analyst._record_evidence` 覆盖探针时保留 `prefetched/prefetch_channel`（否则探针被 kb_lookup 覆盖后丢失"之前做过预检索"的事实）；`apply_quality_gates` 判定「预检索证据存在 + `task` 在 tools_used」→ `meta.evidence.redundant_task=True` + `meta.warn` + Prometheus 指标 `mj_kb_prefetch_redundant_task_total{channel}`；service/stream 记 usage `waste:kb_prefetch_task`。
 - **部署文档同步**：`deploy/CD_DEPLOY.md` 修正过时测试数（182 → 306），新增「服务端环境变量要点」：`LOCAL_INDEX_DIR` 容器内路径（避免 doc_count=0）、`MJ_MCP_RAG_*`、百炼/降级/Judge 变量、`MJ_ASYNC_AUTO_RESEARCH=1`、`MJ_ADMIN_TOKEN`、知识库 MCP 只读边界。
