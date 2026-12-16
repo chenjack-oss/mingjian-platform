@@ -41,6 +41,7 @@ from src.api.tenant import tenant_scope
 from src.config import settings
 from src.db import repo
 from src.identity import auth
+from src.observe import metrics as _metrics
 
 # 参与配额的两类用量（与 usage 表的 kind 对齐）
 KINDS = ("message", "tool:internet_search")
@@ -173,6 +174,9 @@ def check_quota(user: Dict = Depends(auth.current_user),
     state = quota_state(user, tenant)
     exceeded = _violations(state)
     if exceeded:
+        # 可观测留痕：按「拦截层 × 维度」计数（Prometheus 面板可看趋势与告警）
+        for e in exceeded:
+            _metrics.record_quota_exceeded(e["scope"], e["dimension"])
         reset_in = repo.seconds_until_utc_midnight()
         parts = []
         for e in exceeded:

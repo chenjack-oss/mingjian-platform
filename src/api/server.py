@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 from src import __version__
 from src.api.ratelimit import rate_limit
 from src.api.quota import check_quota, org_quota_state, quota_state, KINDS
+from src.api.security import build_security_headers, is_https_request
 from src.api.tenant import tenant_scope
 from src.cache import health as cache_health
 from src.cache import rate_remaining
@@ -104,9 +105,32 @@ def _cors_policy():
 _origins, _allow_cred, _lvl, _msg = _cors_policy()
 if _lvl:
     getattr(logger, _lvl)(_msg)
+
+# CORS 方法与请求头按前端实际使用收敛（least privilege）：
+# 同源请求不触发预检、不受影响；只有显式白名单来源的跨源调用才受这里约束。
+# 这是 2026-12-16 安全加固的一部分：原来 allow_methods/allow_headers 都是 ["*"]。
+CORS_ALLOW_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+CORS_ALLOW_HEADERS = ["Authorization", "Content-Type", "X-API-Key",
+                      "X-Admin-Token", "X-Org-Id"]
 app.add_middleware(CORSMiddleware, allow_origins=_origins,
                    allow_credentials=_allow_cred,
-                   allow_methods=["*"], allow_headers=["*"])
+                   allow_methods=CORS_ALLOW_METHODS,
+                   allow_headers=CORS_ALLOW_HEADERS)
+
+
+@app.middleware("http")
+async def _security_headers_mw(request, call_next):
+    """给所有响应注入安全响应头（策略与理由见 src/api/security.py）。
+
+    放在 CORS 中间件之后注册（Starlette 后注册者在外层）：预检响应也能带安全头；
+    用 setdefault 不覆盖业务自己设置的头（如 SSE 的 Cache-Control: no-cache）。
+    """
+    resp = await call_next(request)
+    https = is_https_request(request.url.scheme,
+                             request.headers.get("x-forwarded-proto", ""))
+    for k, v in build_security_headers(request.url.path, https=https).items():
+        resp.headers.setdefault(k, v)
+    return resp
 
 
 # ---------------------------------------------------------------------------

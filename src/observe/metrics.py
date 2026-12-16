@@ -50,6 +50,12 @@ LLM_CALLS = Counter("mj_llm_calls_total", "LLM 调用数", ["model", "status"])
 KB_PREFETCH_REDUNDANT = Counter(
     "mj_kb_prefetch_redundant_task_total",
     "预检索已提供证据但仍派发 kb-analyst 的轮次数", ["channel"])
+# 配额拒绝数（P7 两层配额）：scope=user|org（哪一层拦截），dimension=messages|searches。
+# 用途：告警「组织共享池被打满」「个人配额频繁触发」——之前只有 429 响应与日志，
+# 面板上看不到趋势。label 只有 2×2 可枚举组合，低基数安全。
+QUOTA_EXCEEDED = Counter(
+    "mj_quota_exceeded_total",
+    "每日配额拒绝次数（按拦截层与配额维度）", ["scope", "dimension"])
 
 
 def record_tool_call(tool: str, allowed: bool) -> None:
@@ -63,6 +69,14 @@ def record_tool_call(tool: str, allowed: bool) -> None:
     try:
         TOOL_CALLS.labels(tool or "unknown", "allow" if allowed else "deny").inc()
     except Exception:      # noqa: BLE001 埋点失败不影响主链路
+        pass
+
+
+def record_quota_exceeded(scope: str, dimension: str) -> None:
+    """配额拒绝埋点（scope: user / org；dimension: messages / searches）。"""
+    try:
+        QUOTA_EXCEEDED.labels(scope or "unknown", dimension or "unknown").inc()
+    except Exception:      # noqa: BLE001 埋点失败不影响 429 主流程
         pass
 
 

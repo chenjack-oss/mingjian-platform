@@ -4,6 +4,17 @@
 
 ## 已修复
 
+### 2026-12-16 · 第二十二轮：安全响应头 + CORS 最小权限 + 配额拒绝指标 + CI 补链 5 个「幽灵自检」（已修）
+- **线上实测缺口**：`curl -D - /mj/health` 响应只有 `Server: nginx` 与 `vary: Origin`，**没有任何安全响应头**（无 CSP / X-Frame-Options / nosniff / Referrer-Policy / Permissions-Policy / HSTS），且 `/v1/*` 响应未禁止缓存。
+- **修复**：新增 `src/api/security.py`（`build_security_headers()` 纯函数可单测）并在 `server.py` 注册中间件注入安全头；`/v1/*` 加 `Cache-Control: no-store`（`setdefault` 不覆盖 SSE 的 `no-cache`）；HSTS 仅在 HTTPS / `X-Forwarded-Proto: https` 时下发；不设 CORP 以免与 CORS 白名单冲突（取舍写入注释与 SECURITY.md）。CSP 因单文件前端需 `'unsafe-inline'`，诚实写进已知边界。
+- **CORS**：`allow_methods=["*"] / allow_headers=["*"]` → 白名单收敛为 6 个方法与 5 个请求头（含 `X-Org-Id`）。
+- **管理员令牌**：`!=` 改 `hmac.compare_digest`（bytes 比较，非 ASCII 不 500）。
+- **配额拒绝留痕**：`mj_quota_exceeded_total{scope,dimension}`（user/org × messages/searches），429 时按拦截层上报，`test_tenant_quota.py` 增断言。
+- **CI 幽灵自检（深挖发现）**：`test_agentic_rag_bridge.py` / `test_authz.py` / `test_key_expiry.py` / `test_llm_resilience.py` / `test_platform_hardening.py` 5 个文件没有 `def test_xxx()`（pytest 收集 0 条），也不在 `run_scripts` 清单 → **147 条断言（18+23+46+43+17）从未在 CI 执行**，本地全过但 CI 永不报错。已全部补入 `tests/run_scripts.py` 与 `tests/conftest.py`（8→13 文件 / 200 条断言），同步 `.github/workflows/ci.yml` 注释与 `deploy/CD_DEPLOY.md`。
+- **文档**：新增 `SECURITY.md`（安全模型、已实现控制、生产检查清单、已知边界/未覆盖）；README 安全对比表补安全响应头行；`.env.example` 修正 CORS 说明并注明 HSTS 依赖 `X-Forwarded-Proto`。
+- 测试：新增 `tests/test_security_headers.py` 4 条（纯函数策略 / 真实响应头与 401 也带 / HSTS 协议判定 / CORS 白名单 / 管理员令牌安全比较）；全量 **355 passed + 1 skipped（356 项）** + 13 脚本自检。
+- 未解决（留待后续）：KB chunk 级访问控制（最大缺口）、`/docs` 公网暴露、审计日志轮转、依赖漏洞扫描流水线。
+
 ### 2026-12-16 · 第二十一轮：多租户配额（个人每日配额 + 租户共享池两层硬限流）（已修）
 - **问题核实**：README 口径写「多租户配额」，但源码只有按 `user_id` 的每日配额硬限流（`src/api/quota.py` + 全局 env `MJ_QUOTA_*`），组织（租户）只是成员集合 + 用量聚合，没有租户级配额、没有租户归属记账、也没有按租户的配置入口 —— 属于「口径大于实现」。
 - **数据层**：`orgs.quota_messages_per_day/quota_searches_per_day`（NULL=继承平台默认 `MJ_ORG_QUOTA_*`，0=不限）、`users.quota_*`（按用户覆盖个人配额）、`usage.org_id`（写入时归属租户）、`tasks.org_id`（异步任务跨进程带租户）；`_migrate_add_column_if_missing` 补列，旧库免手工迁移。
