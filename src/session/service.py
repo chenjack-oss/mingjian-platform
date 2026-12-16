@@ -38,8 +38,19 @@ def session_context(user_id: str, session_id: str) -> Dict[str, Any]:
             "user_id": user_id, "session_id": session_id}
 
 
-def _model_label(tier: str, model_id: str = "") -> str:
-    """缓存 key / trace / 记账用的模型标签：换模型后旧答案不该继续喂给用户。"""
+def _model_label(tier: str, model_id: str = "", query: str = "") -> str:
+    """缓存 key / trace / 记账 / meta 用的模型标签：换模型后旧答案不该继续喂给用户。
+
+    与 core.run_agent 的 auto 简单问题快路径保持一致：必须传 query，
+    否则实际用快模型跑的回答会被记成默认模型（缓存键/成本账/meta 全部失真）。
+    """
+    try:
+        from src.agent import core as _core
+        _eff = _core.resolve_effective_model(tier, model_id, query)
+        if _eff == _core.FAST_MODEL_SENTINEL:
+            return settings.llm_model_fast or settings.llm_model
+    except Exception:  # noqa: BLE001 快路径判定失败按原逻辑
+        pass
     if model_id:
         try:
             from src.llm import model_catalog
@@ -73,7 +84,7 @@ async def send_message(user: Dict[str, Any], session_id: str, query: str,
 
     decision = resolve_tier(requested_tier, sess.get("preferred_tier", AUTO), query=query)
     tier = decision.tier
-    _model = _model_label(tier, model)
+    _model = _model_label(tier, model, query)
 
     # 先落用户消息：即使后面模型挂了，用户输入也不会丢
     if reuse_user_message:

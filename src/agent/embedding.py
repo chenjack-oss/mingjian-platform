@@ -105,6 +105,27 @@ def _mock_sparse(text: str) -> Dict[str, float]:
     return out
 
 
+def warm() -> bool:
+    """启动预热：提前加载 BGE-M3 权重并真编码一句。
+
+    为什么：懒加载会让**第一个真实请求**承担数秒的加载时间（线上实测首问 6s，
+    热态 1s）。启动后台预热一次，用户就不需要为冷启动买单。
+    失败不致命（返回 False，调用方忽略）。
+    """
+    if backend() != "bge-m3":
+        return False
+    model = _load_bge_m3()
+    if model is None:
+        return False
+    try:
+        encode_dense("预热")
+        encode_sparse("预热")
+        return True
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[embedding] 预热失败（忽略）: {type(e).__name__}: {e}")
+        return False
+
+
 def encode_dense(text: str) -> List[float]:
     """稠密向量（语义检索用）。同步 CPU 密集，调用方应放到 to_thread。"""
     text = (text or "").strip()

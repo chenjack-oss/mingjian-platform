@@ -98,10 +98,23 @@ def _as_dict(res: Any) -> Dict[str, Any]:
 
 
 async def _lookup(query: str, top_k: int = 5) -> Dict[str, Any]:
-    """通过 MCP 调 kb_lookup（只读工具，不经过网关；失败返回空 dict）。"""
-    from src.mcp_client.client import langchain_tools
+    """通过 MCP 调 kb_lookup（只读工具，不经过网关；失败返回空 dict）。
 
-    tools = await langchain_tools(prefix="kb_") or []
+    用 raw_call 直连而不是 langchain_tools：后者每次都会 list_tools + 重建
+    StructuredTool（实测给每次预检索多加 100~400ms）；只需一次 JSON-RPC 调用。
+    配置里没有 rag server 时退回 langchain_tools（兼容单 server 部署与测试）。
+    """
+    from src.mcp_client import client as _mc
+
+    try:
+        names = _mc.server_names()
+        if "rag" in names:
+            res, _ms = await _mc.raw_call("kb_lookup", {"query": query, "top_k": top_k},
+                                          server="rag")
+            return _as_dict(res)
+    except Exception as e:  # noqa: BLE001 退回旧路径
+        logger.warning(f"[kb_prefetch] raw_call 失败，退回 langchain_tools: {type(e).__name__}: {e}")
+    tools = await _mc.langchain_tools(prefix="kb_") or []
     tool = next((t for t in tools if getattr(t, "name", "") == "kb_lookup"), None)
     if tool is None:
         return {}

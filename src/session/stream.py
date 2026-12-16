@@ -112,7 +112,7 @@ async def send_message_stream(user: Dict[str, Any], session_id: str, query: str,
 
     decision = resolve_tier(requested_tier, sess.get("preferred_tier", AUTO), query=query)
     tier = decision.tier
-    _model = _model_label(tier, model)
+    _model = _model_label(tier, model, query)
 
     # 重新生成 / 编辑重问：user 消息已存在，不能再落一条重复提问
     if reuse_user_message:

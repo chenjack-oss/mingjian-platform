@@ -187,11 +187,17 @@
 - **修复**：`asyncio.shield` 保护底层调用（取消立即返回，底层跑完、锁释放、响应仍被正确消费）；单次 timeout/transport 后 `_recover()` 重建 MCP 连接；`MJ_KB_PREFETCH_TIMEOUT=6s` 给预检索封顶；`clean_query()` 去包装词（每日回归：/知识库里/简答。）并重试一次，避免退回 kb-analyst 子智能体慢路径；看板延迟只统计成功且非 research，research 单列（`overview.latency_sample_n/latency_basis` + `research` 块 + 前端「深度调研（异步）」卡）。
 - **实测**：rag 带前缀问句 31.4s → 3.2s（kb_prefetch 命中、tools=[]）；rag 干净问句 4.3s；auto 1+1 1.0~2.4s；direct 1+1 1.3s；客户端 0.25s 断开后再问 3.5s 正常（旧行为 120s 挂死）。新增 `tests/test_mcp_cancel.py` 2 条、预检索/看板测试扩展，全量 **339 passed**。
 
+### 2026-12-16 · 第十五轮：延迟优化二期（启动预热 / auto 简单快路径 / 预检索直连，已修）
+- **启动后台预热**：`embedding.warm()` + 预构 direct/auto/auto-fast 三图；本地验证预热后首问 direct 1+1 3.8s→1.4s。
+- **auto 简单问题快路径**（原 P3 待办）：`resolve_effective_model` 规则判 simple + 未选模型 → `FAST_MODEL_SENTINEL` 走 `deepseek-flash`；复杂问题/显式模型/备用链路保持；`_model_label(tier,model,query)` 同步使 meta/cache/token 记账一致（避免快模型跑却记 pro 的账）。
+- **预检索直连 raw_call**：避免每次 `langchain_tools` 的 list_tools + StructuredTool 重建；无 rag server 回落。
+- **实测**：auto 1+1 默认 2.3s（model=deepseek-flash）、auto 电池 2.9s/5 来源、复杂分析走 deepseek-v4-pro、direct 1+1 1.4s；新增 `tests/test_latency_fastpath.py` 5 条，全量 **344 passed**。
+
 ## 待办（按优先级）
 - [x] P2 **历史数据清洗**：已修（第九轮，`scripts/clean_artifact_paths.py` dry-run/--apply，幂等剥离旧 `meta.artifacts[].path`）。
 - [x] P2 **同名产物覆盖**：已修（第九轮，同名自动 `_v2/_v3` 后缀 + `versioned` 标记 + 产物探针避免旧版串轮）。
 - [x] P2 **管理后台**：已修（第十二轮，用户/Key/角色/一次性展示 key/轮换 Key + 模型配置只读 + 知识库状态探活 + `prev_key_hash` 泄露修复；响应式窄屏已在第三轮落地）。知识库文档上传/删除见下方单独待办。
-- [ ] P3 **auto 模式简单问题快路径**：`direct` 档的快模型/零工具约束不会自动应用，简单问题延迟偏高（可把 complexity.judge 的 simple 信号用于自动快路径）。
+- [x] P3 **auto 模式简单问题快路径**：已修（第十五轮，simple → deepseek-flash，记账/缓存键同步）。
 - [x] P1 **回答过程可观测性**：已修（第八轮，`meta.timing`/`meta.run_stats` + 前端标签：模型轮次/首字/预检索/来源条数）。
 - [x] P1 **知识库证据质量**：已修（第十一轮，统一「相关度」口径优先 dense_score + 检索分兜底标签 + 提问关键词 `<mark>` 高亮）。
 - [x] P1 **多轮上下文中的证据继承**：已修（第七轮，追问合并检索 + 沿用上一轮 sources，`evidence.inherited`/`kb_inherited`）。
