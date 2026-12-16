@@ -85,3 +85,24 @@ def test_model_label_reflects_fast_path(monkeypatch):
     assert _model_label("auto", "qwen-plus", "1+1等于几？") == "qwen-plus"
     # direct 档本来就快模型
     assert _model_label("direct", "") == "deepseek-flash"
+
+
+def test_warmup_runtime_calls_embedding_and_three_graphs(monkeypatch):
+    """回归：on_startup 里新建预热 task 曾因 server.py 漏 import asyncio 而静默失败。"""
+    import asyncio
+    from src.api import server
+    from src.agent import core, embedding
+
+    calls = []
+    monkeypatch.setattr(embedding, "warm", lambda: calls.append("emb") or True)
+
+    async def fake_get(tier, effort="", provider=None, model_id=""):
+        calls.append((tier, model_id))
+        return object()
+
+    monkeypatch.setattr(core, "get_graph", fake_get)
+    asyncio.run(server._warmup_runtime())
+    assert "emb" in calls, "warmup 必须先调用 embedding.warm（否则 embedding 懒加载成本仍落在首问）"
+    assert ("direct", "") in calls
+    assert ("auto", "") in calls
+    assert ("auto", core.FAST_MODEL_SENTINEL) in calls
