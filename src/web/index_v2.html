@@ -579,6 +579,20 @@
         </div>
 
         <div class="panel">
+          <h3>用户反馈 <span class="admmuted" id="admFbSummary"></span></h3>
+          <p>在线 👍 / 👎 反馈实时列表（来自 /v1/feedback，需管理员令牌）</p>
+          <div class="admform">
+            <select id="admFbFilter">
+              <option value="">全部评价</option>
+              <option value="1">👍 有用</option>
+              <option value="-1">👎 没用</option>
+            </select>
+            <button class="admbtn" id="admFbLoad" type="button">加载反馈</button>
+          </div>
+          <div id="admFeedback" class="admwrap"><p class="admmuted">输入管理员令牌后加载。</p></div>
+        </div>
+
+        <div class="panel">
           <h3>模型配置（只读） <span class="admmuted" id="admModelSummary"></span></h3>
           <p>可用模型来自 /v1/models；Key 在服务端 .env 配置，前端不接触密钥。</p>
           <div id="admModels" class="admwrap"><p class="admmuted">加载中…</p></div>
@@ -2047,6 +2061,38 @@ function showSecretKey(title, keyVal, hint){
   const cp = $('admCopyKey');
   if(cp) cp.onclick = ()=>copyText(keyVal, cp);
 }
+async function admLoadFeedback(){
+  const box = $('admFeedback'); if(!box) return;
+  if(!admTok()){ box.innerHTML = '<p class="admmuted">请先输入管理员令牌。</p>'; return; }
+  box.innerHTML = '<p class="admmuted">加载中…</p>';
+  const rating = $('admFbFilter') ? $('admFbFilter').value : '';
+  let url = '/v1/feedback?limit=100';
+  if(rating === '1' || rating === '-1') url += '&rating=' + rating;
+  let r;
+  try{ r = await adminFetch(url); }
+  catch(e){ box.innerHTML = '<p class="admmuted">网络错误：'+esc(String(e))+'</p>'; return; }
+  if(!r.ok){
+    let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
+    box.innerHTML = '<p class="admmuted">加载失败：'+esc(msg)+'</p>';
+    $('admFbSummary').textContent = '';
+    return;
+  }
+  const d = await r.json(); const rows = d.feedback || [];
+  $('admFbSummary').textContent = '（共 ' + rows.length + ' 条）';
+  if(!rows.length){ box.innerHTML = '<p class="admmuted">暂无反馈记录。</p>'; return; }
+  box.innerHTML = '<table class="admtable"><thead><tr>'
+    + '<th>时间</th><th>评价</th><th>消息 ID</th><th>会话</th><th>标签</th><th>备注</th>'
+    + '</tr></thead><tbody>'
+    + rows.map(f=>'<tr>'
+      + '<td>'+esc(fmtTime(f.created_at))+'</td>'
+      + '<td>'+(Number(f.rating) > 0 ? '👍 有用' : '👎 没用')+'</td>'
+      + '<td><code>'+esc(String(f.message_id == null ? '-' : f.message_id))+'</code></td>'
+      + '<td><code>'+esc(String(f.session_id || '-'))+'</code></td>'
+      + '<td>'+esc(f.reason_tag || '-')+'</td>'
+      + '<td class="wrap">'+esc(f.comment || '-')+'</td>'
+      + '</tr>').join('')
+    + '</tbody></table>';
+}
 async function admLoadUsers(){
   const box = $('admUsers'); if(!box) return;
   if(!admTok()){ box.innerHTML = '<p class="admmuted">请先输入管理员令牌。</p>'; return; }
@@ -2170,8 +2216,13 @@ function renderAdmin(){
   if(tokEl && !tokEl.value) tokEl.value = admTok();
   renderAdminModels();
   renderAdminKb();
-  if(admTok()) admLoadUsers();
-  else { $('admUsers').innerHTML = '<p class="admmuted">输入管理员令牌后加载。</p>'; $('admUserCount').textContent=''; }
+  if(admTok()){ admLoadUsers(); admLoadFeedback(); }
+  else {
+    $('admUsers').innerHTML = '<p class="admmuted">输入管理员令牌后加载。</p>';
+    $('admUserCount').textContent='';
+    $('admFeedback').innerHTML = '<p class="admmuted">输入管理员令牌后加载。</p>';
+    $('admFbSummary').textContent='';
+  }
 }
 
 /* ---------- 事件绑定 ---------- */
@@ -2203,12 +2254,17 @@ $('advBtn2').onclick = toggleAdv;
 if($('admLoad')) $('admLoad').onclick = ()=>{
   sessionStorage.setItem(ADM_TOK, ($('admToken').value || '').trim());
   admLoadUsers();
+  admLoadFeedback();
 };
+if($('admFbLoad')) $('admFbLoad').onclick = admLoadFeedback;
+if($('admFbFilter')) $('admFbFilter').onchange = ()=>{ if(admTok()) admLoadFeedback(); };
 if($('admClear')) $('admClear').onclick = ()=>{
   sessionStorage.removeItem(ADM_TOK);
   $('admToken').value = '';
   $('admUsers').innerHTML = '<p class="admmuted">令牌已清除。</p>';
   $('admUserCount').textContent = '';
+  $('admFeedback').innerHTML = '<p class="admmuted">令牌已清除。</p>';
+  $('admFbSummary').textContent = '';
   $('admMsg').textContent = '';
 };
 if($('admCreate')) $('admCreate').onclick = admCreateUser;

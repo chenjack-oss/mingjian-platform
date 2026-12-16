@@ -4,6 +4,11 @@
 
 ## 已修复
 
+### 2026-12-16 · 第十六轮：管理后台补用户反馈列表（已修）
+- 管理后台新增「用户反馈」面板：调用 `/v1/feedback?limit=100`（需管理员令牌），展示时间/评价（👍 有用 / 👎 没用）/消息 ID/会话/标签/备注，全部用户输入 `esc` 转义；支持按 `rating=1/-1` 筛选、手动重新加载；保存令牌后与用户列表一起加载，清除令牌同步清空并清空计数。
+- 测试：`tests/test_admin_console.py` 增补 1 条（反馈端点 ACL、rating 过滤、非法 rating 400、前端契约），全量 **314 passed** + 8 脚本自检。
+- 实测（本地 uvicorn + Edge headless + 临时 admin/用户数据，测后已清理临时用户与文件，本地库保留原有 1 条反馈）：3 条反馈表格正常显示，筛选 👎 得 2 条且全为「没用」，清除令牌面板显示「令牌已清除。」，无 console error。
+
 ### 2026-12-16 · 第十五轮：预检索阈值回归测试套件（已补强）
 - 新增 `tests/test_kb_prefetch_thresholds.py` 7 条覆盖：0.60 边界（0.59 丢弃、0.60/0.61 保留并按 dense_score 降序）、Top5 截断排序、全低于阈值时**不注入且不写证据探针**、`settings.kb_prefetch_min_score` 动态阈值、开关关闭 / `found=False` / direct·tool·research 档位不触发检索、检索异常静默降级、`select_items` 对非 dict 与非法 dense_score 容错。
 - 全量 **313 passed** + 8 脚本自检；同步更新 `deploy/CD_DEPLOY.md` 测试数。

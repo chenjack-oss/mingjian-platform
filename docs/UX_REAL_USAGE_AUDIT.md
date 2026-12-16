@@ -162,3 +162,4 @@
 - ✅ 第十三轮：模型选择与推理强度联动——按 `provider` 判断是否支持 effort，非 DeepSeek 模型隐藏两处推理控件并清空 `curEffort`，浮层标注「不支持推理强度」，发送兜底不传无效 effort；Edge 实测 Qwen Flash 隐藏/DeepSeek V4 Pro 恢复；新增 2 条单测，全量 300 passed。
 - ✅ 第十四轮：预检索冗余慢路径监控（`meta.evidence.redundant_task` + Prometheus `mj_kb_prefetch_redundant_task_total` + usage `waste:kb_prefetch_task`）+ 部署文档同步（`deploy/CD_DEPLOY.md` 环境变量要点与测试数修正）；新增 6 条单测，全量 306 passed。
 - ✅ 第十五轮：预检索阈值回归测试套件（0.60 边界 / Top5 排序 / 未过阈值不写探针 / 动态阈值 / 开关与档位 / 异常降级 / 脏数据容错），新增 7 条单测，全量 313 passed。
+- ✅ 第十六轮：管理后台补用户反馈列表（评价筛选/转义展示/随令牌加载与清除）；本地 Edge 实测 3 条展示、筛选 👎 2 条、无 console error；新增 1 条单测，全量 314 passed。

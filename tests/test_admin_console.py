@@ -81,6 +81,41 @@ def test_admin_user_endpoints_acl_and_key_rotation():
                            json={"user_id": "u_missing"}).status_code == 404
 
 
+def test_admin_feedback_endpoint_and_ui_contract():
+    from fastapi.testclient import TestClient
+    from src.api.server import app
+    from src.db import repo
+
+    u = repo.create_user("fb_user", "employee")
+    uid = u["user"]["id"]
+    sid = repo.create_session(uid, "t")["id"]
+    m1 = repo.add_message(sid, uid, "assistant", "好答案", tier="auto", meta={})
+    m2 = repo.add_message(sid, uid, "assistant", "差答案", tier="auto", meta={})
+    repo.add_feedback(uid, m1, 1, comment="清楚", reason_tag="accurate")
+    repo.add_feedback(uid, m2, -1, comment="<b>不对</b>", reason_tag="wrong")
+
+    hdr = {"X-Admin-Token": "adm-test-token"}
+    with TestClient(app) as client:
+        assert client.get("/v1/feedback").status_code in (401, 403)
+        r = client.get("/v1/feedback?limit=50", headers=hdr)
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert data["count"] == 2
+        assert {f["rating"] for f in data["feedback"]} == {1, -1}
+        bad = client.get("/v1/feedback?rating=0", headers=hdr)
+        assert bad.status_code == 400
+        neg = client.get("/v1/feedback?rating=-1", headers=hdr).json()
+        assert neg["count"] == 1 and neg["feedback"][0]["comment"] == "<b>不对</b>"
+
+    html = (Path(__file__).resolve().parents[1] / "src" / "web" / "index_v2.html").read_text(
+        encoding="utf-8")
+    assert "admLoadFeedback" in html and "admFbFilter" in html and "admFbSummary" in html
+    assert "/v1/feedback?limit=100" in html
+    assert "esc(f.comment || '-')" in html, "反馈备注必须转义（用户输入）"
+    assert "👍 有用" in html and "👎 没用" in html
+    assert "admLoadFeedback();" in html, "加载令牌后应同时刷新用户与反馈"
+
+
 def test_admin_console_frontend_contract():
     html = (Path(__file__).resolve().parents[1] / "src" / "web" / "index_v2.html").read_text(
         encoding="utf-8")
