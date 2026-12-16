@@ -22,7 +22,7 @@
 | 接入方应用 | `apps` + `app_keys`：应用凭证独立前缀 `mj_app_`，可多把/带 label/过期/宽限期轮换/吊销/最后使用时间；scope 最小权限（`chat/files/usage/memory`），缺 scope 403，**管理类接口对应用凭证一律 403**（仅 `/v1/me` 等只读元信息豁免）；应用级每日配额独立记账；停用应用或其 owner 立即 401 |
 | 授权 | `src/authz/`：ABAC（租户/部门/角色/密级四维）+ ReBAC（`reports_to` 上级看下级，BFS 深度 6，Redis 缓存 TTL 300s，挂了回退实时遍历）；Tool Gateway 三级鉴权（工具白名单默认拒 / 文档密级 / 参数归属）；写操作二次确认 token 绑参数指纹（sha256 前 16 位，TTL 300s，单次消费） |
 | 配额与限流 | 令牌桶速率限流（按 user，Redis 缺席时有界本地桶兜底）；两层每日配额硬限流（个人配额 + 组织共享池，UTC 日界，429 带 `Retry-After` 与分层 `X-Quota-*` / `X-Org-Quota-*` 头）；拒绝按 `scope × dimension` 记 Prometheus `mj_quota_exceeded_total` |
-| 传输与浏览器侧 | CORS 可配置（`MJ_ENV=production` 且未配 `MJ_CORS_ORIGINS` 时 fail-closed；跨源方法与请求头白名单收敛）；安全响应头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、CSP（`frame-ancestors 'none'` / `object-src 'none'` / `base-uri 'self'` / `connect-src 'self'` 等）、`Referrer-Policy: no-referrer`、`Permissions-Policy` 关闭传感器/支付、`Cross-Origin-Opener-Policy: same-origin`；`/v1/*` 响应 `Cache-Control: no-store`；HTTPS 请求（含反代 `X-Forwarded-Proto: https`）下发 HSTS |
+| 传输与浏览器侧 | CORS 可配置（`MJ_ENV=production` 且未配 `MJ_CORS_ORIGINS` 时 fail-closed；跨源方法与请求头白名单收敛）；安全响应头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、CSP（`script-src 'self'`（无 unsafe-inline）/ `style-src 'self' 'unsafe-inline'`（行内 style 属性边界）/ `frame-ancestors 'none'` / `object-src 'none'` / `base-uri 'self'` / `connect-src 'self'`）、`Referrer-Policy: no-referrer`、`Permissions-Policy` 关闭传感器/支付、`Cross-Origin-Opener-Policy: same-origin`；前端拆为 HTML 壳 + 白名单静态资源 `/app.css` `/app.js`（不拼用户路径，无路径穿越）；`/v1/*` 响应 `Cache-Control: no-store`；HTTPS 请求（含反代 `X-Forwarded-Proto: https`）下发 HSTS |
 | 输入与文件 | 上传大小上限（`MJ_MAX_UPLOAD_MB`）；文件名净化 + 产物下载路径穿越校验 + 会话归属校验；下载/产物不返回服务器绝对路径；Markdown 渲染前端转义（防 XSS） |
 | 内容安全与 PII（D8-9） | 输入/输出双向闸门：PII（手机号/身份证/银行卡/邮箱/座机）规则检测 + 校验位（GB 11643 / Luhn / 日期合法性），默认 `mask` 占位符脱敏（原文不进模型、不进 messages、不进 trace/标题；输出侧同步/流式/缓存命中/续跑全通道脱敏）；`block` 时输入 400 不落库不删历史、输出替换固定文案且不写缓存；违规词表（`MJ_CONTENT_BLOCKLIST`）与可选外部审核网关（`MJ_MODERATION_URL`，**送审前先本地脱敏**，原始 PII 不出网；故障 fail-open/fail-closed 可配）；流式输出用 `StreamMasker` 跨 chunk 脱敏防拆分泄漏；拦截审计 `content_blocked` 只记 direction/reason/hits 计数，绝不写原文或命中词；指标 `mj_content_gate_total{direction,action,kind}`；管理只读视图 `/v1/content-gate/config`、`/v1/content-gate/audit` |
 | 审计与留痕 | `audit`（业务操作：建用户/改用户/轮换 Key/任务/组织/部门/配额等）+ `audit_logs`（权限决策 allow/deny 含原因）；管理员审计需显式 `all=1`，普通用户传 `all=1` 返回 403 不静默降级 |
@@ -43,7 +43,7 @@
 ## 5. 已知边界与未覆盖（诚实披露）
 
 - **知识库检索没有 chunk 级访问控制**：`kb_search` 等 RAG 工具未携带用户身份，文档级密级过滤尚未下沉到检索侧（最大缺口，见 `docs/QA_SMALL_ISSUES.md`）。
-- **CSP 含 `'unsafe-inline'`**：前端为单文件 HTML（内联脚本/样式），暂无法收紧 script-src/style-src；当前 CSP 的硬约束在 `frame-ancestors` / `object-src` / `base-uri` / `connect-src`。
+- **CSP 的 `style-src` 仍含 `'unsafe-inline'`**：前端已拆为 HTML 壳 + `/app.css` + `/app.js`（2026-12-17），`script-src` 已收紧为 `'self'`（无内联脚本/内联事件/`javascript:`）；但 HTML 里仍有 126 处 `style="..."` 行内样式属性（进度条宽度/显隐），去掉需逐个改 class，属后续可选项。`img-src`/`font-src` 允许 `data:`（favicon 内联 SVG）。
 - **配额是「入口检查 + 完成记账」**：并发在途请求可能造成 ≤ 并发数量级的瞬时越界，不做分布式预占/令牌预留。
 - **应用 Key 以 owner 用户身份访问其工作区**：同一 owner 的多个应用共享 owner 的会话/文件/记忆数据域（应用级独立边界是凭证/scope/配额/用量/成本/审计，不是数据所有权隔离）；应用管理目前仅平台管理员（`X-Admin-Token`）可操作，未开放用户自助创建。
 - **`/docs`、`/openapi.json` 默认公开**：便于集成演示；对公网敏感部署建议在网关层限制访问。

@@ -4,10 +4,10 @@
 前端逻辑由 Edge 浏览器实测覆盖（见 docs/QA_SMALL_ISSUES.md 第十轮），
 这里锁住关键 DOM 契约，防止后续重构把入口/转义删掉。
 """
+from tests.frontend_utils import frontend_source
 from pathlib import Path
 
-_HTML = (Path(__file__).resolve().parents[1] / "src" / "web" / "index_v2.html").read_text(
-    encoding="utf-8")
+_HTML = frontend_source()
 
 
 def test_task_progress_bar_and_heartbeat_contract():

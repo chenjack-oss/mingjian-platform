@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """组织与协作页单测：后端组织/成员/用量 API 契约 + 前端页面契约。"""
+from tests.frontend_utils import frontend_source
 from pathlib import Path
 
 import pytest
@@ -101,8 +102,7 @@ def test_org_api_flow_matches_frontend_contract():
 
 
 def test_orgs_frontend_contract():
-    html = (Path(__file__).resolve().parents[1] / "src" / "web" / "index_v2.html").read_text(
-        encoding="utf-8")
+    html = frontend_source()
     assert 'data-view="orgs"' in html and 'id="view-orgs"' in html
     assert "if(v==='orgs') renderOrgs();" in html
     assert "async function renderOrgs()" in html and "async function orgCreate()" in html

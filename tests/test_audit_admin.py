@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """审计日志管理员全量视图单测：默认只看自己 / all=1 仅管理员 / action 过滤 / 前端契约。"""
+from tests.frontend_utils import frontend_source
 from pathlib import Path
 
 import pytest
@@ -79,8 +80,7 @@ def test_audit_scope_self_and_admin_all():
 
 
 def test_audit_frontend_admin_toggle_contract():
-    html = (Path(__file__).resolve().parents[1] / "src" / "web" / "index_v2.html").read_text(
-        encoding="utf-8")
+    html = frontend_source()
     assert 'id="auditAll"' in html and 'id="auditAllWrap"' in html
     assert "&all=1" in html and "d.scope === 'all'" in html
     assert "meRole === 'admin'" in html

@@ -11,6 +11,7 @@
   7. 异步任务 app_id 透传（_arun 重绑 ContextVar / 任务行落 app_id）
   8. 管理后台「应用管理」面板前端契约
 """
+from tests.frontend_utils import frontend_source
 import asyncio
 
 import pytest
@@ -396,8 +397,7 @@ def test_app_org_binding_and_async_context(monkeypatch):
 
 def test_apps_frontend_contract():
     from pathlib import Path
-    html = (Path(__file__).resolve().parents[1] / "src" / "web" / "index_v2.html").read_text(
-        encoding="utf-8")
+    html = frontend_source()
     for token in ('id="admApps"', 'id="admAppDetail"', 'id="admAppKeys"', 'id="admAppUsage"',
                   'id="admAppOwner"', 'id="admAppKeyCreate"', 'id="admAppNewKey"',
                   "async function admLoadApps()", "async function admOpenApp(",

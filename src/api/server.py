@@ -1983,8 +1983,36 @@ def _require_org_admin(org_id: str, user_id: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 前端
+# 前端（三笔债之三：单文件拆为 HTML 壳 + app.css / app.js 静态资源）
 # ---------------------------------------------------------------------------
+# 只服务白名单里的两个文件（不拼用户输入路径 → 天然无路径穿越）；引用用相对路径
+# （<link href="app.css"> / <script src="app.js">），因此挂在 / 或 nginx 的 /mj/ 前缀下都能取到。
+_WEB_ASSETS = {
+    "app.css": "text/css; charset=utf-8",
+    "app.js": "application/javascript; charset=utf-8",
+}
+
+
+def _static_asset(name: str):
+    media = _WEB_ASSETS.get(name)
+    if not media:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "资源不存在")
+    p = WEB_DIR / name
+    if not p.exists():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "资源不存在")
+    return FileResponse(p, media_type=media)
+
+
+@app.get("/app.css", include_in_schema=False)
+async def web_app_css():
+    return _static_asset("app.css")
+
+
+@app.get("/app.js", include_in_schema=False)
+async def web_app_js():
+    return _static_asset("app.js")
+
+
 @app.get("/", include_in_schema=False)
 async def index():
     # 依次回落：index_v2.html（语析布局）→ index.html（P1 旧版）

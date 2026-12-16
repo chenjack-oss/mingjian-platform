@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """异步任务历史页单测：/v1/tasks 契约 + 前端页面契约。"""
+from tests.frontend_utils import frontend_source
 from pathlib import Path
 
 import pytest
@@ -74,8 +75,7 @@ def test_tasks_list_and_detail_contract():
 
 
 def test_tasks_frontend_contract():
-    html = (Path(__file__).resolve().parents[1] / "src" / "web" / "index_v2.html").read_text(
-        encoding="utf-8")
+    html = frontend_source()
     assert 'data-view="tasks"' in html and 'id="view-tasks"' in html
     assert "if(v==='tasks') renderTasks();" in html
     assert "async function renderTasks()" in html and "async function viewTask(tid)" in html

@@ -10,6 +10,7 @@
   5. 部门预算：按部门成员（含其名下应用 Key）统计，只影响该部门成员；成本预算维度
   6. 管理后台 / 组织页前端契约
 """
+from tests.frontend_utils import frontend_source
 import datetime as dt
 
 import pytest
@@ -349,8 +350,7 @@ def test_department_budget_enforcement_and_app_member_traffic(monkeypatch):
 
 def test_budget_frontend_contract():
     from pathlib import Path
-    html = (Path(__file__).resolve().parents[1] / "src" / "web" / "index_v2.html").read_text(
-        encoding="utf-8")
+    html = frontend_source()
     for token in ('id="admBudgets"', 'id="admBudgetSummary"', 'id="admBudgetReload"',
                   "async function admLoadBudgets()", "预算与成本中心",
                   'id="admAppBudgetCny"', 'id="admAppBudgetTokens"', 'id="admAppBudgetAction"',

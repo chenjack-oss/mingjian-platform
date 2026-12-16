@@ -10,6 +10,7 @@
   6. meta.prompt_versions 留痕（executor.attach_run_summary）
   7. 前端管理后台 Prompt 面板契约
 """
+from tests.frontend_utils import frontend_source
 from pathlib import Path
 
 import pytest
@@ -298,8 +299,7 @@ def test_meta_prompt_versions_and_cache_key():
 
 
 def test_prompt_ui_contract():
-    html = (Path(__file__).resolve().parents[1] / "src" / "web" / "index_v2.html").read_text(
-        encoding="utf-8")
+    html = frontend_source()
     for token in ('id="admPrompts"', 'id="admPromptDetail"', 'id="admPromptVersions"',
                   'id="admPromptNew"', 'id="admPromptCreate"', 'id="admPromptRollback"',
                   "async function admLoadPrompts()", "async function admOpenPrompt(",

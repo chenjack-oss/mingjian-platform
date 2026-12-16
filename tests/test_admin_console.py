@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """管理后台单测：用户列表不泄露密钥哈希 / 建用户与轮换 Key 流程 / 前端管理页契约。"""
+from tests.frontend_utils import frontend_source
 from pathlib import Path
 
 import pytest
@@ -107,8 +108,7 @@ def test_admin_feedback_endpoint_and_ui_contract():
         neg = client.get("/v1/feedback?rating=-1", headers=hdr).json()
         assert neg["count"] == 1 and neg["feedback"][0]["comment"] == "<b>不对</b>"
 
-    html = (Path(__file__).resolve().parents[1] / "src" / "web" / "index_v2.html").read_text(
-        encoding="utf-8")
+    html = frontend_source()
     assert "admLoadFeedback" in html and "admFbFilter" in html and "admFbSummary" in html
     assert "/v1/feedback?limit=100" in html
     assert "esc(f.comment || '-')" in html, "反馈备注必须转义（用户输入）"
@@ -117,8 +117,7 @@ def test_admin_feedback_endpoint_and_ui_contract():
 
 
 def test_admin_console_frontend_contract():
-    html = (Path(__file__).resolve().parents[1] / "src" / "web" / "index_v2.html").read_text(
-        encoding="utf-8")
+    html = frontend_source()
     assert 'id="navAdmin"' in html and 'id="view-admin"' in html
     assert "me.user.role) || ''" in html and "meRole === 'admin'" in html
     assert "X-Admin-Token" in html and "sessionStorage" in html

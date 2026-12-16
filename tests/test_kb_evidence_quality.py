@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """知识库来源卡片证据质量单测：dense_score 透传 / 口径字段一致 / 前端高亮与相关度契约。"""
+from tests.frontend_utils import frontend_source
 from pathlib import Path
 
 import pytest
@@ -78,8 +79,7 @@ def test_kb_prefetch_to_sources_has_dense_score_and_trimmed_snippet():
 
 
 def test_frontend_sources_render_score_and_highlight_contract():
-    html = (Path(__file__).resolve().parents[1] / "src" / "web" / "index_v2.html").read_text(
-        encoding="utf-8")
+    html = frontend_source()
     assert "function queryTerms" in html and "function highlightSnippet" in html
     assert "escRe(esc(t))" in html, "高亮必须先转义再包 <mark>，防注入"
     assert "相关度 " in html and "检索分 " in html

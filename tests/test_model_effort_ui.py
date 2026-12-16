@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """模型选择与推理强度联动单测：非 DeepSeek 模型隐藏/清空 effort，不静默忽略用户设置。"""
+from tests.frontend_utils import frontend_source
 from pathlib import Path
 
 
@@ -16,8 +17,7 @@ def test_model_catalog_exposes_provider_for_effort_linkage():
 
 
 def test_frontend_effort_visibility_contract():
-    html = (Path(__file__).resolve().parents[1] / "src" / "web" / "index_v2.html").read_text(
-        encoding="utf-8")
+    html = frontend_source()
     # 两个推理控件块都带 effortctl class，供按模型显示/隐藏
     assert html.count('class="ctl effortctl"') == 2
     assert "function effortSupported(id)" in html
