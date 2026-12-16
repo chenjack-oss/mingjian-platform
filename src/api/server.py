@@ -189,6 +189,38 @@ async def on_startup() -> None:
     else:
         logger.info("[resume] 续跑模块已挂载，自动回收器关闭（MJ_REAPER_ENABLED=0）")
 
+    # 启动预热（后台，不阻塞监听）：memory embedding 权重 + direct/auto 两张图。
+    # 不预热的话，容器重启后的第一个请求要额外扛 3~6 秒（实测首问 6s、热态 1s）。
+    # 测试环境（pytest 的 TestClient）不预热：避免每个用例都去加载模型/起 MCP。
+    if os.getenv("MJ_WARMUP", "1") != "0" and not os.getenv("PYTEST_CURRENT_TEST"):
+        try:
+            app.state.warmup_task = asyncio.create_task(_warmup_runtime())
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[warmup] 启动预热任务创建失败（忽略）: {type(e).__name__}: {e}")
+
+
+async def _warmup_runtime() -> None:
+    """后台预热：内存 embedding + 默认 direct/auto 图（失败全部静默，不影响服务）。"""
+    import time as _t
+    t0 = _t.time()
+    try:
+        from src.agent import embedding
+        ok = await asyncio.to_thread(embedding.warm)
+        logger.info(f"[warmup] memory embedding 预热完成 ok={ok} ({_t.time()-t0:.1f}s)")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[warmup] embedding 预热失败（忽略）: {type(e).__name__}: {e}")
+    try:
+        from src.agent import core
+        for tier, mid in (("direct", ""), ("auto", ""),
+                          ("auto", core.FAST_MODEL_SENTINEL)):
+            try:
+                await core.get_graph(tier, model_id=mid)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[warmup] {tier}/{mid or 'default'} 图预热失败（忽略）: {type(e).__name__}: {e}")
+        logger.info(f"[warmup] 图预热完成 ({_t.time()-t0:.1f}s)")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[warmup] 图预热失败（忽略）: {type(e).__name__}: {e}")
+
 
 # ---------------------------------------------------------------------------
 # 元信息

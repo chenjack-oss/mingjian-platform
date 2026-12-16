@@ -170,6 +170,37 @@ def _norm_model_id(model_id: Any) -> str:
     return "" if mid == "auto" else mid
 
 
+# 快路径哨兵：用户没选模型、auto 档且复杂度=simple 时用它选快模型。
+# 不写进 model_catalog（不作为用户可选项暴露），只在内部装配用。
+FAST_MODEL_SENTINEL = "__fast__"
+
+
+def resolve_effective_model(tier: str, model_id: str, query: str,
+                            provider: Any = None) -> str:
+    """决定本次请求实际用哪个模型 id（空串=默认主模型）。
+
+    auto 简单问题快路径：未显式选模型 + 无备用 provider + 复杂度规则判 simple
+    → 走快模型（FAST_MODEL_SENTINEL）。复杂问题/显式选模型保持原样。
+    复杂度判断是纯规则零成本（见 routing/complexity.py），不改工具集：
+    auto 仍保留全部工具，只是换更快的模型来驱动。
+    """
+    mid = _norm_model_id(model_id)
+    if mid or provider is not None:
+        return mid
+    if tier != "auto" or not (query or "").strip():
+        return mid
+    try:
+        from src.routing import complexity
+        if complexity.judge(query).level != "simple":
+            return mid
+    except Exception:  # noqa: BLE001 判定失败退回默认模型
+        return mid
+    # 没配快模型就不切换（否则哨兵解析回默认模型，白白多一张缓存图）
+    if not settings.llm_model_fast:
+        return mid
+    return FAST_MODEL_SENTINEL
+
+
 def build_model(tier: str = "auto", effort: str = "", provider: Any = None,
                 model_id: str = ""):
     """构造 OpenAI 兼容模型对象（按「档位 + 推理强度 + 供应商」缓存）。
@@ -205,6 +236,11 @@ def build_model(tier: str = "auto", effort: str = "", provider: Any = None,
         model_name = provider.model_for(tier)
         base_url = provider.base_url
         api_key = provider.api_key
+    elif model_id == FAST_MODEL_SENTINEL:
+        # auto 简单问题快路径：未显式选模型时用配置的快模型（省延迟 + 省 token）
+        model_name = settings.llm_model_fast or settings.llm_model
+        base_url = settings.llm_base_url
+        api_key = settings.llm_api_key
     elif model_id:
         # 用户在 UI 选的模型（model_catalog）：按供应商解析端点+密钥
         from src.llm import model_catalog
@@ -760,6 +796,8 @@ async def run_agent(query: str, history: List[Dict[str, str]], tier: str,
     from src import context as _ctx
     _effort = _ctx.get_effort() or ""
     _model = _ctx.get_model() or ""
+    # auto 简单问题快路径（默认模型太慢时省延迟；显式选模型/复杂问题/备用链路不受影响）
+    _model = resolve_effective_model(tier, _model, query, provider)
 
     # 能力边界前置门控：越权写操作 / 外部事务（订票、发邮件、打印）在**进图之前**拒掉。
     # 为什么不在出口改：流式已经把错误内容吐给用户了，且模型已经烧掉一轮工具调用。
