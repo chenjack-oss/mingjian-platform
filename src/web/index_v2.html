@@ -449,6 +449,7 @@
         <span class="badge" id="srcBadge" style="display:none"></span>
         <div class="filebar" id="fileBar"></div>
         <span class="sp"></span>
+        <button class="admbtn" id="exportBtn" type="button" title="导出当前会话为 Markdown 文件">导出</button>
       </div>
       <div class="log" id="log" style="display:none"></div>
 
@@ -1599,6 +1600,56 @@ function statusText(st, sec){
   }
 }
 
+/* 会话导出为 Markdown：包含提问/回答正文、助手档位、参考来源（含相关度）与生成文件名 */
+function buildSessionMarkdown(data, fallbackTitle){
+  const sess = (data && data.session) || {};
+  const msgs = (data && data.messages) || [];
+  const title = sess.title || fallbackTitle || '明辨会话';
+  const out = [];
+  out.push('# ' + title, '');
+  out.push('> 导出自明辨平台 · ' + new Date().toLocaleString('zh-CN')
+           + ' · 共 ' + msgs.length + ' 条消息', '');
+  msgs.forEach(m=>{
+    const role = m.role === 'user' ? '我' : (m.role === 'assistant' ? '明辨' : '系统');
+    const meta = m.meta || {};
+    let head = '## ' + role;
+    if(m.role === 'assistant' && m.tier) head += '（' + tierLabel(m.tier) + '）';
+    out.push(head, '');
+    out.push((m.content || '').trim(), '');
+    if(m.role === 'assistant'){
+      const srcs = meta.sources || (meta.evidence && meta.evidence.sources) || [];
+      if(srcs.length){
+        out.push('**参考来源（' + srcs.length + '）**', '');
+        srcs.forEach((s, i)=>{
+          let line = (i + 1) + '. ' + (s.title || s.source || '未命名来源');
+          if(s.source && s.title && s.title !== s.source) line += '（' + s.source + '）';
+          if(s.dense_score != null && !isNaN(Number(s.dense_score)))
+            line += ' · 相关度 ' + Number(s.dense_score).toFixed(2);
+          out.push(line);
+        });
+        out.push('');
+      }
+      const arts = meta.artifacts || [];
+      if(arts.length){
+        const names = arts.map(a=>a && (a.name || a.filename)).filter(Boolean);
+        if(names.length) out.push('**生成文件**：' + names.join('、'), '');
+      }
+    }
+  });
+  return out.join('\n');
+}
+async function exportSession(){
+  if(!sid){ paint('system', '当前没有可导出的会话', '', null); return; }
+  const r = await api('/v1/sessions/' + sid);
+  if(!r.ok){ paint('system', '导出失败：HTTP ' + r.status, '', null); return; }
+  const d = await r.json();
+  const title = ($('title') && $('title').textContent) || (d.session && d.session.title) || '明辨会话';
+  const md = buildSessionMarkdown(d, title);
+  const safe = String(title).replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40) || 'session';
+  const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  downloadText('明辨_' + safe + '_' + stamp + '.md', md);
+}
+
 /* 服务端时间可能是 naive UTC（无时区标记），浏览器会误当本地时间导致心跳差 8 小时 */
 function parseServerTime(s){
   if(!s) return null;
@@ -2251,6 +2302,7 @@ function toggleAdv(){
 $('advBtn').onclick = toggleAdv;
 $('advBtn2').onclick = toggleAdv;
 // 管理后台事件（仅管理员导航可见；接口仍由服务端 X-Admin-Token 强校验）
+if($('exportBtn')) $('exportBtn').onclick = exportSession;
 if($('admLoad')) $('admLoad').onclick = ()=>{
   sessionStorage.setItem(ADM_TOK, ($('admToken').value || '').trim());
   admLoadUsers();

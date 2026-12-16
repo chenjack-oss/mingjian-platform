@@ -4,6 +4,11 @@
 
 ## 已修复
 
+### 2026-12-16 · 第十七轮：会话导出为 Markdown（已修）
+- 对话页头 `#chatTop` 新增「导出」按钮（`#exportBtn`）：`buildSessionMarkdown(data, title)` 组装标题、导出时间、消息数、每轮 `## 我` / `## 明辨（档位）` 正文、助手参考来源（含 `dense_score` 相关度）、生成文件名清单；`exportSession()` 调 `/v1/sessions/{sid}` 后 Blob 下载 `明辨_<净化标题>_<YYYYMMDD>.md`。
+- 测试：新增 `tests/test_session_export_ui.py` 2 条，全量 **316 passed** + 8 脚本自检。
+- 实测（本地 uvicorn + Edge headless）：打开历史电池问答会话点击导出，下载 `明辨_知识库里电池充电有哪些注意事项？_20261216.md`（1289B，含 `# 标题`、导出说明、`## 我`、`## 明辨`、`**参考来源（`）；合成数据校验 `# 测试/会话 A`、`相关度 0.71`、`**生成文件**：report.md`、档位均正确；无 console error。
+
 ### 2026-12-16 · 第十六轮：管理后台补用户反馈列表（已修）
 - 管理后台新增「用户反馈」面板：调用 `/v1/feedback?limit=100`（需管理员令牌），展示时间/评价（👍 有用 / 👎 没用）/消息 ID/会话/标签/备注，全部用户输入 `esc` 转义；支持按 `rating=1/-1` 筛选、手动重新加载；保存令牌后与用户列表一起加载，清除令牌同步清空并清空计数。
 - 测试：`tests/test_admin_console.py` 增补 1 条（反馈端点 ACL、rating 过滤、非法 rating 400、前端契约），全量 **314 passed** + 8 脚本自检。
