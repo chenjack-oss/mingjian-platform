@@ -577,7 +577,13 @@
     <section class="view" id="view-audit">
       <div class="page">
         <h2>审计日志</h2>
-        <div class="sub">关键操作留痕（建用户 / 取消任务 / 续跑 / 删记忆）—— 合规底线</div>
+        <div class="sub">关键操作留痕（建用户 / 取消任务 / 续跑 / 删记忆 / 组织成员变更）—— 合规底线</div>
+        <div class="admform" style="margin-bottom:12px">
+          <label id="auditAllWrap" class="admmuted" style="display:none;align-items:center;gap:6px;cursor:pointer">
+            <input type="checkbox" id="auditAll"> 查看全部用户（管理员）
+          </label>
+          <span id="auditScope" class="admmuted"></span>
+        </div>
         <div id="auditList"></div>
       </div>
     </section>
@@ -2058,24 +2064,39 @@ async function renderKbStatus(){
 const AUDIT_LABEL = {
   user_create:'创建用户', task_cancel:'取消任务', task_resume:'续跑任务',
   memory_delete:'删除记忆',
+  org_create:'创建组织', org_delete:'删除组织',
+  org_add_member:'添加组织成员', org_update_member:'修改成员角色',
+  org_remove_member:'移除组织成员',
 };
 async function renderAudit(){
   const box = $('auditList'); if(!box) return;
-  const r = await api('/v1/audit?limit=100');
-  if(!r.ok){ box.innerHTML='<div class="panel"><p>审计日志加载失败（HTTP '+r.status+'）</p></div>'; return; }
+  const wrap = $('auditAllWrap'), cb = $('auditAll');
+  const isAdmin = meRole === 'admin';
+  if(wrap) wrap.style.display = isAdmin ? 'inline-flex' : 'none';
+  if(cb && !isAdmin) cb.checked = false;
+  const wantAll = !!(cb && cb.checked && isAdmin);
+  const r = await api('/v1/audit?limit=100' + (wantAll ? '&all=1' : ''));
+  if(!r.ok){
+    let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
+    box.innerHTML = '<div class="panel"><p>审计日志加载失败：'+esc(msg)+'</p></div>';
+    return;
+  }
   const d = await r.json();
   const rows = d.audit||[];
+  if($('auditScope')) $('auditScope').textContent = (d.scope === 'all' ? '当前：全部用户' : '当前：仅我的操作')
+    + '（' + rows.length + ' 条）';
   if(!rows.length){
     box.innerHTML = '<div class="panel"><h3>暂无审计记录</h3>'
-      +'<p>关键操作（建用户/取消任务/续跑/删记忆）会在这里留痕。</p></div>';
+      +'<p>关键操作（建用户/取消任务/续跑/删记忆/组织成员变更）会在这里留痕。</p></div>';
     return;
   }
   box.innerHTML = rows.map(a=>{
     const t = a.created_at ? new Date(a.created_at).toLocaleString('zh-CN') : '';
-    return '<div class="panel"><h3>'+(AUDIT_LABEL[a.action]||a.action||'操作')+'</h3>'
-      +'<p>'+(a.target?'目标 '+esc(String(a.target))+'':'')
+    return '<div class="panel"><h3>'+esc(AUDIT_LABEL[a.action]||a.action||'操作')+'</h3>'
+      +'<p>'+(wantAll && a.user_id ? '用户 '+esc(String(a.user_id))+' · ' : '')
+      + (a.target?'目标 '+esc(String(a.target)):'')
       + (a.detail?' · '+esc(String(a.detail)):'')
-      + (t?' · '+t:'')+'</p></div>';
+      + (t?' · '+esc(t):'')+'</p></div>';
   }).join('');
 }
 
@@ -2532,6 +2553,7 @@ $('advBtn').onclick = toggleAdv;
 $('advBtn2').onclick = toggleAdv;
 // 管理后台事件（仅管理员导航可见；接口仍由服务端 X-Admin-Token 强校验）
 if($('exportBtn')) $('exportBtn').onclick = exportSession;
+if($('auditAll')) $('auditAll').onchange = ()=>{ if(curView === 'audit') renderAudit(); };
 // 组织与协作
 if($('orgCreate')) $('orgCreate').onclick = orgCreate;
 if($('orgAddMember')) $('orgAddMember').onclick = orgAddMember;

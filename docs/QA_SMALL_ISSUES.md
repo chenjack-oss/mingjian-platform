@@ -4,6 +4,12 @@
 
 ## 已修复
 
+### 2026-12-16 · 第十九轮：审计日志管理员全量视图（已修）
+- **接口与文档不一致**：`/v1/audit` docstring 写「管理员可传 all=1 查全部」，实际处理函数没有 `all` 参数、永远只查当前用户。→ 新增 `all: int = 0`：管理员 `all=1` 返回全部用户（`scope=all`），非管理员传 `all=1` 返回 403（不静默降级），默认仍 `scope=self` 只看自己。
+- **前端**：审计页新增管理员可见「查看全部用户」开关（`auditAllWrap`/`auditAll`，按 `meRole === 'admin'` 显示）；显示当前范围「仅我的操作/全部用户（N 条）」；全量模式卡片带「用户 u_xxx ·」；补齐 `org_create/org_delete/org_add_member/org_update_member/org_remove_member` 中文标签；详情与时间均 `esc`。
+- 测试：新增 `tests/test_audit_admin.py` 2 条（self/all/403/action 过滤/未认证 + 前端契约），全量 **320 passed** + 8 脚本自检。
+- 实测（本地 uvicorn + Edge headless + 临时 admin 用户/审计种子，测后清理临时用户与种子行）：管理员默认「当前：仅我的操作（1 条）」，勾选后「当前：全部用户（4 条）」且含「用户 u_…」与「创建组织」；员工端复选框 `display:none`、默认「仅我的操作（2 条）」；两端均无 console error。
+
 ### 2026-12-16 · 第十八轮：组织与协作页（多租户 P-6 前端落地）（已修）
 - 后端 `/v1/orgs` 全套 API 已存在但前端零入口。新增「组织与协作」导航/视图：组织列表（名称/ID/我的角色/创建时间）、创建组织、owner 删除组织（含清理提示）；组织详情成员表（owner 不可改/移除提示，其他成员可切换 member/admin、可移除）；添加成员；近 30 天 Token 用量（成员数/输入输出 token/估算成本/按模型明细）。全部字段 `esc` 转义。
 - 测试：新增 `tests/test_orgs_ui.py` 2 条（组织创建/列表/权限/成员角色/owner 保护/用量/删除 + 前端契约），全量 **318 passed** + 8 脚本自检。

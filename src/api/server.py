@@ -1140,11 +1140,20 @@ async def memories_delete(memory_id: str, user: Dict = Depends(auth.current_user
 # 审计日志（P-4）
 # ---------------------------------------------------------------------------
 @app.get("/v1/audit")
-async def audit_log(limit: int = 200, action: Optional[str] = None,
+async def audit_log(limit: int = 200, action: Optional[str] = None, all: int = 0,
                     user: Dict = Depends(auth.current_user)):
-    """查询当前用户的审计日志。管理员可传 all=1 查全部（P-4 多级租户后开放 org 级）。"""
+    """查询审计日志。默认只返回当前用户的记录；管理员传 all=1 可查全部用户。
+
+    普通用户显式传 all=1 返回 403（而不是静默降成只看自己 —— 那会让调用方
+    误以为看到了全部日志）。
+    """
+    if all:
+        if (user.get("role") or "") != "admin":
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "仅管理员可查看全部审计日志")
+        rows = repo.list_audit(user_id=None, limit=limit, action=action)
+        return {"count": len(rows), "audit": rows, "scope": "all"}
     rows = repo.list_audit(user_id=user["id"], limit=limit, action=action)
-    return {"count": len(rows), "audit": rows}
+    return {"count": len(rows), "audit": rows, "scope": "self"}
 
 
 # ---------------------------------------------------------------------------
