@@ -406,7 +406,7 @@
               <span class="ctl-label">档位</span>
               <div class="seg" id="tierSeg" role="group" aria-label="档位"></div>
             </div>
-            <div class="ctl">
+            <div class="ctl effortctl">
               <span class="ctl-label">推理</span>
               <div class="seg" id="effortSeg" role="group" aria-label="推理强度"></div>
             </div>
@@ -459,7 +459,7 @@
               <span class="ctl-label">档位</span>
               <div class="seg" id="tierSeg2" role="group" aria-label="档位"></div>
             </div>
-            <div class="ctl">
+            <div class="ctl effortctl">
               <span class="ctl-label">推理</span>
               <div class="seg" id="effortSeg2" role="group" aria-label="推理强度"></div>
             </div>
@@ -680,7 +680,23 @@ function paintSeg(id, opts, cur, onPick){
     el.appendChild(b);
   });
 }
+/* 推理强度（effort）是 DeepSeek 私有参数，只对 DeepSeek 端点生效；
+   选了百炼等非 DeepSeek 模型时隐藏「推理」控件并清空 curEffort，
+   避免用户以为设置了强度其实被后端静默忽略。 */
+function effortSupported(id){
+  if(!id || id === 'auto') return true;      // 系统默认主链路是 DeepSeek
+  const m = (MODELS || []).find(x => x.id === id);
+  if(!m) return true;
+  return (m.provider || '') === 'deepseek';
+}
+function refreshEffortUI(){
+  const ok = effortSupported(curModel);
+  if(!ok) curEffort = '';
+  document.querySelectorAll('.effortctl').forEach(el => { el.style.display = ok ? '' : 'none'; });
+  return ok;
+}
 function paintControls(){
+  refreshEffortUI();
   ['tierSeg','tierSeg2'].forEach(id =>
     paintSeg(id, TIER_OPTS, curTier, v=>{ curTier = v; paintControls(); }));
   ['effortSeg','effortSeg2'].forEach(id =>
@@ -716,7 +732,8 @@ function paintModel(){
           + m.tags.map(t=>'<i>'+esc(t)+'</i>').join('') + '</span>' : '')
       + '</span>';
     const desc = '<span class="mdesc">' + esc(m.description)
-      + (m.ready ? '' : ' · 未配置 Key') + '</span>';
+      + (m.ready ? '' : ' · 未配置 Key')
+      + ((m.provider || '') === 'deepseek' ? '' : ' · 不支持推理强度') + '</span>';
     b.innerHTML = top + desc;
     if(!m.ready){
       // 未配 Key 的供应商选了也调不通，直接禁用并写明原因
@@ -726,7 +743,9 @@ function paintModel(){
     b.onclick = ()=>{
       curModel = m.id;
       localStorage.setItem(MK, curModel);
+      if(!effortSupported(curModel)) curEffort = '';
       paintModel();
+      paintControls();
       togglePop(false);
     };
     pop.appendChild(b);
@@ -1498,7 +1517,7 @@ async function send(text, replay){
   try{
     const s = await ensureSession();
     if(!s){ paint('assistant','会话创建失败，请重试','',null); return; }
-    const effort = curEffort;
+    const effort = effortSupported(curModel) ? curEffort : '';
     const body = {content:v};
     if(replay){
       if(replay.edit) body.edit_of = Number(replay.mid);

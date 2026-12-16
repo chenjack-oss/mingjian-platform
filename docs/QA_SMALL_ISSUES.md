@@ -4,6 +4,12 @@
 
 ## 已修复
 
+### 2026-12-16 · 第十三轮：模型选择与推理强度联动（已修）
+- **问题核实**：清单原记「非 DeepSeek 模型隐藏推理强度已做」与源码不符——前端两处推理控件对所有模型都显示，选 Qwen/GLM 等百炼模型后 `effort` 仍会带上但被后端按端点静默忽略（`build_model` 只对 base_url 含 deepseek 发 `extra_body.effort`），用户以为生效实际没生效。
+- **修复**：`effortSupported(id)` 按 `/v1/models` 的 `provider === 'deepseek'` 判定（`auto`/默认主链路视为支持；百炼里的 `deepseek-v4.1-flash-1214` 也正确判为不支持）；`refreshEffortUI()` 不支持时隐藏两处 `.effortctl` 并清空 `curEffort`；模型浮层给非 DeepSeek 模型加「不支持推理强度」说明；选模型后重绘控件，发送时兜底不传无效 effort。
+- 测试：新增 `tests/test_model_effort_ui.py` 2 条，全量 **300 passed** + 8 脚本自检。
+- 实测（本地 uvicorn + Edge headless）：初始 DeepSeek V4 Pro 两处 `.effortctl` 均 `flex`；设 `curEffort='max'` 切 Qwen Flash → `display:none`、`curEffort=''`、`effortSupported=false`、浮层出现「不支持推理强度」；切回 DeepSeek V4 Pro → `flex`、3 个强度按钮正常；无 console error。
+
 ### 2026-12-16 · 第十二轮：管理后台（用户/Key/角色 + 模型配置 + 知识库状态）（已修）
 - **管理后台前端**：新增 `#view-admin` 与仅 `role=admin` 可见的「管理后台」导航项：
   - 管理员令牌只存 `sessionStorage`（关闭标签页即清，不进 localStorage）；
@@ -135,7 +141,7 @@
 - [x] P1 **知识库证据质量**：已修（第十一轮，统一「相关度」口径优先 dense_score + 检索分兜底标签 + 提问关键词 `<mark>` 高亮）。
 - [x] P1 **多轮上下文中的证据继承**：已修（第七轮，追问合并检索 + 沿用上一轮 sources，`evidence.inherited`/`kb_inherited`）。
 - [x] P2 **调研任务进度与结果交付**：已修（第十轮，进度条 + 心跳标签 + 失败原因转义展示 + 报告 md 一键下载）。
-- [ ] P2 **模型选择与档位联动**：非 DeepSeek 模型隐藏推理强度已做，但模型切换后默认 effort 是否应回落（low）未校验。
+- [x] P2 **模型选择与档位联动**：已修（第十三轮，非 DeepSeek 模型隐藏推理控件并清空 effort + 浮层说明 + 发送兜底；核实此前清单所称「已做」实为未做）。
 - [ ] P2 **.env.example / 部署文档补 LOCAL_INDEX_DIR 与百炼变量说明**：已补 `.env.example`，`docs/` 部署文档需同步。
 - [x] P1 **预检索阈值与多语言/短追问**：短追问已支持合并上一轮问题检索 + 继承上一轮证据（第七轮）；阈值 0.60 回归已覆盖电池/无关问题/追问场景，更多问句可继续补。
 - [ ] P2 **预检索命中但仍调 kb-analyst 的浪费**：实测已按引导语不调，但需监控 `tools_used` 里是否出现 kb_prefetch + task 同时存在的浪费（可作为后续指标）。
