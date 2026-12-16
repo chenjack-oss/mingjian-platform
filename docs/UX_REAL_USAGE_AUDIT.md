@@ -173,6 +173,7 @@
 - ✅ 第十四轮：延迟专项——修复取消即挂死 120s 的 MCP 会话污染（shield+重连）、预检索 6s 超时、查询清洗提召回、看板延迟口径与调研分离。
 - ✅ 第十五轮：启动后台预热（embedding+图）+ auto 简单快路径（deepseek-flash）+ 预检索 raw_call 直连，热态 KB 问答 2.9s、direct 1.4s。
 - ✅ 第十六轮：多租户配额 P7——个人每日配额 + 组织共享池两层硬限流（X-Org-Id 租户上下文校验成员、usage 写入时归属租户、429 分区头、组织配额卡片可编辑、管理后台个人配额覆盖、异步任务 org 透传）；新增 7 条单测，全量 351 passed + 1 skipped（352 项）。
+- ✅ 第二十一轮：告警与 SLO（D7）——4 类 6 条 Prometheus 告警规则（预算 80/100、配额拒绝、5xx、LLM 错误率、对话 P95）、Alertmanager 分组/抑制、修复 `mj_llm_calls_total` 从未打点的幽灵指标、README 新增 4 条 SLO + 6 份 runbook（锚点 `runbook-*`）+ promtool/amtool 校验命令；新增 2 条契约测试，全量 375 项。
 - ✅ 第二十轮：成本中心（D5-6）——部门/应用月度预算（token 或成本 ¥，UTC 自然月）、≥80% 告警（meta.budget + `mj_budget_used_ratio` + 节流日志）、≥100% 动作（alert / downgrade 强制 direct 廉价 + 跳过缓存 / block 429）、管理后台「预算与成本中心」面板、应用预算输入、组织页部门预算编辑；新增 5 条单测，全量 373 项。
 - ✅ 第十九轮：接入方应用（D3-4）——`apps` + `app_keys`（`mj_app_` 前缀独立 Key、多把/轮换宽限期/吊销/最后使用时间）、scope 最小权限（chat/files/usage/memory，管理接口默认拒）、第三层应用配额（与个人配额分账）、绑定组织自动租户上下文、异步任务 app_id 透传、`/v1/apps` 管理接口与审计、管理后台「应用管理（接入方）」面板（Keys/用量/成本）；新增 6 条单测，全量 368 项。
 - ✅ 第十八轮：Prompt 资产化 + 版本 + 灰度 + 回滚（D1-2）——7 个 prompt 资产入库 `prompt_versions`（内置默认逐字节保留）、draft/canary/production/archived 状态机、按 user 确定性分桶灰度、取消灰度/回退历史版本、语义缓存键含 prompt 签名、`meta.prompt_versions` 留痕、`/v1/prompts` 管理接口与审计、管理后台「Prompt 资产与发布」面板；新增 6 条单测，全量 362 项。

@@ -271,6 +271,7 @@
 | 12-16 | 运营看板（数据总览升级为真实运营视图） | 新增 `src/capabilities/ops_stats.py` + `GET /v1/stats/overview?days=7&scope=self\|all`：聚合 `messages.meta`/`usage`/`feedback` 客观记录——请求数、活跃用户、成功率、降级率与降级原因分布、平均/P50/P95 耗时（最近秩）、来源覆盖率、缓存命中、token 入出、反馈好评率、按天趋势（北京时间日桶）、档位表现、高频工具、模型分布；`scope=all` 仅 role=admin 可看（非管理员 403 不静默降级），非法 scope 400。前端「运营看板」页：天数 7/14/30 切换 + 管理员全平台/仅我切换 + 8 张 KPI 卡 + 每日请求趋势柱状图（橙色标降级）+ 降级原因/档位表/高频工具 + 保留成本/累计用量/配额。新增 `tests/test_ops_stats.py` 3 条，全量 **345 passed** |
 | 12-16 | 延迟优化：MCP 取消保护 + 预检索超时/查询清洗 + 延迟口径分离 | 定位 P95 过高的三层根因：①**MCP stdio 会话被取消污染**——客户端断开/用户点停止会取消 `wait_for(wrap_future)` → 取消到 runner loop 里 in-flight 的 `call_tool`，实测一次取消后请求/响应流错位，后续所有 kb 调用挂到 120s 超时（`prefetch_ms=120027`），需重启进程才恢复；修复：`asyncio.shield` 保护底层调用（调用方立即拿到取消，底层自然跑完、锁正常释放），并在单次 timeout/transport 错误后 `_recover()` 重建 MCP 连接。②**预检索无短超时**：原来走 MCP 默认 120s 超时 → 新增 `MJ_KB_PREFETCH_TIMEOUT=6s`，MCP 卡住最多拖 6s。③**查询包装词拉低向量分**：`每日回归：知识库里万用表…简答。` 的 dense 分被拉到阈值下 → 预检索落空 → 改派 kb-analyst（实测 31s）；新增 `clean_query()` 去除「每日回归：/知识库里/简答。」等包装，未命中时用清洗后查询重试一次。④**看板延迟口径**：P50/P95 只统计成功且非深度调研的回复（中断/失败不算「慢」；调研异步单列 `research` 块与卡片），并展示样本数。实测：rag 带前缀问句 31.4s → **3.2s**（预检索命中、0 工具）；rag 干净问句 **4.3s**；auto 1+1 → **1.0~2.4s**；客户端中途断开后再问 **3.5s 正常**（旧行为 120s 挂死）。新增 `tests/test_mcp_cancel.py` 2 条 + 预检索/看板测试扩展，全量 **345 passed** |
 | 12-16 | 延迟优化二期：启动预热 + auto 简单快路径 + 预检索直连 | ①**启动后台预热**：`embedding.warm()` 预加载 BGE-M3 并真编码一句，+ 预构 `direct` / `auto` / `auto(__fast__)` 三张图（`server.on_startup` 后台 task，不阻塞监听；`MJ_WARMUP=0` 或 pytest 下跳过），把容器重启后首问 3~6s 冷启动成本前移。②**auto 简单问题快路径**（P3 backlog）：`resolve_effective_model()` 纯规则判 simple（`complexity.judge`）且用户未显式选模型时自动用快模型 `deepseek-flash`，复杂问题/显式选模型/备用链路不动；`_model_label(tier, model, query)` 同步按有效模型记账，缓存键/usage/meta.model 全部一致。③**预检索直连**：`kb_prefetch._lookup` 改走 `mcp_client.raw_call('kb_lookup', server='rag')`，不再每次 list_tools + 重建 StructuredTool（省 100~400ms/次）；无 rag server 自动回落旧路径。实测：本地预热后首问 direct 1+1 3.8s→**1.4s**；auto 1+1 2.3s（快模型）、auto 电池 KB **2.9s/5 来源**（快模型+预检索 107ms）、复杂分析仍走 v4-pro；prefetch 热态 ~100ms。新增 `tests/test_latency_fastpath.py` 5 条，全量 **345 passed** |
+| 12-16 | 告警规则 + Alertmanager + Runbook + SLO（D7，交付面第二刀：从「能跑」到「能承诺」） | 此前 `deploy/observability` 只有 prometheus.yml + 1 个 dashboard、**0 条 alert rules**（文档自己写着「没有告警，下一步再做」）；且深挖发现 `mj_llm_calls_total` 指标定义已久却**从未打点**（模型面板/任何基于它的告警恒为 0 的幽灵指标）。①**告警规则** `deploy/observability/alerts.yml`：4 类 6 条 —— 预算类 `BudgetWarn80`（[80%,100%) 10m warning）/`BudgetExceeded100`（≥100% 5m critical）；配额类 `QuotaDeniedSpike`（10m 配额拒绝 >5 且持续 5m，按 scope=user\|org\|app）；可用性类 `Http5xxRateHigh`（5xx >2% 5m 且流量 >3 req/min，critical）/`LlmCallErrorRateHigh`（LLM 调用错误率 >10% 5m 且流量条件）；延迟类 `ChatLatencyP95High`（非流式消息接口 P95 >30s 10m 且流量条件）。比率/分位类都带最小流量条件防 0/0 与单请求误报。②**幽灵指标修复**：`src/observe/metrics.py` 新增 `record_llm_call`；`src/llm/resilience.py` 的 `ResilientAsyncClient/ResilientClient` 接收 `model_name` 并在 `send` 最终结果记 `mj_llm_calls_total{model,status=ok\|error}`（重试耗尽/熔断短路记 error），`build_http_clients` 透传。③**Alertmanager**：新增 `deploy/observability/alertmanager.yml`（route/分组/重复间隔、critical 1h 加班、`BudgetExceeded100` 抑制同主体 `BudgetWarn80`、默认 receiver 不接外部通道并附飞书/钉钉 webhook 接入注释）；`prometheus.yml` 加 `rule_files` + `alerting` 指向 `alertmanager:9093`；`docker-compose.observability.yml` 挂载 alerts.yml + 新增 `mj-alertmanager`（v0.27.0，9093，alertdata 卷）。④**SLO + Runbook**：README 新增「告警、Runbook 与 SLO（D7）」—— 4 条 SLO（API 可用性 ≥99.5%/月、对话 P95 ≤30s、模型调用可靠性 ≥99%、成本预算 0 击穿）各配 SLI 口径/数据源/告警；4 类告警表 + 6 份逐条 Runbook（看什么/常见根因/处置/恢复判据，锚点 `#runbook-*`）+ 启用与 promtool/amtool 校验命令 + 诚实边界。⑤新增 `tests/test_alerts.py` 2 条（规则契约：YAML 结构/severity/runbook 锚点/规则引用的指标必须在 metrics 注册表存在/prometheus.yml+compose+alertmanager 接线/README SLO 与 runbook 锚点；LLM 指标打点：MockTransport 成功记 ok、503 记 error）。全量 **375 项**（本地 374 passed + 1 skipped） |
 | 12-16 | 成本中心：部门/应用月度预算 + 80%/100% 告警 + 超预算动作（D5-6，交付面第一刀） | 配额只有 messages/searches 每日计数，没有 token/成本维度的部门/应用月度预算与超预算动作 —— 答不了「研发部这个月光 API 花了多少、超了谁负责」。①**数据**：`apps` / `departments` 加 `budget_cny`（¥）/`budget_tokens`/`budget_action`（alert/downgrade/block，默认 alert 安全默认）；迁移自动补列；repo 新增 `dept_month_tokens`（部门当前成员全部 token，含名下应用 Key）/`app_month_tokens`/`list_all_departments`/`get_department_by_id`。②**判定模块** `src/governance/budget.py`：UTC 自然月窗口、`build_state` 纯函数（用量/比例/level ok|warn|over/effect/剩余/阈值）、成本按 `MJ_LLM_PRICE_*` 估算；`evaluate_request` 仅对**配置了预算**的主体查库（未配预算零额外开销）；多主体取最严动作。③**阈值与动作**：≥80% warn 只告警（节流日志 + Gauge `mj_budget_used_ratio{subject,id,dimension}` + 回答 `meta.budget`）；≥100% over 按 `budget_action`：alert 仅告警 / **downgrade 强制 direct 档 + 清空模型/effort（廉价快模型零工具）+ 跳过语义缓存读写 + meta.budget** / **block 429**（`Retry-After` 到次月 1 日、`X-Budget-Status: exceeded`、`X-Budget-Scope: app|department`，不落用户消息不调模型）；`mj_budget_action_total{subject,action}` 计数。④**接线**：send_message / stream（SSE `_gen` 内绑定决策上下文）/ create_task 三个入口统一 `_apply_budget`；service/stream 把 `meta.budget` 写入答案 meta（缓存命中路径也标注），downgrade 跳过缓存读写防污染。⑤**配置与运营面**：应用预算走 `/v1/apps` create/PATCH（校验/显式 null 清除）；部门预算走 `PATCH /v1/orgs/{org_id}/departments/{dept_id}`（owner/admin，审计 dept_update）；`GET /v1/budgets`（管理员总览）/`GET /v1/orgs/{org_id}/budgets`（owner/admin）；应用 detail/usage 返回 `budget` 快照；管理后台新增「预算与成本中心」面板、应用详情预算输入（成本/token/动作）、组织页部门行「月预算」列与预算编辑。⑥新增 `tests/test_budget.py` 5 条（纯函数阈值/配置校验与权限/应用 warn→downgrade→block 与成本维度/部门预算与成员应用流量/UI 契约），全量 **373 项**（本地 372 passed + 1 skipped） |
 | 12-16 | 接入方应用 apps + 应用 Key / scope / 配额（D3-4，接入面第二刀） | 中台接入单位是应用而非人：没有 apps 时答不了「财务系统用的哪把 Key、这个月调了多少、花了多少」。①**数据模型**：`apps`（a_xxx：name/description/owner_id/可选 org_id/scopes/status/应用级配额）+ `app_keys`（ak_xxx：label/key_hash/key_prefix/status/expires_at/prev_key_hash 宽限期轮换/last_used_at）；`usage.app_id`、`tasks.app_id`（写入时归属；迁移自动补列）；`keys.new_app_key()` 生成 `mj_app_` 前缀独立凭证。②**认证与 scope**：`auth.current_user` 按前缀分流应用 Key → 查 active 且未过期/宽限期内的 key + active 应用 + active owner → 以 owner 身份访问工作区并注入 `_app`；新增 `src/identity/app_scope.py`（`chat/files/usage/memory` 目录 + 路径→scope 判定：缺 scope 403、**管理类接口对应用凭证默认拒 403**、仅 `/v1/me` 等元信息豁免；`/v1/me` 返回应用身份与 scopes）；`_public_user` 剥离 `_` 开头内部键防泄漏。③**三层配额**：新增应用配额（默认 500 消息/100 检索/日 `MJ_APP_QUOTA_*`，可按应用覆盖）→ `quota_state` 加 app 块；应用 Key 请求只看应用层（+ 绑定组织的共享池），不再受 owner 个人配额限制；`usage_today` 过滤 `app_id IS NULL` 让人/应用两本账互不污染；429 新增 `X-App-Quota-*` 头、`X-Quota-Scope` 可含 `app`、指标 `mj_quota_exceeded_total{scope="app"}`。④**租户联动**：App 绑定 `org_id` 且未显式传 `X-Org-Id` 时自动进入该组织租户上下文（`usage.org_id` 计组织共享池）；`tenant_scope` 同时绑定 org_id/app_id ContextVar，`repo.add_usage` 默认读上下文归属，service/stream 零签名改动；异步任务 `app_id` 透传 `_dispatch_async → tasks → _arun(org_id,app_id) 重绑 → retry/resume`。⑤**管理运营面**：`/v1/apps`（列表/创建）、`/v1/apps/{id}`（详情含 keys+配额+30 天用量成本/PATCH/DELETE）、`/v1/apps/{id}/keys`（列表/签发）、`.../keys/{kid}/rotate`（宽限期轮换）、`.../keys/{kid}`（吊销）、`/v1/apps/{id}/usage`（调用次数+token 按模型+估算成本+配额快照）；审计 `app_create/app_update/app_delete/app_key_create/app_key_rotate/app_key_revoke`；管理后台新增「应用管理（接入方）」面板（创建/查看/签发 Key 只显示一次/轮换/吊销/编辑 scope 配额 启停/删除/用量成本）。⑥新增 `tests/test_apps.py` 6 条（scope 纯规则 / CRUD 与审计 / Key 生命周期与 scope 守卫 / 用量配额与个人隔离 / 组织绑定与异步行 / UI 契约），全量 **368 项**（本地 367 passed + 1 skipped） |
 | 12-16 | Prompt 资产化 + 版本 + 灰度 + 回滚（D1-2，接入面/资产面第一刀） | Prompt 原是 `core.py` 模块常量，改词要发版、无版本/灰度/回滚。①**资产化**：`src/prompts/builtin.py` 收纳 7 个 prompt 资产内置默认（system.base + 4 档位引导语 + 2 预检索引导语），`core.py` 保留同名常量导出零破坏；新表 `prompt_versions`（key/version/content/note/state/rollout_pct/created_by，唯一约束 key+version，内容不可变；`init_db()` 幂等种子 v1 production）。②**发布状态机**：draft → canary（1~99%）→ production → archived；`promote` / `canary` / `rollback`（有灰度先停灰度；否则退回上一历史版本）= 任意历史版本重新 promote 即回滚；单事务保证每 key 至多一条 production/canary。③**灰度分桶**：`sha256(f"{user_id}:{key}") % 100 < rollout_pct`（按人确定性分桶、会话内不跳变；无用户上下文走生产）；解析走进程内 TTL 缓存（`MJ_PROMPT_CACHE_TTL` 默认 5s，写操作清缓存；DB 异常/空表回落内置默认 fail-open）。④**运行时不变量**：`get_graph` 缓存键含 `system.base` 版本+通道；`compose_input` 每次请求解析生效版本；**语义缓存键含 prompt 签名**（`b1-t2c-p1`，切版本/灰度命中后旧缓存不再命中）；`meta.prompt_versions` 记录本轮实际版本与通道（`attach_run_summary` 统一两条通道）。⑤**运营面**：`GET /v1/prompts`、`GET /v1/prompts/{key}`、`POST .../versions`、`POST .../{v}/promote`、`POST .../{v}/canary`、`POST .../rollback`（`X-Admin-Token`；审计 `prompt_create/promote/canary/rollback`）；管理后台新增「Prompt 资产与发布」面板（列表/版本表/新建草稿/设为生产/灰度/取消灰度回滚）。⑥新增 `tests/test_prompts.py` 6 条（种子与兜底/版本生命周期/灰度分桶与签名/API ACL 与审计/缓存键与 meta 留痕/UI 契约），全量 **362 项**（本地 361 passed + 1 skipped） |
@@ -282,7 +283,7 @@
 
 - **`/metrics`**（Prometheus exposition）：HTTP 请求数/延迟、工具 allow-deny、分层拒绝、记忆注入模式、LLM 调用。label 只放可枚举维度，`user_id`/`query`/`doc_id` 绝不进 label。
 - **Grafana 面板**：`docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d` → http://localhost:3000。面板 JSON 在仓库里，容器重建不丢。详见 [`deploy/observability/README.md`](deploy/observability/README.md)。
-- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 13 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（373 项）+ `python -m tests.run_scripts`（13 文件，含 5 个此前未被执行的脚本式自检共 147 条断言：权限 18 / 密钥过期 23 / 熔断 46 / 平台加固 43 / Agentic RAG 桥 17）。
+- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 13 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（375 项）+ `python -m tests.run_scripts`（13 文件，含 5 个此前未被执行的脚本式自检共 147 条断言：权限 18 / 密钥过期 23 / 熔断 46 / 平台加固 43 / Agentic RAG 桥 17）。
 
 三条贯穿始终的取舍：
 
@@ -395,6 +396,104 @@ Agent 只能「请求」，不能「授权」。LLM 会被 prompt 注入骗着�
 - 4 个子智能体的 system prompt（`src/agent/subagents/*.py`）尚未迁入资产库（阶段二）；
 - 灰度按 **user** 分桶而非按请求百分比（同一用户稳定同侧，便于对比与避免会话内跳变）；
 - 缓冲 TTL 决定多 worker 下生效延迟（≤5s）；DB 不可用时回落内置默认（不是回滚到上一个生产版本，而是代码默认）。
+
+## 告警、Runbook 与 SLO（D7，2026-12-16）
+
+> 面板是观测，**告警才是承诺**。D7 把「看得见」补成「叫得醒」：4 类告警（6 条规则，`deploy/observability/alerts.yml`）
+> + Alertmanager 分组/去重/抑制 + 每条告警的可执行 Runbook + 4 条 SLO 量化承诺。
+
+### SLO（服务等级目标）
+
+| SLO | SLI（口径） | 目标 | 数据来源 | 对应告警 |
+|---|---|---|---|---|
+| **API 可用性** | `1 − 5xx / 全部 API 请求`（30 天滚动；4xx/429 属客户端/配额语义，不计入不可用） | **≥ 99.5% / 月**（错误预算 ≈ 3.6h/30d） | `mj_http_requests_total{status=~"5.."}` | `Http5xxRateHigh` |
+| **对话延迟** | 非流式 `POST /v1/sessions/{id}/messages` 的 P95（10 分钟窗口；research 自动转异步不占此接口） | **≤ 30s**（auto/KB 典型 3~5s，余量留给复杂多轮工具） | `mj_http_request_duration_seconds` | `ChatLatencyP95High` |
+| **模型调用可靠性** | `1 − error / total`（`mj_llm_calls_total{status}`，每次模型 HTTP 调用最终结果；熔断短路计 error） | **≥ 99%/5min 稳态**（告警阈值 10% 用于提前发现熔断前兆） | `mj_llm_calls_total` | `LlmCallErrorRateHigh` |
+| **成本预算达成** | 已配置月度预算的部门/应用，月末使用率 ≤ 100% | **0 个主体击穿预算**（≥80% 提前预警） | `mj_budget_used_ratio` / `/v1/budgets` | `BudgetWarn80` / `BudgetExceeded100` |
+
+### 4 类告警（6 条规则）
+
+| 类别 | 告警 | 级别 | 触发条件 | 首查入口 |
+|---|---|---|---|---|
+| 预算 | `BudgetWarn80` | warning | 预算使用率 ∈ [80%,100%) 持续 10m | `/v1/budgets` 或管理后台「预算与成本中心」 |
+| 预算 | `BudgetExceeded100` | critical | 预算使用率 ≥100% 持续 5m | 同上 + `X-Budget-Scope` 429 响应 / `mj_budget_action_total` |
+| 配额 | `QuotaDeniedSpike` | warning | 10 分钟内配额拒绝 (>5 次) 且持续 5m（label `scope=user|org|app`） | 429 响应头 `X-Quota-Scope` / `X-(App|Org)-Quota-*` |
+| 可用性 | `Http5xxRateHigh` | critical | 5xx 占比 >2% 持续 5m（且总流量 >3 req/min） | Prometheus 按 `path` 拆 / api 容器日志 / `/health` |
+| 可用性 | `LlmCallErrorRateHigh` | warning | LLM 调用错误率 >10% 持续 5m（且调用速率 >1.2 req/min） | `/health` 的 `llm_circuit` 状态、供应商限流/额度 |
+| 延迟 | `ChatLatencyP95High` | warning | 非流式消息接口 P95 >30s 持续 10m（且流量 >1.2 req/min） | Grafana 延迟分位 / 回答 `meta.timing` / 预检索与工具日志 |
+
+**纪律**：所有 `expr` 只引用真实打点的指标 —— `tests/test_alerts.py` 会解析规则并校验每个 `mj_*` 指标都存在于 `src/observe/metrics.py`（D7 顺带修复了 `mj_llm_calls_total` 定义已久却**从未打点**的幽灵指标）；比率/分位类告警带最小流量条件，避免 0/0 与单条请求误报。
+
+### Runbook（每条告警的处置手册）
+
+<a id="runbook-budgetwarn80"></a>
+#### `BudgetWarn80`（预算 80% 预警）
+- **看什么**：`GET /v1/budgets`（管理员）或 `/v1/orgs/{org_id}/budgets`（org owner/admin），按 label `subject/id/dimension` 定位是「应用还是部门、token 还是成本」；用 `/v1/apps/{id}/usage` 看是哪个模型吃掉预算。
+- **常见根因**：业务量增长 / 长上下文（提示词或历史轮次变长）/ 模型选型变贵 / `MJ_LLM_PRICE_*` 单价配置漂移（成本维度专属）。
+- **处置**：① 确认增长合理 → 审批后调高 `budget_tokens` / `budget_cny`（立即生效）；② 增长异常 → 按 usage 的 `app_id`/`key_prefix` 找来源；③ 成本维度预警而 token 不近上限 → 先核单价配置而不是动预算。
+- **恢复判据**：使用率回落到 <80%，或预算调整后 ratio <0.8（告警自动 resolve）。
+
+<a id="runbook-budgetexceeded100"></a>
+#### `BudgetExceeded100`（超预算 100%）
+- **看什么**：该主体 `budget_action` 是什么（`alert` 只告警不拦，`downgrade` 强制 direct 廉价模型并跳过缓存，`block` 直接 429）；`mj_budget_action_total{subject,action}` 是否在涨；回答 `meta.budget` 是否带 `effect=downgrade/block`；429 响应头 `X-Budget-Scope`。
+- **常见根因**：真实超支；或预算设得过小 / 单价配错；或异常流量（循环调用、被刷）。
+- **处置**：① 需立即止血 → `PATCH /v1/apps/{id}` 或部门 PATCH 把 `budget_action` 改为 `block`（或先 `downgrade`），**立即生效**；② 超支合理 → 调整预算；③ 异常流量 → 停用对应应用 Key / 收紧应用配额；④ 记住本告警会**抑制**同主体的 `BudgetWarn80`（inhibit_rules），不会重复轰炸。
+- **恢复判据**：使用率 <100%，或次月 1 日 00:00 UTC 账期重置（或预算上调后回落）。
+
+<a id="runbook-quotadeniedspike"></a>
+#### `QuotaDeniedSpike`（配额拒绝持续发生）
+- **看什么**：label `scope` 直接区分 `user`（个人每日配额）/ `org`（组织共享池）/ `app`（应用每日配额）；429 响应头 `X-Quota-Scope`、`X-Quota-Messages/Searches-Used` 与 `X-(App|Org)-Quota-*` 指明哪层哪维度；管理端 `/v1/apps/{id}`（quota 快照）、`/v1/orgs/{id}/quota`、`/v1/users/{id}` 的 `quota_*`。
+- **常见根因**：业务量增长打满共享池；接入方脚本重试风暴（429 后立刻重试会放大拒绝数）；某应用配额默认 500/100 偏小。
+- **处置**：① 确认是业务增长 → 调额（应用 `PATCH /v1/apps/{id}` / 组织 `PATCH /v1/orgs/{id}/quota` / 用户 `PATCH /v1/users/{id}`）；② 接入方应按 `Retry-After`（到 UTC 0 点秒数）退避，禁止立即重试；③ 核实不是异常 Key 刷量。
+- **恢复判据**：10 分钟配额拒绝数回落到 ≤5（次日 UTC 0 点配额自动重置）。
+
+<a id="runbook-http5xxratehigh"></a>
+#### `Http5xxRateHigh`（API 5xx 比例高）
+- **看什么**：`sum by (path) (rate(mj_http_requests_total{status=~"5.."}[5m]))` 定位是否单路由；`sudo docker logs mingjian-platform-api --tail 200`；`GET /health`（db / redis / checkpointer / mcp / agentic_rag / llm_circuit）；最近一次发布记录。
+- **常见根因**：DB/Redis 抖动或连接耗尽；模型上游故障汇聚成 500；磁盘满；刚发布的代码回归；某依赖（MCP/RAG）不可用但未走降级。
+- **处置**：① 依赖故障 → 恢复依赖或重启对应容器；② 发布回归 → 回滚（上一版代码备份 tar 在 `/home/ubuntu/mingjian-platform_code_backup_*.tar.gz`）；③ 记录错误预算消耗（99.5% 月度 SLO）。
+- **恢复判据**：5 分钟窗口 5xx 占比 <2% 持续 5m。
+
+<a id="runbook-llmcallerrorratehigh"></a>
+#### `LlmCallErrorRateHigh`（LLM 调用错误率高）
+- **看什么**：`GET /health` 的 `llm_circuit`（每模型 state/fails；`open` = 熔断已开）；错误日志里 `classify_error` 分类（429/5xx/超时=transient，401/400=permanent）；`mj_llm_calls_total{status="error",model=...}` 看是哪家供应商；确认主备链是否已自动切备用。
+- **常见根因**：供应商限流/额度用尽/密钥失效/网络抖动；模型名下线。
+- **处置**：① 备用链（百炼 qwen-max）由 resilience 自动接管，观察是否恢复；② 备链也挂 → 检查 `.env` 中主备 `MJ_LLM_*` 配置与余额，必要时切换 `MJ_DEFAULT_MODEL` 或临时下线故障模型；③ 熔断冷却后会半开探测，不要手动频改触发点；④ 若已出现 `llm_unavailable` 降级回答，属预期降级而非 500。
+- **恢复判据**：错误率 <10% 持续 5m 且 `/health llm_circuit` 各模型回到 `closed`。
+
+<a id="runbook-chatlatencyp95high"></a>
+#### `ChatLatencyP95High`（对话 P95 延迟高）
+- **看什么**：Grafana 延迟分位按 `path`；回答 `meta.timing{prefetch_ms,first_token_ms,total_ms}` 与 `meta.run_stats{model_rounds,tool_calls,sources}`；`meta.evidence.redundant_task`（预检索已给证据仍派 kb-analyst 的慢路径）；api 日志里 `prefetch_ms` 是否接近 6000（`MJ_KB_PREFETCH_TIMEOUT`）或 MCP 超时。
+- **常见根因**：预检索未命中（查询带包装词/阈值边缘）→ 回落到 `kb_search` 慢工具（30~100s）；MCP 取消污染/超时（已修：shield + 6s 超时 + `_recover()`）；模型供应商变慢或走了 reasoning 重模型；上下文过长（历史/记忆注入过多）。
+- **处置**：① 看 `redundant_task` 与 `sources`：预检索命中率低先修查询清洗/阈值，不是加机器；② 供应商慢 → 确认 auto 快路径（`deepseek-flash`）生效；③ 深度调研一律走异步任务（自动分流），不应拖累同步 P95；④ 客户端断开后台仍在跑属于正常（shield 保护），不计入成功延迟。
+- **恢复判据**：10 分钟窗口 P95 <30s。
+
+### 告警启用与验证
+
+```bash
+# 启用监控 + 告警（可选 overlay，默认不随主 compose 起）
+docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
+# 入口：Prometheus http://localhost:9090/alerts · Alertmanager http://localhost:9093 · Grafana http://localhost:3000
+# 端口默认只绑 127.0.0.1（不暴露公网）；远程看用 SSH 隧道：ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 -L 9093:127.0.0.1:9093 ubuntu@<host>
+
+# 离线校验（改完规则/配置先跑这两条）
+docker run --rm -v "$PWD/deploy/observability:/etc/prometheus:ro" prom/prometheus:v2.55.1 \
+  promtool check rules /etc/prometheus/alerts.yml
+docker run --rm -v "$PWD/deploy/observability:/etc/prometheus:ro" prom/prometheus:v2.55.1 \
+  promtool check config /etc/prometheus/prometheus.yml
+docker run --rm -v "$PWD/deploy/observability/alertmanager.yml:/cfg.yml:ro" prom/alertmanager:v0.27.0 \
+  amtool check-config /cfg.yml
+```
+
+**通知通道**：`alertmanager.yml` 默认 receiver 不接外部通道（告警在 Prometheus/Alertmanager UI 可见）；接飞书/钉钉/企微需取消 `webhook_configs` 注释并换成 webhook 转发器 URL（Alertmanager 原生无飞书/钉钉协议）。
+
+### 诚实边界
+
+- **单机 Prometheus + 单实例 Alertmanager**：无 HA、无远端存储（`promdata` 卷保留 15 天）；长期留存需接 Thanos/VictoriaMetrics；
+- **只采 API 进程**：Celery worker 没有 HTTP 端点，异步任务成功率仍从 `tasks` 业务表看（未起 exporter）；
+- **`mj_llm_calls_total` 口径**：每次模型 HTTP 调用最终结果一次（重试后成功记 ok；重试耗尽/熔断短路记 error），不是每 token/每轮；
+- **告警阈值是保守初值**：比率/分位类都带最小流量条件防误报，生产按实际流量在 `alerts.yml` 调参并回归测试；
+- **预算指标是「最近一次评估/查询」的值**（请求入口或运营查询时刷新 Gauge），不是后台定时扫描 —— 完全无流量的主体使用率不会自动更新（但无流量也不会涨）。
 
 ## 快速开始
 

@@ -42,6 +42,7 @@
 7. **Prompt 资产**：`prompt_versions` 表由 `init_db()` 自动建表并幂等种子 7 个内置默认（`system.base` / `tier.*` / `tier_prefetch.*`），无需手工迁移；发布/灰度/回滚走管理后台「Prompt 资产与发布」或 `/v1/prompts`（`X-Admin-Token`）。`MJ_PROMPT_CACHE_TTL`（默认 5s）控制多 worker 下版本生效延迟，写操作在接收请求的进程即时生效。
 8. **接入方应用**：`apps` / `app_keys` 表自动建；`usage.app_id`、`tasks.app_id` 由启动迁移自动补列。应用与 Key 由管理后台「应用管理（接入方）」或 `/v1/apps`（`X-Admin-Token`）管理；应用 Key 为 `mj_app_` 前缀，独立 scope（chat/files/usage/memory）与第三层每日配额（`MJ_APP_QUOTA_*` 默认 500 消息/100 检索）。应用绑定 `org_id` 后不传 `X-Org-Id` 也会计入该组织共享池。
 9. **成本中心预算**：`departments` / `apps` 的 `budget_cny` / `budget_tokens` / `budget_action` 由启动迁移自动补列；预算配置走 `/v1/apps` 或 PATCH 部门（组织页部门行「预算」），总览看 `/v1/budgets`（管理员）或管理后台「预算与成本中心」。≥80% 告警、≥100% 按动作（alert/downgrade/block）；成本估算复用 `MJ_LLM_PRICE_INPUT/OUTPUT_PER_MILLION`。
+10. **可观测与告警（可选 overlay，默认不随主 compose 起）**：`docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d` 会起 Prometheus(9090)+Grafana(3000)+Alertmanager(9093)；告警规则在 `deploy/observability/alerts.yml`（4 类 6 条），默认 receiver 不接外部通道（接飞书/钉钉见 `alertmanager.yml` 注释）。变更规则后先跑 `promtool check rules deploy/observability/alerts.yml`（容器命令见 README D7 章节）与 `pytest tests/test_alerts.py`；生产上 9090/9093/3000 端口建议只对本机/内网开放。
 
 ## 回滚
 ```bash

@@ -10,13 +10,16 @@
 # ## 用法
 #
 #   docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
-#   Grafana    http://localhost:3000   （admin / 见 GRAFANA_ADMIN_PASSWORD）
-#   Prometheus http://localhost:9090
+#   Grafana      http://localhost:3000   （admin / 见 GRAFANA_ADMIN_PASSWORD）
+#   Prometheus   http://localhost:9090   （Alerts 页可看 4 类 6 条告警状态）
+#   Alertmanager http://localhost:9093   （分组/静默/抑制；接通知见 alertmanager.yml）
 #
-# ## 端口暴露
+# ## 端口暴露（D7 收紧）
 #
-# 9090 / 3000 都绑在 0.0.0.0。这是有意的取舍：只在服务器上跑时请用防火墙
-# 挡住这两个端口，或把 ports 改成 "127.0.0.1:3000:3000" 只在本机访问。
+# 9090 / 9093 / 3000 默认只绑 **127.0.0.1**（本机访问）：监控面板与告警管理能读到全部
+# 指标、也能改数据源/静默告警，不该默认暴露到公网。远程看请用 SSH 隧道
+#    ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 -L 9093:127.0.0.1:9093 ubuntu@host
+# 确有内网直连需求时再自行把 ports 改成 "0.0.0.0:3000:3000" 并配防火墙。
 # 🔴 Grafana 默认口令必须改（GRAFANA_ADMIN_PASSWORD）；它不只是一个看图工具，
 #    能读到全部指标，也能被改成任意数据源。
 
@@ -35,9 +38,31 @@ services:
       - --web.enable-lifecycle
     volumes:
       - ./deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # D7：告警规则（4 类 6 条）挂进容器，规则改完 POST /-/reload 或重启即生效
+      - ./deploy/observability/alerts.yml:/etc/prometheus/alerts.yml:ro
       - promdata:/prometheus
     ports:
-      - "9090:9090"
+      # 只绑本机（D7 收紧）：远程用 SSH 隧道，不默认暴露到公网
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      - alertmanager
+    networks: [mjnet]
+    restart: unless-stopped
+
+  # D7：Alertmanager —— 负责告警分组 / 去重 / 静默 / 抑制（BudgetExceeded100 抑制同主体 BudgetWarn80）。
+  # 默认不接外部通知通道（告警在 Prometheus/Alertmanager UI 可见），接飞书/钉钉见 alertmanager.yml 注释。
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: mj-alertmanager
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --web.enable-lifecycle
+    volumes:
+      - ./deploy/observability/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertdata:/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
     networks: [mjnet]
     restart: unless-stopped
 
@@ -57,7 +82,7 @@ services:
       - ./deploy/observability/grafana/dashboards:/etc/grafana/dashboards:ro
       - grafanadata:/var/lib/grafana
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       - prometheus
     networks: [mjnet]
@@ -66,3 +91,4 @@ services:
 volumes:
   promdata:
   grafanadata:
+  alertdata:

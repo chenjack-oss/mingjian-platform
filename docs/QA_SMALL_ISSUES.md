@@ -4,6 +4,14 @@
 
 ## 已修复
 
+### 2026-12-16 · 第二十六轮：告警规则 + Alertmanager + Runbook + SLO（D7，已修）
+- **问题核实**：`deploy/observability/` 只有 prometheus.yml + 1 个 dashboard，**0 条 alert rules**（observability/README 自己写着「没有告警，下一步再做」）；SLO/runbook 空白 —— 面板只是观测，没有「叫得醒」的承诺。深挖还发现 `mj_llm_calls_total` 指标定义已久却**从未打点**（模型面板/基于它的告警恒为 0 的幽灵指标；D2 早先的 `mj_authz_denied_total` 也有同类历史）。
+- **告警规则** `deploy/observability/alerts.yml`（4 类 6 条）：预算 `BudgetWarn80`（[80%,100%) 10m warning）/`BudgetExceeded100`（≥100% 5m critical）；配额 `QuotaDeniedSpike`（`sum by(scope)(increase(mj_quota_exceeded_total[10m])) > 5` for 5m）；可用性 `Http5xxRateHigh`（5xx 占比 >2% 且总流量 >3 req/min，for 5m critical）/`LlmCallErrorRateHigh`（LLM 错误率 >10% 且流量条件 for 5m）；延迟 `ChatLatencyP95High`（非流式消息接口 histogram_quantile(0.95) >30s 且流量条件 for 10m）。比率/分位类一律带最小流量条件防 0/0 与单请求误报。
+- **幽灵指标修复**：`metrics.record_llm_call(model, ok)`；`resilience.ResilientAsyncClient/ResilientClient` 加 `model_name` 参数，在 `send` 最终结果记 `mj_llm_calls_total{model,status=ok|error}`（同步/异步；重试耗尽与熔断短路 CircuitOpen 记 error）；`build_http_clients` 透传 model_name。
+- **Alertmanager**：`deploy/observability/alertmanager.yml`（route 按 alertname/severity/subject/scope 分组、critical repeat 1h、`BudgetExceeded100` 抑制同主体 `BudgetWarn80`、默认 receiver 不接外部通道并附 webhook 接入注释）；`prometheus.yml` 加 `rule_files` 与 `alerting.alertmanagers=[alertmanager:9093]`；`docker-compose.observability.yml` 挂载 alerts.yml、新增 `mj-alertmanager`（prom/alertmanager:v0.27.0，9093，alertdata 卷）。
+- **SLO + Runbook**：README 新增「告警、Runbook 与 SLO（D7）」章节：4 条 SLO（API 可用性 ≥99.5%/月 ≈3.6h 错误预算、对话 P95 ≤30s、模型调用可靠性 ≥99%、成本预算 0 击穿）+ 口径/数据源/对应告警；4 类 6 条告警表；6 份逐条 runbook（看什么 / 常见根因 / 处置 / 恢复判据，HTML 锚点 `runbook-*`）；启用命令 + promtool/amtool 离线校验命令 + 诚实边界（单机 Prometheus/Alertmanager、默认无通知通道、只采 API 进程、`mj_llm_calls_total` 口径、预算 gauge 是最近一次评估快照）。`deploy/observability/README.md` 同步：目录结构、告警表、指标表补 quota/budget/llm、移除「没有告警」旧边界。
+- **测试**：新增 `tests/test_alerts.py` 2 条（规则契约：6 条告警/4 类别/severity/runbook 锚点在 README 存在/expr 里每个 `mj_*` 必须在 Prometheus registry 真实注册/prometheus.yml+compose+alertmanager 接线/observability README 无过时文案；LLM 指标打点：MockTransport 200 记 ok、503 记 error）；全量 **375 项**（本地 374 passed + 1 skipped）。服务器已用 `promtool check rules/config` + `amtool check-config` 验证配置（见交付说明）。
+
 ### 2026-12-16 · 第二十五轮：成本中心——部门/应用月度预算 + 80%/100% 告警 + 超预算动作（D5-6，已修）
 - **问题核实**：配额只有按天的 messages/searches 计数，没有 token / 成本维度的部门 / 应用月度预算，也没有超预算动作与告警阈值 —— 「成本中心」为空，答不了「部门/应用本月花了多少、超了怎么办」。
 - **数据层**：`apps` 与 `departments` 新增 `budget_cny`（¥）/`budget_tokens`/`budget_action`（`alert`/`downgrade`/`block`，默认 alert），迁移自动补列；repo `dept_month_tokens`（当前成员全部 token，含成员名下应用 Key）/`app_month_tokens`/`list_all_departments`/`get_department_by_id`；配置校验（>0，null 清除，动作枚举）。
