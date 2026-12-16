@@ -32,6 +32,10 @@ _model_ctx: ContextVar[Optional[str]] = ContextVar("mj_model", default=None)
 # 入口的依赖绑定一次，repo.add_usage 在写入时读取它，把消耗归属到租户账本。
 # 空串 = 个人工作区（不归属任何组织，只计个人配额）。
 _org_id_ctx: ContextVar[Optional[str]] = ContextVar("mj_org_id", default=None)
+# 应用上下文（请求级，D3-4）：通过 mj_app_ 前缀的应用 Key 认证时为该应用 id。
+# repo.add_usage 写入时读取它把消耗归属到应用账本（应用配额/用量/成本结算的依据）。
+# 空串 = 非应用 Key 调用（个人 / 租户非应用入口）。
+_app_id_ctx: ContextVar[Optional[str]] = ContextVar("mj_app_id", default=None)
 
 _Saved = Tuple[ContextVar, object]
 
@@ -52,7 +56,8 @@ class RequestContext:
     """
 
     def __init__(self, user_id: str = "", session_id: str = "", thread_id: str = "",
-                 effort: str = "", model: str = "", org_id: str = ""):
+                 effort: str = "", model: str = "", org_id: str = "",
+                 app_id: str = ""):
         self._saved: List[_Saved] = []
         if user_id:
             self._saved.append((_user_id_ctx, _user_id_ctx.set(user_id)))
@@ -66,6 +71,8 @@ class RequestContext:
             self._saved.append((_model_ctx, _model_ctx.set(model)))
         if org_id:
             self._saved.append((_org_id_ctx, _org_id_ctx.set(org_id)))
+        if app_id:
+            self._saved.append((_app_id_ctx, _app_id_ctx.set(app_id)))
 
     def reset(self) -> None:
         for var, token in reversed(self._saved):
@@ -83,8 +90,9 @@ class RequestContext:
 
 
 def bind(user_id: str = "", session_id: str = "", thread_id: str = "",
-         effort: str = "", model: str = "", org_id: str = "") -> RequestContext:
-    return RequestContext(user_id, session_id, thread_id, effort, model, org_id)
+         effort: str = "", model: str = "", org_id: str = "",
+         app_id: str = "") -> RequestContext:
+    return RequestContext(user_id, session_id, thread_id, effort, model, org_id, app_id)
 
 
 def get_user_id() -> str:
@@ -112,6 +120,11 @@ def get_model() -> str:
 def get_org_id() -> str:
     """当前请求的租户（组织）id；空串 = 个人工作区（不归属任何租户）。"""
     return _org_id_ctx.get() or ""
+
+
+def get_app_id() -> str:
+    """当前请求的接入应用 id；空串 = 非应用 Key 调用。"""
+    return _app_id_ctx.get() or ""
 
 
 def budget_key() -> str:

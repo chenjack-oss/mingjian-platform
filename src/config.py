@@ -145,6 +145,10 @@ class Settings:
     # 默认值按「10 人组织 ≈ 10 × 个人默认」定，避免默认就给团队设成瓶颈。
     org_quota_searches_per_day: int = 500
     org_quota_messages_per_day: int = 2000
+    # 第三层「应用配额」（D3-4）：按接入方应用统计（usage.app_id）；可按应用覆盖。
+    # 应用 Key 请求只看这层（+ 所属组织共享池），不再受 owner 个人配额限制。
+    app_quota_searches_per_day: int = 100
+    app_quota_messages_per_day: int = 500
 
     # ---------- 成本核算（P-4）----------
     # 模型单价：每 100 万 token 的价格（元）。留空 = 不做金额换算，只报 token 数。
@@ -350,6 +354,8 @@ class Settings:
             quota_messages_per_day=_env_int("MJ_QUOTA_MESSAGES_PER_DAY", 200),
             org_quota_searches_per_day=_env_int("MJ_ORG_QUOTA_SEARCHES_PER_DAY", 500),
             org_quota_messages_per_day=_env_int("MJ_ORG_QUOTA_MESSAGES_PER_DAY", 2000),
+            app_quota_searches_per_day=_env_int("MJ_APP_QUOTA_SEARCHES_PER_DAY", 100),
+            app_quota_messages_per_day=_env_int("MJ_APP_QUOTA_MESSAGES_PER_DAY", 500),
             llm_price_input_per_million=float(_env("MJ_LLM_PRICE_INPUT_PER_MILLION", "4.5")),
             llm_price_output_per_million=float(_env("MJ_LLM_PRICE_OUTPUT_PER_MILLION", "13.5")),
             storage_root=_env("MJ_STORAGE_ROOT", "./.data/files"),

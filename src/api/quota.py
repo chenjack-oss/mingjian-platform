@@ -78,7 +78,7 @@ def quota_state(user: Dict[str, Any], tenant: Optional[Dict[str, Any]] = None) -
         tenant = None
     uid = user["id"]
     today = repo.usage_today(uid, KINDS)
-    state: Dict[str, Any] = {"user_id": uid, "user": {}, "org": None}
+    state: Dict[str, Any] = {"user_id": uid, "user": {}, "org": None, "app": None}
 
     for key, kind, _label in _DIMENSIONS:
         limit, src = _resolve_limit(user.get(f"quota_{key}_per_day"),
@@ -95,6 +95,21 @@ def quota_state(user: Dict[str, Any], tenant: Optional[Dict[str, Any]] = None) -
                                         getattr(settings, f"org_quota_{key}_per_day"))
             bucket[key] = _bucket(org_today[kind], limit, src, "org")
         state["org"] = bucket
+
+    # 第三层（D3-4）：应用配额（应用 Key 请求才有）。应用 Key 的 owner 个人配额不参与
+    # 拦截（两本账：app 的消耗按 app 结算；个人配额只统计 app_id IS NULL 的消耗）。
+    app = user.get("_app") if isinstance(user, dict) else None
+    if isinstance(app, dict) and app.get("id"):
+        app_today = repo.usage_today_app(app["id"], KINDS)
+        abucket: Dict[str, Any] = {
+            "app_id": app["id"], "name": app.get("name") or "",
+            "key_id": app.get("key_id") or "",
+        }
+        for key, kind, _label in _DIMENSIONS:
+            limit, src = _resolve_limit(app.get(f"quota_{key}_per_day"),
+                                        getattr(settings, f"app_quota_{key}_per_day"))
+            abucket[key] = _bucket(app_today[kind], limit, src, "app")
+        state["app"] = abucket
     return state
 
 
@@ -116,14 +131,35 @@ def org_quota_state(org: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def app_quota_state(app: Dict[str, Any]) -> Dict[str, Any]:
+    """应用配额视图（管理接口用）：configured / effective / today（UTC 日界）。"""
+    app_id = app["id"]
+    today = repo.usage_today_app(app_id, KINDS)
+    out: Dict[str, Any] = {"app_id": app_id, "configured": {}, "effective": {},
+                           "today": {"messages": int(today["message"]),
+                                     "searches": int(today["tool:internet_search"])}}
+    for key, kind, _label in _DIMENSIONS:
+        configured = app.get(f"quota_{key}_per_day")
+        default_limit = int(getattr(settings, f"app_quota_{key}_per_day"))
+        limit, src = _resolve_limit(configured, default_limit)
+        bucket = _bucket(today[kind], limit, src, "app")
+        bucket["default_limit"] = default_limit
+        out["configured"][f"{key}_per_day"] = configured
+        out["effective"][key] = bucket
+    return out
+
+
 def _violations(state: Dict[str, Any]) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     org = state.get("org") or {}
-    for key, _kind, label in _DIMENSIONS:
-        b = state["user"][key]
-        if b["limit"] > 0 and b["used"] >= b["limit"]:
-            out.append({"scope": "user", "dimension": key, "label": label,
-                        "used": b["used"], "limit": b["limit"]})
+    app = state.get("app") or {}
+    # 应用 Key 请求：个人配额不参与拦截（应用配额接管；个人账本也已排除 app 消耗）
+    if not app:
+        for key, _kind, label in _DIMENSIONS:
+            b = state["user"][key]
+            if b["limit"] > 0 and b["used"] >= b["limit"]:
+                out.append({"scope": "user", "dimension": key, "label": label,
+                            "used": b["used"], "limit": b["limit"]})
     if org:
         for key, _kind, label in _DIMENSIONS:
             b = org[key]
@@ -131,6 +167,14 @@ def _violations(state: Dict[str, Any]) -> List[Dict[str, Any]]:
                 out.append({"scope": "org", "dimension": key, "label": label,
                             "used": b["used"], "limit": b["limit"],
                             "org_id": org.get("org_id", "")})
+    if app:
+        for key, _kind, label in _DIMENSIONS:
+            b = app[key]
+            if b["limit"] > 0 and b["used"] >= b["limit"]:
+                out.append({"scope": "app", "dimension": key, "label": label,
+                            "used": b["used"], "limit": b["limit"],
+                            "app_id": app.get("app_id", ""),
+                            "app_name": app.get("name", "")})
     return out
 
 
@@ -151,6 +195,14 @@ def quota_headers(state: Dict[str, Any], exceeded: Optional[List[Dict[str, Any]]
             "X-Org-Quota-Searches-Used": str(org["searches"]["used"]),
             "X-Org-Quota-Messages-Limit": str(org["messages"]["limit"]),
             "X-Org-Quota-Searches-Limit": str(org["searches"]["limit"]),
+        })
+    app = state.get("app")
+    if app:
+        headers.update({
+            "X-App-Quota-Messages-Used": str(app["messages"]["used"]),
+            "X-App-Quota-Searches-Used": str(app["searches"]["used"]),
+            "X-App-Quota-Messages-Limit": str(app["messages"]["limit"]),
+            "X-App-Quota-Searches-Limit": str(app["searches"]["limit"]),
         })
     if exceeded is not None:
         # 哪一层拦下的：user / org / user,org（按层去重，按固定顺序）
@@ -182,6 +234,10 @@ def check_quota(user: Dict = Depends(auth.current_user),
         for e in exceeded:
             if e["scope"] == "user":
                 parts.append(f"今日{e['label']}已达个人配额上限 {e['limit']}"
+                             f"（已用 {e['used']}/{e['limit']}）")
+            elif e["scope"] == "app":
+                parts.append(f"应用 {e.get('app_name') or ''}（{e['app_id']}）"
+                             f"今日{e['label']}已达应用配额上限 {e['limit']}"
                              f"（已用 {e['used']}/{e['limit']}）")
             else:
                 parts.append(f"组织 {e['org_id']} 今日{e['label']}已达租户共享池上限 "

@@ -40,6 +40,7 @@
 
 6. **安全响应头与 TLS**：安全响应头由应用层注入（CSP / `X-Frame-Options` / `X-Content-Type-Options` / `Referrer-Policy` / `Permissions-Policy` / COOP；`/v1/*` 带 `Cache-Control: no-store`），无需在 nginx 重复配置；HSTS 仅在请求为 HTTPS 时下发，TLS 在 nginx 终止时确认已传 `X-Forwarded-Proto: https`。另见根目录 [`SECURITY.md`](../SECURITY.md) 的部署检查清单与已知边界。
 7. **Prompt 资产**：`prompt_versions` 表由 `init_db()` 自动建表并幂等种子 7 个内置默认（`system.base` / `tier.*` / `tier_prefetch.*`），无需手工迁移；发布/灰度/回滚走管理后台「Prompt 资产与发布」或 `/v1/prompts`（`X-Admin-Token`）。`MJ_PROMPT_CACHE_TTL`（默认 5s）控制多 worker 下版本生效延迟，写操作在接收请求的进程即时生效。
+8. **接入方应用**：`apps` / `app_keys` 表自动建；`usage.app_id`、`tasks.app_id` 由启动迁移自动补列。应用与 Key 由管理后台「应用管理（接入方）」或 `/v1/apps`（`X-Admin-Token`）管理；应用 Key 为 `mj_app_` 前缀，独立 scope（chat/files/usage/memory）与第三层每日配额（`MJ_APP_QUOTA_*` 默认 500 消息/100 检索）。应用绑定 `org_id` 后不传 `X-Org-Id` 也会计入该组织共享池。
 
 ## 回滚
 ```bash

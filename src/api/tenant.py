@@ -31,13 +31,21 @@ from src.db import repo
 from src.identity import auth
 
 
-def resolve_tenant(user_id: str, org_header: Optional[str]) -> Dict[str, Any]:
+def resolve_tenant(user_id: str, org_header: Optional[str],
+                   app_org_id: str = "") -> Dict[str, Any]:
     """解析并校验租户上下文（纯函数，便于单测）。
 
     返回 {"org_id": ""|str, "role": ""|str, "org": None|dict}。
     非成员/组织不存在统一抛 HTTPException 403（不区分，避免枚举组织 id）。
+
+    优先级（D3-4）：显式 X-Org-Id 头（校验成员）> 应用绑定的归属组织（admin 配置
+    的信任关系，自动进入该租户上下文，usage.org_id 计组织共享池）> 个人工作区。
     """
     org_id = (org_header or "").strip()
+    if not org_id and (app_org_id or "").strip():
+        app_org = repo.get_org_row(app_org_id.strip())
+        if app_org is not None:
+            return {"org_id": app_org["id"], "role": "app", "org": app_org}
     if not org_id:
         return {"org_id": "", "role": "", "org": None}
     if len(org_id) > 64:
@@ -61,11 +69,16 @@ async def tenant_scope(
     user: Dict[str, Any] = Depends(auth.current_user),
     x_org_id: Optional[str] = Header(default=None, alias="X-Org-Id"),
 ):
-    """FastAPI 依赖：解析租户 + 把 org_id 绑到请求级 ContextVar（响应结束复位）。
+    """FastAPI 依赖：解析租户 + 把 org_id / app_id 绑到请求级 ContextVar（响应结束复位）。
 
     端点里拿到的是 `{"org_id", "role", "org"}`；下游（service/stream）不需要
-    改签名 —— repo.add_usage 会从 ContextVar 读取 org_id 完成租户归属记账。
+    改签名 —— repo.add_usage 会从 ContextVar 读取 org_id / app_id 完成归属记账。
+    应用 Key 请求（user["_app"]）：绑定 app_id（用量归属应用账本），若应用绑定了
+    归属组织且未显式传 X-Org-Id，则自动进入该组织租户上下文（计组织共享池）。
     """
-    tenant = resolve_tenant(user["id"], x_org_id)
-    with context.bind(org_id=tenant["org_id"]):
+    app = user.get("_app") if isinstance(user, dict) else None
+    app_org = (app or {}).get("org_id") or ""
+    tenant = resolve_tenant(user["id"], x_org_id, app_org)
+    app_id = (app or {}).get("id") or ""
+    with context.bind(org_id=tenant["org_id"], app_id=app_id):
         yield tenant

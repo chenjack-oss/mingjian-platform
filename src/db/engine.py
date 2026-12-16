@@ -120,6 +120,8 @@ usage = sa.Table(
     #   ② 同一人同时在多个组织，反推无法区分这笔调用是在哪个租户上下文里花的。
     #   写入时定性 = 账本不可篡改，租户池的消耗口径才有唯一解。
     sa.Column("org_id", sa.String(64), nullable=True),
+    # D3-4：应用归属（应用 Key 发起的消耗记下 app_id；NULL=个人/租户非应用调用）
+    sa.Column("app_id", sa.String(64), nullable=True),
     sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
 )
 
@@ -145,6 +147,8 @@ tasks = sa.Table(
     # ContextVar 不会跟着 Celery 消息走，必须把租户落在任务行上，worker 取出来重新绑定，
     # 否则 research 等长任务的消耗会漏出租户共享池。
     sa.Column("org_id", sa.String(64), nullable=True),
+    # D3-4：应用归属（应用 Key 发起的异步任务跨进程保留 app_id，worker 里重绑上下文）
+    sa.Column("app_id", sa.String(64), nullable=True),
     sa.Column("query", sa.Text, nullable=False, default=""),
     # 幂等键 = sha256(user|session|tier|归一化提问)。
     # 用户狂点按钮、前端断线重连都会重复提交，靠它把重复请求收敛到同一个任务。
@@ -271,6 +275,53 @@ org_members = sa.Table(
     sa.Column("user_id", sa.String(64), sa.ForeignKey("users.id"), primary_key=True),
     # owner（创建者，唯一）/ admin（可管成员）/ member（普通成员）
     sa.Column("role", sa.String(16), nullable=False, default="member"),
+    sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+)
+
+
+# ---------------------------------------------------------------------------
+# 接入方 · 应用（D3-4，2026-12-16）
+#
+# 为什么要有 apps：中台的接入单位是**应用**（财务系统 / 工单机器人 / 报表服务），
+# 不是"某个人"。只有 user 没有 app 时，答不了「财务系统用的哪个 Key、这个月调了
+# 多少、花了多少」。app 凭证是独立的 Key（mj_app_ 前缀），解析后以 owner 用户身份
+# 访问其工作区，但归属 / scope / 配额 / 用量 / 成本都额外按 app 维度记账。
+#   apps     应用（名称、owner、可选归属组织、scope 白名单、启停、应用级每日配额）
+#   app_keys 应用凭证（可多把，带 label / 过期 / 宽限期轮换 / 吊销 / 最后使用时间）
+# 配额语义：应用 Key 请求只看「应用配额」（+ 所属组织共享池，若绑定组织），
+# 不再受 owner 个人配额限制；个人配额只统计个人 Key 的消耗（usage.app_id IS NULL）。
+# ---------------------------------------------------------------------------
+apps = sa.Table(
+    "apps", metadata,
+    sa.Column("id", sa.String(64), primary_key=True),              # a_xxxx
+    sa.Column("name", sa.String(128), nullable=False),
+    sa.Column("description", sa.String(256), nullable=False, default=""),
+    sa.Column("owner_id", sa.String(64), sa.ForeignKey("users.id"), nullable=False, index=True),
+    # 所属组织（可选）：为空 = 个人应用；非空 = 租户应用（请求自动带该租户上下文，计组织共享池）
+    sa.Column("org_id", sa.String(64), nullable=True, index=True),
+    # scope 白名单（逗号分隔，目录见 src/identity/app_scope.py），最小权限默认 chat,files,usage
+    sa.Column("scopes", sa.String(128), nullable=False, default="chat,files,usage"),
+    sa.Column("status", sa.String(16), nullable=False, default="active"),  # active / disabled
+    # 应用级每日配额（NULL=继承平台默认 MJ_APP_QUOTA_*；0=不限制；>0=上限）
+    sa.Column("quota_messages_per_day", sa.Integer, nullable=True),
+    sa.Column("quota_searches_per_day", sa.Integer, nullable=True),
+    sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+)
+
+app_keys = sa.Table(
+    "app_keys", metadata,
+    sa.Column("id", sa.String(64), primary_key=True),              # ak_xxxx
+    sa.Column("app_id", sa.String(64), sa.ForeignKey("apps.id"), nullable=False, index=True),
+    sa.Column("label", sa.String(64), nullable=False, default=""),  # 人眼标识：生产环境 / 财务系统主 Key
+    sa.Column("key_hash", sa.String(128), nullable=False, unique=True),
+    sa.Column("key_prefix", sa.String(32), nullable=False),         # 仅展示用（mj_app_ + 6 位）
+    sa.Column("status", sa.String(16), nullable=False, default="active"),  # active / revoked
+    sa.Column("expires_at", sa.DateTime(timezone=True), nullable=True),
+    # 轮换宽限期（与用户 Key 同一套语义：旧 Key 挪到 prev_key_hash 限时失效）
+    sa.Column("prev_key_hash", sa.String(128), nullable=True),
+    sa.Column("prev_key_expires_at", sa.DateTime(timezone=True), nullable=True),
+    sa.Column("last_used_at", sa.DateTime(timezone=True), nullable=True),
     sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
 )
 
@@ -455,6 +506,8 @@ def _migrate_add_column_if_missing() -> None:
             "interrupt_payload": "JSON",
             # 租户配额 P7：任务所属租户（异步任务跨进程执行时重启租户上下文用）
             "org_id": "VARCHAR(64)",
+            # D3-4：任务所属应用
+            "app_id": "VARCHAR(64)",
             # 模型选择（2026-12-16）：异步任务也需要记住用户选的模型，重试时不能丢
             "model": "VARCHAR(64)",
             # 任务级埋点（2026-10-22 补）。token_* 与 phase_timings 为 nullable，
@@ -475,6 +528,8 @@ def _migrate_add_column_if_missing() -> None:
             "model": "VARCHAR(64)",
             # 租户配额 P7：消耗归属租户（组织）；NULL = 个人工作区消耗
             "org_id": "VARCHAR(64)",
+            # D3-4：消耗归属应用（应用 Key 发起）；NULL = 个人/租户非应用调用
+            "app_id": "VARCHAR(64)",
         },
         "memories": {
             # 记忆向量化（2026-11-03 补）：dense 向量（JSON）+ sparse 词项权重 + 事件发生时间 + reflection 标记

@@ -25,7 +25,8 @@ from pydantic import BaseModel, Field
 
 from src import __version__
 from src.api.ratelimit import rate_limit
-from src.api.quota import check_quota, org_quota_state, quota_state, KINDS
+from src.api.quota import (app_quota_state, check_quota, org_quota_state,
+                           quota_state, KINDS)
 from src.api.security import build_security_headers, is_https_request
 from src.api.tenant import tenant_scope
 from src.cache import health as cache_health
@@ -33,7 +34,7 @@ from src.cache import rate_remaining
 from src.config import settings
 from src.db import engine as dbeng
 from src.db import repo
-from src.identity import auth, keys
+from src.identity import app_scope, auth, keys
 from src.identity.namespace import make_thread_id, storage_dir
 from src.llm import model_catalog
 from src.routing.tiers import ALL_TIERS, AUTO, RESEARCH, TIER_META, resolve_tier
@@ -164,6 +165,9 @@ def _public_user(row: Dict[str, Any]) -> Dict[str, Any]:
     out.pop("api_key_hash", None)
     # 轮换宽限期内的旧 key 哈希同样不能外泄（与主 key 哈希同性质）
     out.pop("prev_key_hash", None)
+    # 请求上下文注入的内部键（_app / _app_id 等）不进对外响应
+    for _k in [k for k in out if str(k).startswith("_")]:
+        out.pop(_k, None)
     return out
 
 
@@ -451,8 +455,15 @@ async def meta(user: Dict = Depends(auth.current_user)):
 
 @app.get("/v1/me")
 async def me(user: Dict = Depends(auth.current_user)):
-    return {"user": _public_user(user), "usage": repo.usage_summary(user["id"]),
-            "rate_remaining": round(rate_remaining(user["id"]), 2)}
+    out = {"user": _public_user(user), "usage": repo.usage_summary(user["id"]),
+           "rate_remaining": round(rate_remaining(user["id"]), 2)}
+    # 应用 Key 调用：返回应用身份与 scope（接入方自检「我是谁 / 能做什么」）
+    app = user.get("_app")
+    if isinstance(app, dict):
+        out["app"] = {"id": app.get("id"), "name": app.get("name"),
+                      "org_id": app.get("org_id") or None, "scopes": app.get("scopes"),
+                      "key_id": app.get("key_id"), "key_label": app.get("key_label")}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -595,6 +606,315 @@ async def update_user(user_id: str, body: UpdateUserIn):
 
 
 # ---------------------------------------------------------------------------
+# 接入方 · 应用管理（D3-4，2026-12-16）
+#
+# 中台的接入单位是「应用」而不是人：财务系统 / 工单机器人 / 报表服务各自一把
+# mj_app_ 前缀的独立 Key。应用 Key 解析后以 owner 用户身份访问其工作区，但：
+#   - 凭证独立（多把 / label / 过期 / 宽限期轮换 / 吊销 / 最后使用时间）
+#   - scope 最小权限（chat/files/usage/memory；管理类接口永远不对应用开放）
+#   - 应用级每日配额（第三层，叠加组织共享池；不受 owner 个人配额限制）
+#   - usage.app_id / tasks.app_id 归属 → 能回答「这个应用用了哪把 Key、
+#     这个月调了多少、花了多少」
+# 管理接口沿用平台既有口径：X-Admin-Token（与 /v1/users 同一套运营入口），
+# 全部写操作落审计（app_create / app_update / app_delete / app_key_*）。
+# ---------------------------------------------------------------------------
+class AppCreateIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    owner_id: str = Field(..., min_length=1)
+    org_id: Optional[str] = None
+    description: str = Field("", max_length=256)
+    scopes: str = Field(app_scope.DEFAULT_SCOPES, max_length=128)
+    quota_messages_per_day: Optional[int] = None
+    quota_searches_per_day: Optional[int] = None
+
+
+class AppUpdateIn(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    org_id: Optional[str] = None
+    scopes: Optional[str] = None
+    status: Optional[str] = None
+    quota_messages_per_day: Optional[int] = None
+    quota_searches_per_day: Optional[int] = None
+
+
+class AppKeyCreateIn(BaseModel):
+    label: str = Field("", max_length=64)
+    expires_in_days: Optional[int] = None
+
+
+class AppKeyRotateIn(BaseModel):
+    expires_in_days: Optional[int] = None
+    grace_hours: Optional[int] = None
+
+
+def _admin_audit(action: str, target: str, detail: str = "") -> None:
+    """管理员令牌操作的审计（actor 取任一活跃管理员，detail 注 by=admin）。"""
+    actor = repo.any_active_admin_id()
+    if actor:
+        repo.add_audit(actor, action, target=target, detail=f"by=admin; {detail}")
+
+
+def _app_key_public(row: Dict[str, Any]) -> Dict[str, Any]:
+    """应用 Key 对外视图：绝不返回 key_hash / prev_key_hash（与用户 Key 同一纪律）。"""
+    out = _ser(row) or {}
+    out.pop("key_hash", None)
+    out.pop("prev_key_hash", None)
+    return out
+
+
+def _app_quota_field(field: str, val: Any) -> Optional[int]:
+    if val is None:
+        return None
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            f"{field} 必须是整数（0=不限制，null=继承平台默认）")
+    if iv < 0 or iv > 10_000_000:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            f"{field} 必须在 0~10000000 之间（0=不限制）")
+    return iv
+
+
+def _app_ttl_field(field: str, val: Optional[int]) -> Optional[int]:
+    if val is None:
+        return None
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{field} 必须是整数")
+    if iv < 0 or iv > 3650:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{field} 必须在 0~3650 之间")
+    return iv
+
+
+def _app_cost_view(app_id: str, since_days: int = 30) -> Dict[str, Any]:
+    """应用用量与成本视图：调用次数（按 kind）+ token 按模型 + 估算成本（同 /v1/cost 口径）。"""
+    since_days = max(1, min(int(since_days), 365))
+    by_kind = repo.app_usage_by_kind(app_id, since_days)
+    per_model = repo.app_token_usage(app_id, since_days)
+    ip = settings.llm_price_input_per_million
+    op = settings.llm_price_output_per_million
+    has_price = ip > 0 or op > 0
+    total_input = total_output = 0
+    by_model = []
+    for model, bucket in per_model.items():
+        it, ot = bucket["input_tokens"], bucket["output_tokens"]
+        total_input += it
+        total_output += ot
+        entry = {"model": model, "input_tokens": it, "output_tokens": ot}
+        if has_price:
+            entry["cost"] = round((it * ip + ot * op) / 1_000_000, 6)
+        by_model.append(entry)
+    total_cost = (round((total_input * ip + total_output * op) / 1_000_000, 6)
+                  if has_price else None)
+    return {
+        "since_days": since_days,
+        "calls": {"messages": int(by_kind.get("message", 0)),
+                  "searches": int(by_kind.get("tool:internet_search", 0)),
+                  "uploads": int(by_kind.get("upload", 0))},
+        "by_kind": by_kind,
+        "totals": {"input_tokens": total_input, "output_tokens": total_output,
+                   "cost": total_cost},
+        "by_model": by_model,
+    }
+
+
+def _app_list_item(row: Dict[str, Any], counts: Dict[str, int]) -> Dict[str, Any]:
+    app = _ser(row) or {}
+    today = repo.usage_today_app(row["id"], KINDS)
+    app["keys_count"] = counts.get(row["id"], 0)
+    app["today"] = {"messages": int(today["message"]),
+                    "searches": int(today["tool:internet_search"])}
+    return app
+
+
+@app.get("/v1/apps", dependencies=[Depends(auth.require_admin)])
+async def apps_list():
+    """全部接入应用（含 Key 数量与今日调用量）。"""
+    rows = repo.list_apps()
+    counts = repo.app_key_counts()
+    items = [_app_list_item(r, counts) for r in rows]
+    return {"count": len(items), "apps": items,
+            "scope_catalog": app_scope.SCOPE_CATALOG}
+
+
+@app.post("/v1/apps", dependencies=[Depends(auth.require_admin)])
+async def apps_create(body: AppCreateIn):
+    """创建接入应用。owner 是应用凭证背后的业务身份（数据隔离仍按 owner 的 user_id）。"""
+    owner = repo.get_user_by_id(body.owner_id)
+    if owner is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "拥有者用户不存在")
+    if owner.get("status") != "active":
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "拥有者用户已停用，不能作为应用 owner")
+    org_id = (body.org_id or "").strip() or None
+    if org_id and repo.get_org_row(org_id) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "组织不存在")
+    try:
+        scopes = app_scope.normalize_scopes(body.scopes)
+    except ValueError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+    qm = _app_quota_field("quota_messages_per_day", body.quota_messages_per_day)
+    qs = _app_quota_field("quota_searches_per_day", body.quota_searches_per_day)
+    app = repo.create_app(body.name, body.owner_id, org_id=org_id,
+                          description=body.description, scopes=scopes,
+                          quota_messages_per_day=qm, quota_searches_per_day=qs)
+    _admin_audit("app_create", app["id"],
+                 f"name={app['name']} owner={body.owner_id} org={org_id or '-'} scopes={scopes}")
+    return {"app": _ser(app), "quota": app_quota_state(app)}
+
+
+@app.get("/v1/apps/{app_id}", dependencies=[Depends(auth.require_admin)])
+async def apps_detail(app_id: str):
+    """应用详情：信息 + Key 列表（无哈希）+ 配额快照 + 近 30 天用量/成本。"""
+    try:
+        app = repo.get_app_or_raise(app_id)
+    except repo.NotFound:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "应用不存在")
+    keys = [_app_key_public(k) for k in repo.list_app_keys(app_id)]
+    return {"app": _ser(app), "keys": keys, "quota": app_quota_state(app),
+            "usage": _app_cost_view(app_id, 30)}
+
+
+@app.patch("/v1/apps/{app_id}", dependencies=[Depends(auth.require_admin)])
+async def apps_update(app_id: str, body: AppUpdateIn):
+    """更新应用名称/描述/归属组织/scope/启停/应用级配额（部分更新）。"""
+    try:
+        cur = repo.get_app_or_raise(app_id)
+    except repo.NotFound:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "应用不存在")
+    raw = body.model_dump(exclude_unset=True)
+    if not raw:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "没有可更新的字段")
+    new: Dict[str, Any] = {}
+    if "name" in raw:
+        nm = str(raw["name"] or "").strip()
+        if not nm or len(nm) > 128:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "name 不能为空且不超过 128 字")
+        new["name"] = nm
+    if "description" in raw:
+        new["description"] = str(raw["description"] or "").strip()[:256]
+    if "org_id" in raw:
+        org_id = str(raw["org_id"] or "").strip() or None
+        if org_id and repo.get_org_row(org_id) is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "组织不存在")
+        new["org_id"] = org_id
+    if "scopes" in raw:
+        try:
+            new["scopes"] = app_scope.normalize_scopes(raw["scopes"] or "")
+        except ValueError as e:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+    if "status" in raw:
+        st = str(raw["status"] or "").strip()
+        if st not in repo.APP_STATUSES:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "status 必须是 active / disabled 之一")
+        new["status"] = st
+    for qk in ("quota_messages_per_day", "quota_searches_per_day"):
+        if qk in raw:
+            new[qk] = _app_quota_field(qk, raw[qk])
+    changed = {k: [cur.get(k), v] for k, v in new.items() if cur.get(k) != v}
+    updated = repo.update_app(app_id, new) if new else cur
+    if changed:
+        diff = "; ".join(f"{k}:{old}->{val}" for k, (old, val) in changed.items())
+        _admin_audit("app_update", app_id, diff)
+    return {"app": _ser(updated), "changed": changed, "quota": app_quota_state(updated)}
+
+
+@app.delete("/v1/apps/{app_id}", dependencies=[Depends(auth.require_admin)])
+async def apps_delete(app_id: str):
+    """删除应用（同时删除其全部 Key；usage/tasks 历史账本保留 app_id 不删）。"""
+    row = repo.delete_app(app_id)
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "应用不存在")
+    _admin_audit("app_delete", app_id, f"name={row.get('name')} owner={row.get('owner_id')}")
+    return {"status": "deleted", "app_id": app_id}
+
+
+@app.post("/v1/apps/{app_id}/keys", dependencies=[Depends(auth.require_admin)])
+async def apps_create_key(app_id: str, body: AppKeyCreateIn):
+    """为应用签发新 Key（mj_app_ 前缀）。明文只返回这一次，库里只存哈希。"""
+    try:
+        app = repo.get_app_or_raise(app_id)
+    except repo.NotFound:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "应用不存在")
+    if app.get("status") != "active":
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "应用已停用，不能签发 Key")
+    ttl = _app_ttl_field("expires_in_days", body.expires_in_days)
+    res = repo.create_app_key(app_id, body.label, ttl)
+    kid = res["key"]["id"]
+    _admin_audit("app_key_create", app_id,
+                 f"key={kid} label={body.label or '-'} expires_in_days={ttl if ttl is not None else '默认'}")
+    return {"api_key": res["api_key"], "key": _app_key_public(res["key"]),
+            "note": "明文只显示这一次（服务端只存哈希）"}
+
+
+@app.get("/v1/apps/{app_id}/keys", dependencies=[Depends(auth.require_admin)])
+async def apps_list_keys(app_id: str):
+    """应用的全部 Key（仅前缀/标签/状态/过期/最后使用时间；绝无明文与哈希）。"""
+    try:
+        repo.get_app_or_raise(app_id)
+    except repo.NotFound:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "应用不存在")
+    keys = [_app_key_public(k) for k in repo.list_app_keys(app_id)]
+    return {"count": len(keys), "keys": keys}
+
+
+@app.post("/v1/apps/{app_id}/keys/{key_id}/rotate",
+          dependencies=[Depends(auth.require_admin)])
+async def apps_rotate_key(app_id: str, key_id: str, body: AppKeyRotateIn):
+    """轮换应用 Key：旧 Key 进入宽限期（默认 MJ_KEY_GRACE_HOURS），宽限期后可切流。"""
+    try:
+        repo.get_app_or_raise(app_id)
+    except repo.NotFound:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "应用不存在")
+    ttl = _app_ttl_field("expires_in_days", body.expires_in_days)
+    grace = body.grace_hours
+    if grace is not None:
+        try:
+            grace = int(grace)
+        except (TypeError, ValueError):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "grace_hours 必须是整数")
+        if grace < 0 or grace > 8760:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "grace_hours 必须在 0~8760 之间")
+    try:
+        plain = repo.rotate_app_key(app_id, key_id, ttl, grace)
+    except repo.NotFound:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "应用 Key 不存在")
+    except ValueError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+    _admin_audit("app_key_rotate", app_id,
+                 f"key={key_id} grace_hours={grace if grace is not None else '默认'}")
+    return {"api_key": plain,
+            "key": _app_key_public(repo.get_app_key_row(app_id, key_id) or {}),
+            "note": "明文只显示这一次；旧 Key 在宽限期内仍可用，之后自动失效"}
+
+
+@app.delete("/v1/apps/{app_id}/keys/{key_id}", dependencies=[Depends(auth.require_admin)])
+async def apps_revoke_key(app_id: str, key_id: str):
+    """吊销应用 Key（立即失效，含宽限期旧 Key；记录保留可审计）。"""
+    try:
+        repo.get_app_or_raise(app_id)
+        row = repo.revoke_app_key(app_id, key_id)
+    except repo.NotFound as e:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(e))
+    _admin_audit("app_key_revoke", app_id, f"key={key_id}")
+    return {"status": "revoked", "key": _app_key_public(row)}
+
+
+@app.get("/v1/apps/{app_id}/usage", dependencies=[Depends(auth.require_admin)])
+async def apps_usage(app_id: str, since_days: int = 30):
+    """应用用量与成本：调用次数（按 kind）、token 按模型、估算成本、配额快照。"""
+    try:
+        app = repo.get_app_or_raise(app_id)
+    except repo.NotFound:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "应用不存在")
+    return {"app_id": app_id, "name": app.get("name") or "",
+            "quota": app_quota_state(app),
+            "usage": _app_cost_view(app_id, since_days)}
+
+
+# ---------------------------------------------------------------------------
 # Prompt 资产与发布（D1-2）：版本 / 灰度 / 回滚 + 审计
 #
 # 为什么是「资产」：提示词改一个词就影响全量回答；放进代码=每次变更都要发版，
@@ -615,10 +935,8 @@ class PromptCanaryIn(BaseModel):
 
 
 def _prompt_audit(action: str, key: str, detail: str) -> None:
-    """Prompt 发布动作落审计（actor 取任一活跃管理员；没有管理员账号则跳过）。"""
-    actor = repo.any_active_admin_id()
-    if actor:
-        repo.add_audit(actor, action, target=key, detail=f"by=admin; {detail}")
+    """Prompt 发布动作落审计（与 /v1/apps 共用 _admin_audit）。"""
+    _admin_audit(action, key, detail)
 
 
 def _prompt_err(e: Exception) -> HTTPException:
@@ -938,6 +1256,7 @@ async def send_message(session_id: str, body: SendMessageIn,
     sess, tier, query, effort, model, replay_id = _prepare_message_request(
         user, session_id, body)
     org_id = tenant.get("org_id") or ""
+    app_id = (user.get("_app") or {}).get("id") or ""
 
     # 何时自动转异步：research 档实测 125 秒，远超网关与浏览器超时，同步必死。
     # 手动 async=true 则任何档都能转。
@@ -950,8 +1269,9 @@ async def send_message(session_id: str, body: SendMessageIn,
         if replay_id is not None:
             return await _dispatch_async(user, session_id, query, tier, model,
                                          reuse_user_message=True, force_new=True,
-                                         org_id=org_id)
-        return await _dispatch_async(user, session_id, query, tier, model, org_id=org_id)
+                                         org_id=org_id, app_id=app_id)
+        return await _dispatch_async(user, session_id, query, tier, model,
+                                     org_id=org_id, app_id=app_id)
 
     try:
         if replay_id is not None:
@@ -1001,13 +1321,14 @@ async def stream_message(session_id: str, body: SendMessageIn,
     if want_async:
         import json as _json
         org_id = tenant.get("org_id") or ""
+        app_id = (user.get("_app") or {}).get("id") or ""
         if replay_id is not None:
             resp = await _dispatch_async(user, session_id, query, tier, model,
                                          reuse_user_message=True, force_new=True,
-                                         org_id=org_id)
+                                         org_id=org_id, app_id=app_id)
         else:
             resp = await _dispatch_async(user, session_id, query, tier, model,
-                                         org_id=org_id)
+                                         org_id=org_id, app_id=app_id)
         payload = _json.loads(resp.body.decode("utf-8"))
         async def _task_stream():
             yield ("event: task\n"
@@ -1085,7 +1406,7 @@ async def _dispatch_async(user: Dict, session_id: str, content: str, tier: str,
                           model: str = "",
                           reuse_user_message: bool = False,
                           force_new: bool = False,
-                          org_id: str = ""):
+                          org_id: str = "", app_id: str = ""):
     """
     建任务并派发。
 
@@ -1096,11 +1417,12 @@ async def _dispatch_async(user: Dict, session_id: str, content: str, tier: str,
 
     org_id：租户上下文（P7）。任务行会持久化它，Celery worker 取出后重新绑定，
     保证 research 等异步消耗仍记到租户共享池账上（ContextVar 过不了队列）。
+    app_id：应用归属（D3-4），同样落任务行，worker 重启应用上下文后用量记到应用账本。
     """
     row, reused = await tasks.create(user, session_id, content, tier, model=model,
                                      force_new=force_new,
                                      reuse_user_message=reuse_user_message,
-                                     org_id=org_id or None)
+                                     org_id=org_id or None, app_id=app_id or None)
     payload = {
         "async": True,
         "reused": reused,          # True = 命中幂等键，复用了已有任务
@@ -1133,7 +1455,8 @@ async def create_task(body: CreateTaskIn, user: Dict = Depends(rate_limit),
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     model = _check_model(body.model)
     return await _dispatch_async(user, body.session_id, body.content, tier, model,
-                                 org_id=tenant.get("org_id") or "")
+                                 org_id=tenant.get("org_id") or "",
+                                 app_id=(user.get("_app") or {}).get("id") or "")
 
 
 @app.get("/v1/tasks")
@@ -1236,7 +1559,8 @@ async def resume_task(task_id: str, body: ResumeTaskIn,
 # ---------------------------------------------------------------------------
 @app.post("/v1/sessions/{session_id}/files")
 async def upload_file(session_id: str, file: UploadFile = File(...),
-                      user: Dict = Depends(rate_limit)):
+                      user: Dict = Depends(rate_limit),
+                      _tenant: Dict = Depends(tenant_scope)):
     try:
         repo.get_session(user["id"], session_id)
     except repo.NotFound:
@@ -1334,7 +1658,7 @@ async def remove_file(file_id: str, user: Dict = Depends(auth.current_user)):
 @app.get("/v1/usage")
 async def usage(user: Dict = Depends(auth.current_user),
                 tenant: Dict = Depends(tenant_scope)):
-    """累计用量 + 当日配额快照（个人层 + 可选租户层，带 X-Org-Id 时给出组织共享池）。"""
+    """累计用量 + 当日配额快照（个人层 + 可选租户层 + 应用 Key 时的应用层）。"""
     summary = repo.usage_summary(user["id"])
     state = quota_state(user, tenant)
     u = state["user"]
@@ -1351,9 +1675,11 @@ async def usage(user: Dict = Depends(auth.current_user),
                       "searches": u["searches"]["used"]},
             "user": u,
             "org": state["org"],
+            # D3-4：应用 Key 调用时返回应用层配额（与个人层独立记账）
+            "app": state["app"],
         },
-        "note": "每日配额硬限流已生效：个人配额（按 user）+ 租户共享池（X-Org-Id 上下文，按 org）；"
-                "0 = 不限制，NULL 配置 = 继承平台默认",
+        "note": "每日配额硬限流已生效：个人配额（按 user）+ 租户共享池（X-Org-Id 或应用绑定组织）+ "
+                "应用配额（应用 Key，按 app）；0 = 不限制，NULL 配置 = 继承平台默认",
     }
 
 
