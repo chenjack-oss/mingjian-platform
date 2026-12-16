@@ -1,0 +1,18 @@
+# -*- coding: utf-8 -*-
+"""服务层（application layer，三笔债之一：API 不再直连仓储）。
+
+分层约定（`tests/test_service_layer.py` 用 AST/守卫钉住）：
+  - **API 层** `src/api/server.py`：只做 HTTP 关心的事 —— 鉴权依赖、Pydantic 出入参、
+    状态码/响应序列化；**不再直接写业务规则，也不再直连 repo**（存量 repo 调用只降不升）。
+  - **服务层** `src/services/`：业务规则 / 校验 / 审计 / 事务边界，抛 `ServiceError`
+    子类（`NotFoundError` / `BadRequestError` / `ForbiddenError` / `ConflictError`），
+    由 API 层注册的异常处理器统一映射成 HTTP 响应；**不 import fastapi**（可脱离 HTTP 单测）。
+  - **仓储层** `src/db/repo.py`：唯一数据访问入口。
+
+已迁移域：
+  - `users_service`：用户创建 / 列表 / Key 轮换 / 字段更新（含最后管理员保护 + 审计）
+  - `apps_service`：接入方应用 CRUD / Key 生命周期（签发·轮换·吊销）/ 用量成本视图 / 配额与预算字段
+公共层：
+  - `errors`（领域异常）、`audit`（管理员/用户审计统一出口）、`common`（序列化 + 脱敏视图）、
+    `validation`（预算与配额字段校验，API 与服务共用）
+"""
