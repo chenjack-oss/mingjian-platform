@@ -33,3 +33,13 @@ class NotFoundError(ServiceError):
 
 class ConflictError(ServiceError):
     status_code = 409
+
+
+class GoneError(ServiceError):
+    """资源记录存在但底层实体已丢失（如文件记录在、磁盘文件没了）。"""
+    status_code = 410
+
+
+class PayloadTooLargeError(ServiceError):
+    """请求体 / 上传文件超过大小上限。"""
+    status_code = 413

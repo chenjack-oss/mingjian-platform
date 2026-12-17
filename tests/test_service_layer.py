@@ -3,11 +3,12 @@
 
 背景：`src/api/server.py` 曾 2300+ 行、176 处 `repo.` 直接调用 —— 业务规则、校验、
 审计全写在路由里，接第二个业务域时权限/配额/审计只能复制粘贴。已拆出
-users / apps / orgs（组织·成员·租户配额·部门树）/ sessions（会话·消息重放·反馈）/ data 五个域 +
+users / apps / orgs（组织·成员·租户配额·部门树）/ sessions（会话·消息重放·反馈）/
+files（上传文件）/ usage（用量成本）/ memories / audit / tasks / data 等全部域 +
 公共 errors/audit/common/validation/quota_service：
   - 路由只做 HTTP 关心的事（鉴权依赖 / Pydantic 出入参 / 响应透传）；
   - 服务层不 import fastapi，抛 ServiceError 子类，由 API 层异常处理器统一映射；
-  - `server.py` 的 repo 调用数设**只降不升**的天花板（25），新域必须写服务层。
+  - `server.py` 的 repo 调用数设**只降不升**的天花板（0），API 层不再 import repo。
 """
 import ast
 import re
@@ -20,7 +21,7 @@ from src.identity.namespace import make_thread_id
 ROOT = Path(__file__).resolve().parents[1]
 SERVICES = ROOT / "src" / "services"
 SERVER_PY = ROOT / "src" / "api" / "server.py"
-REPO_CALL_CEILING = 25       # 2026-12-17 会话/消息/反馈域迁出后 61 → 25；只能降不能升
+REPO_CALL_CEILING = 0        # 2026-12-17 全部域迁出后 25 → 0；只能降不能升
 
 
 @pytest.fixture(autouse=True)
@@ -101,6 +102,24 @@ def test_api_repo_debt_ratchet_only_goes_down():
     for phrase in ("无权访问该会话", "只能对用户消息重新生成或编辑重问",
                    "原消息内容为空，无法重新生成", "无权评价该消息"):
         assert phrase in sess_src and phrase not in src, phrase
+    # 第四刀：文件 / 用量 / 记忆 / 审计 / 任务五域也全部进服务层，API 不再 import repo
+    assert "import repo" not in src
+    files_src = (SERVICES / "files_service.py").read_text(encoding="utf-8")
+    usage_src = (SERVICES / "usage_service.py").read_text(encoding="utf-8")
+    mem_src = (SERVICES / "memories_service.py").read_text(encoding="utf-8")
+    audit_src = (SERVICES / "audit_service.py").read_text(encoding="utf-8")
+    tasks_src = (SERVICES / "tasks_service.py").read_text(encoding="utf-8")
+    assert "repo.add_file(" in files_src and "repo.add_usage(" in files_src
+    assert "repo.token_usage(" in usage_src and "repo.usage_summary(" in usage_src
+    assert "repo.delete_memory(" in mem_src and "repo.list_memories(" in mem_src
+    assert "repo.list_audit(" in audit_src
+    assert "repo.add_audit(" in tasks_src and "tasks.cancel(" in tasks_src
+    for phrase in ("文件记录存在但磁盘上已丢失", "文件不存在"):
+        assert phrase in files_src and phrase not in src, phrase
+    for phrase in ("仅管理员可查看全部审计日志", "记忆不存在或无权删除"):
+        assert phrase not in src, phrase
+    for phrase in ("任务不存在", "不支持重跑", "不支持续跑", "任务无法取消"):
+        assert phrase in tasks_src and phrase not in src, phrase
 
 
 def test_users_service_validation_errors_and_last_admin_guard():
@@ -491,3 +510,172 @@ def test_sessions_service_lifecycle_replay_and_feedback():
     assert sessions_service.list_feedback(limit=10, rating=1)["count"] == 0
     lst = sessions_service.list_feedback(limit=9999, rating=-1)
     assert lst["count"] == 1 and lst["feedback"][0]["comment"] == "改主意了"
+
+def test_files_usage_memories_audit_services(tmp_path, monkeypatch):
+    """第四刀四域：文件上传/下载定位、用量成本、记忆列表删除、审计权限与过滤。"""
+    from src.config import settings
+    from src.db import repo
+    from src.services import (audit_service, files_service, memories_service,
+                              usage_service)
+    from src.services.errors import (ForbiddenError, GoneError, NotFoundError,
+                                     PayloadTooLargeError)
+
+    owner = repo.create_user("资源 owner", "employee")["user"]
+    other = repo.create_user("资源 other", "employee")["user"]
+    admin = repo.create_user("资源 admin", "admin")["user"]
+    owner_id, other_id, admin_id = owner["id"], other["id"], admin["id"]
+    sid = repo.create_session(owner_id, "文件会话")["id"]
+
+    # ---- 文件 ----
+    with pytest.raises(NotFoundError) as e0:
+        files_service.upload_file(owner_id, "s_missing", "a.pdf", b"x")
+    assert e0.value.detail == "会话不存在"
+    # Windows 反斜杠路径只保留 basename（防路径穿越）；落盘 + files 表 + upload 用量
+    out = files_service.upload_file(owner_id, sid, "C:\\dir\\报告.pdf", b"hello")
+    rec = out["file"]
+    assert rec["filename"] == "报告.pdf" and rec["size"] == 5 and rec["session_id"] == sid
+    assert Path(rec["storage_path"]).read_bytes() == b"hello"
+    assert repo.usage_summary(owner_id).get("upload") == 1
+    with pytest.raises(ForbiddenError):
+        files_service.upload_file(other_id, sid, "x.txt", b"x")
+    monkeypatch.setattr(settings, "max_upload_mb", 0)
+    with pytest.raises(PayloadTooLargeError) as e1:
+        files_service.upload_file(owner_id, sid, "big.bin", b"1")
+    assert e1.value.status_code == 413 and "文件超过 0MB 上限" in e1.value.detail
+    monkeypatch.undo()
+
+    assert [f["id"] for f in files_service.list_files(owner_id)["files"]] == [rec["id"]]
+    assert files_service.list_files(other_id)["files"] == []
+    assert files_service.list_files(owner_id, "s_other")["files"] == []
+    got = files_service.get_file_for_download(owner_id, rec["id"])
+    assert got["id"] == rec["id"]
+    # 不存在与越权统一 404「文件不存在」（不泄露存在性）
+    with pytest.raises(NotFoundError) as e2:
+        files_service.get_file_for_download(other_id, rec["id"])
+    assert e2.value.detail == "文件不存在"
+    with pytest.raises(NotFoundError) as e3:
+        files_service.get_file_for_download(owner_id, "f_missing")
+    assert e3.value.detail == "文件不存在"
+    Path(rec["storage_path"]).unlink()
+    with pytest.raises(GoneError) as e4:
+        files_service.get_file_for_download(owner_id, rec["id"])
+    assert e4.value.status_code == 410 and "磁盘上已丢失" in e4.value.detail
+
+    # ---- 用量与成本 ----
+    repo.add_usage(owner_id, "token_input", 1000, model="m-test")
+    repo.add_usage(owner_id, "token_output", 500, model="m-test")
+    assert usage_service.summary(owner_id)["token_input"] == 1000
+    monkeypatch.setattr(settings, "llm_price_input_per_million", 2.0)
+    monkeypatch.setattr(settings, "llm_price_output_per_million", 4.0)
+    cv = usage_service.cost_view(owner_id, since_days=30)
+    assert cv["totals"] == {"input_tokens": 1000, "output_tokens": 500, "cost": 0.004}
+    assert cv["by_model"][0]["model"] == "m-test" and cv["by_model"][0]["cost"] == 0.004
+    assert cv["prices"]["currency"] == "CNY"
+    monkeypatch.setattr(settings, "llm_price_input_per_million", 0.0)
+    monkeypatch.setattr(settings, "llm_price_output_per_million", 0.0)
+    cv0 = usage_service.cost_view(owner_id, since_days=9999)
+    assert cv0["since_days"] == 365 and cv0["totals"]["cost"] is None
+    assert "cost" not in cv0["by_model"][0]
+    # usage_view：个人层 + 租户/应用占位（tenant 为空字典）
+    uv = usage_service.usage_view({**owner, "role": "employee"}, {})
+    assert uv["user_id"] == owner_id and "user" in uv["quota"] and "app" in uv["quota"]
+    assert uv["quota"]["messages_per_day"] is not None
+
+    # ---- 长期记忆 ----
+    repo.upsert_memory(owner_id, "user", "fact", "喜欢简洁回答")
+    repo.upsert_memory(other_id, "user", "fact", "别人的记忆")
+    lst = memories_service.list_memories(owner_id, scope="user", limit=9999)
+    assert lst["count"] == 1 and lst["memories"][0]["content"] == "喜欢简洁回答"
+    assert memories_service.list_memories(owner_id, scope="org")["count"] == 0
+    mid = lst["memories"][0]["id"]
+    with pytest.raises(NotFoundError) as e5:
+        memories_service.delete_memory(other_id, mid)
+    assert e5.value.detail == "记忆不存在或无权删除"
+    with pytest.raises(NotFoundError):
+        memories_service.delete_memory(owner_id, "mem_missing")
+    deleted = memories_service.delete_memory(owner_id, mid)
+    assert deleted == {"status": "deleted", "memory_id": mid}
+    acts = [a["action"] for a in repo.list_audit(user_id=owner_id, limit=100)]
+    assert "memory_delete" in acts
+
+    # ---- 审计查询 ----
+    repo.add_audit(owner_id, "content_blocked", target="gate",
+                   detail='{"direction":"input","hits":1}')
+    repo.add_audit(other_id, "org_create", target="o_x", detail="name=x")
+    mine = audit_service.list_audit(owner, limit=50)
+    assert mine["scope"] == "self" and all(a["user_id"] == owner_id for a in mine["audit"])
+    with pytest.raises(ForbiddenError) as e6:
+        audit_service.list_audit(owner, limit=50, all_users=1)
+    assert e6.value.detail == "仅管理员可查看全部审计日志"
+    full = audit_service.list_audit(admin, limit=100, all_users=1)
+    assert full["scope"] == "all" and {a["user_id"] for a in full["audit"]} >= {owner_id, other_id}
+    filt = audit_service.list_audit(admin, limit=50, action="org_create", all_users=1)
+    assert filt["audit"] and all(a["action"] == "org_create" for a in filt["audit"])
+    blocked = audit_service.content_blocked(limit=9999)
+    assert any(i["action"] == "content_blocked" for i in blocked["items"])
+    assert audit_service.content_blocked(limit=0)["count"] >= 0
+
+
+def test_tasks_service_error_mapping_audit_and_conflicts(monkeypatch):
+    """第四刀任务域：不存在/越权 → 404 任务不存在；状态冲突 → 409；取消/续跑写审计。"""
+    import asyncio
+    from src.db import repo
+    from src.services import tasks_service
+    from src.services.errors import ConflictError, NotFoundError
+
+    owner = repo.create_user("任务 owner", "employee")["user"]
+    other = repo.create_user("任务 other", "employee")["user"]
+    sid = repo.create_session(owner["id"], "任务会话")["id"]
+
+    with pytest.raises(NotFoundError) as e0:
+        tasks_service.get_task(owner["id"], "t_missing")
+    assert e0.value.detail == "任务不存在"
+    with pytest.raises(NotFoundError) as e1:
+        tasks_service.get_task(other["id"], "t_missing")
+    assert e1.value.detail == "任务不存在"
+
+    done = repo.create_task(owner["id"], sid, "direct", "q-done")
+    repo.update_task(done["id"], status="success", result="ok")
+    got = tasks_service.get_task(owner["id"], done["id"])
+    assert got["id"] == done["id"] and got["status"] == "success"
+    with pytest.raises(NotFoundError) as e2:
+        tasks_service.get_task(other["id"], done["id"])
+    assert e2.value.detail == "任务不存在"
+
+    # 状态冲突统一 409（ConflictError），措辞保持原样
+    with pytest.raises(ConflictError) as e3:
+        asyncio.run(tasks_service.retry_task(owner["id"], done["id"]))
+    assert e3.value.status_code == 409 and "不支持重跑（仅 stalled/failure 可重跑）" in e3.value.detail
+    with pytest.raises(ConflictError) as e4:
+        tasks_service.cancel_task(owner["id"], done["id"])
+    assert "任务无法取消（already_finished）" in e4.value.detail
+    with pytest.raises(NotFoundError):
+        tasks_service.cancel_task(other["id"], done["id"])
+
+    # 取消成功写 task_cancel 审计（打桩 dispatch.cancel 避免依赖 broker）
+    pend = repo.create_task(owner["id"], sid, "direct", "q-pend")
+    monkeypatch.setattr(tasks_service.tasks, "cancel",
+                        lambda uid, tid: {"ok": True, "reason": "revoked", "status": "revoked"})
+    res = tasks_service.cancel_task(owner["id"], pend["id"])
+    assert res == {"status": "revoked", "task_id": pend["id"]}
+    acts = [(a["action"], a["target"]) for a in repo.list_audit(user_id=owner["id"], limit=50)]
+    assert ("task_cancel", pend["id"]) in acts
+
+    # 续跑状态冲突 / 成功写审计（打桩 dispatch.resume）
+    row = repo.get_task_for(owner["id"], pend["id"])
+    with pytest.raises(ConflictError) as e5:
+        asyncio.run(tasks_service.resume_task(owner["id"], pend["id"], True, ["a"]))
+    assert "不支持续跑（仅 interrupted 可续跑）" in e5.value.detail
+
+    async def _fake_resume(uid, tid, confirmation):
+        row2 = dict(repo.get_task_for(uid, tid))
+        row2["status"] = "interrupted"
+        return True, row2
+    monkeypatch.setattr(tasks_service.tasks, "resume", _fake_resume)
+    row2 = asyncio.run(tasks_service.resume_task(owner["id"], pend["id"], True, ["步骤1", "步骤2"]))
+    assert row2["status"] == "interrupted"
+    audits = repo.list_audit(user_id=owner["id"], limit=50)
+    tr = [a for a in audits if a["action"] == "task_resume"]
+    assert tr and tr[0]["detail"] == "confirmed=True, plan_count=2"
+    with pytest.raises(NotFoundError):
+        asyncio.run(tasks_service.resume_task(other["id"], pend["id"], True, None))

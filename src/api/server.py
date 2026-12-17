@@ -32,24 +32,21 @@ from src.cache import health as cache_health
 from src.cache import rate_remaining
 from src.config import settings
 from src.db import engine as dbeng
-from src.db import repo
 from src.governance import budget as budget_mod
-from src.identity import app_scope, auth, keys
+from src.identity import app_scope, auth
 from src.identity.namespace import make_thread_id, storage_dir
 from src.llm import model_catalog
 from src.routing.tiers import ALL_TIERS, AUTO, RESEARCH, TIER_META, resolve_tier
 from src.session import checkpointer, service, stream
 from src.tasks import dispatch as tasks
 
-from src.services import (apps_service, data_service, orgs_service,
-                          sessions_service, users_service)
+from src.services import (apps_service, audit_service, data_service,
+                          files_service, memories_service, orgs_service,
+                          sessions_service, tasks_service, usage_service,
+                          users_service)
 from src.services.audit import admin_audit as _admin_audit
-from src.services.common import (app_key_public as _app_key_public,
-                                 public_user as _public_user,
-                                 serialize_row as _ser,
-                                 serialize_rows as _ser_all)
+from src.services.common import public_user as _public_user
 from src.services.errors import ServiceError
-from src.services.quota_service import quota_state
 
 from src.observe.logging_setup import configure_logging, get_logger
 from src.observe import metrics as _metrics
@@ -153,9 +150,8 @@ async def _security_headers_mw(request, call_next):
 
 # ---------------------------------------------------------------------------
 # 序列化辅助：已迁至 src/services/common.py（服务层拆分，D10 后第一笔债）
-# 这里保留 `_ser` / `_ser_all` / `_public_user` 名称导入，兼容既有调用与测试。
+# API 层只保留 `_public_user`（/v1/me 响应脱敏），其余序列化在各自服务内完成。
 # ---------------------------------------------------------------------------
-# （import 见文件顶部 from src.services.common import ...）
 
 
 # ---------------------------------------------------------------------------
@@ -442,7 +438,7 @@ async def meta(user: Dict = Depends(auth.current_user)):
 
 @app.get("/v1/me")
 async def me(user: Dict = Depends(auth.current_user)):
-    out = {"user": _public_user(user), "usage": repo.usage_summary(user["id"]),
+    out = {"user": _public_user(user), "usage": usage_service.summary(user["id"]),
            "rate_remaining": round(rate_remaining(user["id"]), 2)}
     # 应用 Key 调用：返回应用身份与 scope（接入方自检「我是谁 / 能做什么」）
     app = user.get("_app")
@@ -679,8 +675,7 @@ async def content_gate_config():
 @app.get("/v1/content-gate/audit", dependencies=[Depends(auth.require_admin)])
 async def content_gate_audit(limit: int = 50):
     """最近的闸门拦截记录（content_blocked：direction / reason / hits，无原文）。"""
-    rows = repo.list_audit(action="content_blocked", limit=min(max(limit, 1), 500))
-    return {"count": len(rows), "items": rows}
+    return audit_service.content_blocked(limit)
 
 
 # ---------------------------------------------------------------------------
@@ -1219,13 +1214,9 @@ async def list_tasks(limit: int = 50, user: Dict = Depends(auth.current_user)):
 
 @app.get("/v1/tasks/{task_id}")
 async def get_task(task_id: str, user: Dict = Depends(auth.current_user)):
-    try:
-        row = tasks.get(user["id"], task_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "任务不存在")
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "任务不存在")
-    return {"task": tasks.public(row, with_result=True)}
+    """任务详情（不存在/越权统一 404，不泄露存在性）。"""
+    return {"task": tasks.public(tasks_service.get_task(user["id"], task_id),
+                                  with_result=True)}
 
 
 @app.post("/v1/tasks/{task_id}/retry")
@@ -1237,15 +1228,7 @@ async def retry_task(task_id: str, user: Dict = Depends(rate_limit)):
     `unacked` 里放回来（见 src/tasks/dispatch.py:retry 的说明）。
     所以"任务不丢"必须由应用层兜底 —— 这个接口就是那个兜底。
     """
-    try:
-        ok, row = await tasks.retry(user["id"], task_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "任务不存在")
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "任务不存在")
-    if not ok:
-        raise HTTPException(status.HTTP_409_CONFLICT,
-                            f"当前状态 {row['status']} 不支持重跑（仅 stalled/failure 可重跑）")
+    row = await tasks_service.retry_task(user["id"], task_id)
     payload = {"task": tasks.public(row, with_result=False)}
     if row["status"] == "success" and row.get("result"):
         payload["result"] = row["result"]
@@ -1255,18 +1238,8 @@ async def retry_task(task_id: str, user: Dict = Depends(rate_limit)):
 
 @app.delete("/v1/tasks/{task_id}")
 async def cancel_task(task_id: str, user: Dict = Depends(auth.current_user)):
-    try:
-        res = tasks.cancel(user["id"], task_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "任务不存在")
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "任务不存在")
-    if not res["ok"] and res["reason"] in ("already_finished", "eager_mode"):
-        # 409 而不是 200：客户端需要知道"我没撤回来"，否则会以为已经停了
-        raise HTTPException(status.HTTP_409_CONFLICT,
-                            f"任务无法取消（{res['reason']}），当前状态 {res['status']}")
-    repo.add_audit(user["id"], "task_cancel", target=task_id)
-    return {"status": res["status"], "task_id": task_id}
+    """取消任务（无法取消 → 409；成功写 task_cancel 审计）。"""
+    return tasks_service.cancel_task(user["id"], task_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1286,18 +1259,8 @@ async def resume_task(task_id: str, body: ResumeTaskIn,
     任务会停在 interrupted 状态等用户确认。用户提交 confirmed + 可选修改后的 plan，
     任务从断点继续执行（带着确认后的规划重新派发主图）。
     """
-    confirmation = {"confirmed": body.confirmed, "plan": body.plan or []}
-    try:
-        ok, row = await tasks.resume(user["id"], task_id, confirmation)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "任务不存在")
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "任务不存在")
-    if not ok:
-        raise HTTPException(status.HTTP_409_CONFLICT,
-                            f"当前状态 {row['status']} 不支持续跑（仅 interrupted 可续跑）")
-    repo.add_audit(user["id"], "task_resume", target=task_id,
-                   detail=f"confirmed={body.confirmed}, plan_count={len(body.plan or [])}")
+    row = await tasks_service.resume_task(user["id"], task_id,
+                                          body.confirmed, body.plan)
     payload = {"task": tasks.public(row, with_result=False)}
     if row["status"] == "success" and row.get("result"):
         payload["result"] = row["result"]
@@ -1312,48 +1275,22 @@ async def resume_task(task_id: str, body: ResumeTaskIn,
 async def upload_file(session_id: str, file: UploadFile = File(...),
                       user: Dict = Depends(rate_limit),
                       _tenant: Dict = Depends(tenant_scope)):
-    sessions_service.require_session(user["id"], session_id)
-
     data = await file.read()
-    max_bytes = settings.max_upload_mb * 1024 * 1024
-    if len(data) > max_bytes:
-        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                            f"文件超过 {settings.max_upload_mb}MB 上限")
-
-    directory = Path(storage_dir(settings.storage_root, user["id"], session_id))
-    directory.mkdir(parents=True, exist_ok=True)
-    fid = keys.new_id("file")
-    # 文件名只取 basename，防止 ../../ 这类路径穿越写进存储路径。
-    # 统一把反斜杠换成 `/`：Linux 上 os.path.basename 不认 Windows 分隔符
-    # （浏览器/客户端传 `C:\dir\a.pdf` 时整串会被当作文件名留下）。
-    safe_name = os.path.basename((file.filename or "unnamed").replace("\\", "/")) or "unnamed"
-    path = directory / f"{fid}_{safe_name}"
-    path.write_bytes(data)
-
-    rec = repo.add_file(user["id"], session_id, safe_name, str(path), len(data))
-    repo.add_usage(user["id"], "upload", 1, session_id=session_id)
-    return {"file": _ser(rec)}
+    return files_service.upload_file(user["id"], session_id, file.filename, data)
 
 
 @app.get("/v1/files")
 async def list_files(session_id: Optional[str] = None,
                      user: Dict = Depends(auth.current_user)):
-    return {"files": _ser_all(repo.list_files(user["id"], session_id))}
+    """当前用户的上传文件列表（可按会话过滤）。"""
+    return files_service.list_files(user["id"], session_id)
 
 
 @app.get("/v1/files/{file_id}/download")
 async def download_file(file_id: str, user: Dict = Depends(auth.current_user)):
-    try:
-        rec = repo.get_file(user["id"], file_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "文件不存在")
-    except repo.Forbidden:
-        # 别人的文件一律当不存在，不泄露"它确实存在"
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "文件不存在")
-    p = Path(rec["storage_path"])
-    if not p.exists():
-        raise HTTPException(status.HTTP_410_GONE, "文件记录存在但磁盘上已丢失")
-    return FileResponse(p, filename=rec["filename"])
+    """下载上传文件（不存在/越权统一 404；磁盘丢失 410 由 files_service 抛出）。"""
+    rec = files_service.get_file_for_download(user["id"], file_id)
+    return FileResponse(Path(rec["storage_path"]), filename=rec["filename"])
 
 
 @app.get("/v1/sessions/{session_id}/artifacts/{filename}")
@@ -1394,28 +1331,7 @@ async def remove_file(file_id: str, user: Dict = Depends(auth.current_user)):
 async def usage(user: Dict = Depends(auth.current_user),
                 tenant: Dict = Depends(tenant_scope)):
     """累计用量 + 当日配额快照（个人层 + 可选租户层 + 应用 Key 时的应用层）。"""
-    summary = repo.usage_summary(user["id"])
-    state = quota_state(user, tenant)
-    u = state["user"]
-    return {
-        "user_id": user["id"],
-        "summary": summary,
-        "quota": {
-            # 兼容旧字段：个人配额生效值（已含按用户覆盖）
-            "searches_per_day": u["searches"]["limit"],
-            "messages_per_day": u["messages"]["limit"],
-            "source": {"messages": u["messages"]["source"],
-                       "searches": u["searches"]["source"]},
-            "today": {"messages": u["messages"]["used"],
-                      "searches": u["searches"]["used"]},
-            "user": u,
-            "org": state["org"],
-            # D3-4：应用 Key 调用时返回应用层配额（与个人层独立记账）
-            "app": state["app"],
-        },
-        "note": "每日配额硬限流已生效：个人配额（按 user）+ 租户共享池（X-Org-Id 或应用绑定组织）+ "
-                "应用配额（应用 Key，按 app）；0 = 不限制，NULL 配置 = 继承平台默认",
-    }
+    return usage_service.usage_view(user, tenant)
 
 
 @app.get("/v1/stats/overview")
@@ -1443,45 +1359,7 @@ async def cost(user: Dict = Depends(auth.current_user, ), since_days: int = 30):
     token 数来自 usage 表的客观记账；金额按配置单价（每百万 token 元）换算。
     未配置单价（=0）时只报 token 数，cost 为 null —— 绝不编造金额。
     """
-    since_days = max(1, min(since_days, 365))
-    per_model = repo.token_usage(user["id"], since_days=since_days)
-
-    ip = settings.llm_price_input_per_million
-    op = settings.llm_price_output_per_million
-    has_price = ip > 0 or op > 0
-
-    total_input = total_output = 0
-    cost_by_model = []
-    for model, bucket in per_model.items():
-        it = bucket["input_tokens"]
-        ot = bucket["output_tokens"]
-        total_input += it
-        total_output += ot
-        entry = {"model": model, "input_tokens": it, "output_tokens": ot}
-        if has_price:
-            entry["cost"] = round((it * ip + ot * op) / 1_000_000, 6)
-        cost_by_model.append(entry)
-
-    total_cost = None
-    if has_price:
-        total_cost = round((total_input * ip + total_output * op) / 1_000_000, 6)
-
-    return {
-        "user_id": user["id"],
-        "since_days": since_days,
-        "prices": {
-            "input_per_million": ip,
-            "output_per_million": op,
-            "currency": "CNY",
-        },
-        "totals": {
-            "input_tokens": total_input,
-            "output_tokens": total_output,
-            "cost": total_cost,
-        },
-        "by_model": cost_by_model,
-        "note": "未配置单价时 cost 为 null，仅报客观 token 数",
-    }
+    return usage_service.cost_view(user["id"], since_days)
 
 
 # ---------------------------------------------------------------------------
@@ -1491,22 +1369,13 @@ async def cost(user: Dict = Depends(auth.current_user, ), since_days: int = 30):
 async def memories_list(user: Dict = Depends(auth.current_user),
                         scope: str = "user", limit: int = 50):
     """列出当前用户的长期记忆（scope=user）。组织级记忆 scope=org（P-4 多级租户后开放）。"""
-    mems = repo.list_memories(user["id"], scope=scope, limit=max(1, min(limit, 200)))
-    return {
-        "user_id": user["id"],
-        "scope": scope,
-        "count": len(mems),
-        "memories": mems,
-    }
+    return memories_service.list_memories(user["id"], scope, limit)
 
 
 @app.delete("/v1/memories/{memory_id}")
 async def memories_delete(memory_id: str, user: Dict = Depends(auth.current_user)):
-    ok = repo.delete_memory(user["id"], memory_id)
-    if not ok:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "记忆不存在或无权删除")
-    repo.add_audit(user["id"], "memory_delete", target=memory_id)
-    return {"status": "deleted", "memory_id": memory_id}
+    """删除一条长期记忆（仅 owner；写 memory_delete 审计）。"""
+    return memories_service.delete_memory(user["id"], memory_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1520,13 +1389,7 @@ async def audit_log(limit: int = 200, action: Optional[str] = None, all: int = 0
     普通用户显式传 all=1 返回 403（而不是静默降成只看自己 —— 那会让调用方
     误以为看到了全部日志）。
     """
-    if all:
-        if (user.get("role") or "") != "admin":
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "仅管理员可查看全部审计日志")
-        rows = repo.list_audit(user_id=None, limit=limit, action=action)
-        return {"count": len(rows), "audit": rows, "scope": "all"}
-    rows = repo.list_audit(user_id=user["id"], limit=limit, action=action)
-    return {"count": len(rows), "audit": rows, "scope": "self"}
+    return audit_service.list_audit(user, limit=limit, action=action, all_users=all)
 
 
 # ---------------------------------------------------------------------------
