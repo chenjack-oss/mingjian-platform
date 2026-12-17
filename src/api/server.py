@@ -55,8 +55,22 @@ logger = get_logger(__name__)
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
 
+def _docs_urls():
+    """FastAPI 文档端点开关：生产环境关闭 /docs、/redoc、/openapi.json。
+
+    2026-12-17 实测：线上 nginx 只代理 `/mj/`，但 `/mj/docs` 匿名返回 200 —— 应用根路径下的
+    文档端点被原样代理出去了，等于把全部路由、请求体 schema、枚举值公开给公网（`/openapi.json` 同）。
+    与 `_cors_policy` 同思路：生产 fail-closed、抽成纯函数才可单测；本地/测试默认保留（开发要看）。
+    """
+    prod = (os.getenv("MJ_ENV") or "").strip().lower() in ("prod", "production")
+    if prod:
+        return {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    return {"docs_url": "/docs", "redoc_url": "/redoc", "openapi_url": "/openapi.json"}
+
+
 app = FastAPI(title="明辨平台", version=__version__,
-              description="P1 身份与会话层 + P2 执行核 + P3 异步任务/缓存/限流")
+              description="P1 身份与会话层 + P2 执行核 + P3 异步任务/缓存/限流",
+              **_docs_urls())
 
 
 @app.exception_handler(ServiceError)
