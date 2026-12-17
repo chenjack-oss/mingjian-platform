@@ -4,6 +4,20 @@
 
 ## 已修复
 
+### 2026-12-17 · 第三十三轮：服务层拆分第二刀——组织 / 成员 / 租户配额 / 部门树迁入 `orgs_service`（三笔债之一续，已修）
+- **问题核实**：第一刀只迁了用户与接入方应用两域。组织域（`server.py` 约 360 行）仍直连 repo：组织 CRUD、成员与角色、租户配额 `GET/PATCH /v1/orgs/{id}/quota`、部门树 CRUD、成员归部门、组织预算视图，且内联 `_require_org_admin` / `_org_quota_payload` 两个私有助手被多个路由复制调用。
+- **新增 `src/services/orgs_service.py`**（19 个函数，不 import fastapi）：
+  - 权限守卫：`_require_org_admin`（非成员或非 owner/admin → `ForbiddenError` 403）、`_require_member`（非成员/不存在一律 `ForbiddenError`，不泄漏组织存在性）；owner 保护（不可改角色/移除/仅 owner 可删组织）沿用 repo 层约束并映射成 403。
+  - 组织与成员：`list_orgs / create_org / get_org_detail / delete_org / add_member / update_member / remove_member / org_usage`（用量按 `MJ_LLM_PRICE_*` 估算成本）。
+  - 租户配额：`org_quota_payload / org_quota_get / org_quota_update`（成员可读但看不到成员消耗明细；仅 owner/admin 可改；显式 null=继承平台默认、0=不限、0~10000000 校验；写 `org_quota_update` 审计）。
+  - 部门树：`list_departments / create_department / update_department / delete_department / assign_department_member / remove_department_member`（预算字段校验复用 `services.validation`；审计 `dept_*`）。
+  - 预算视图：`org_budgets_view`（仅 owner/admin，否则 403；V1 直接 `budget_mod.org_budget_states`）。
+- **API 层**：19 个路由变薄（只留依赖注入 + Pydantic 模型 + 调用服务）；`org_quota_update` 传 `body.model_dump(exclude_unset=True)` 保留「显式 null 清覆盖」语义；删除 `_require_org_admin`、`_org_quota_payload` 内联副本；`server.py` 改为从 `src.services.quota_service` 导入 `quota_state`。
+- **成效**：`server.py` **2,025 → 1,796 行（-229）**，`repo.` 直连 **130 → 61（-69）**，`REPO_CALL_CEILING` **130 → 61**。
+- **测试**：`tests/test_service_layer.py` 增至 6 条（新增 `test_orgs_service_isolation_quota_departments_and_audit`：越权 403 不泄漏 / 成员只读·管理员可写 / owner 保护 / 配额显式 null 与校验 / 预算视图权限 / 部门删除约束 / 成员归部门 / 公开视图无哈希 / 10 个审计动作齐全；ratchet 守卫补 orgs_service 关键 repo 调用与 4 个审计动作只存在于服务层）；全量 **411 项**（本地 410 passed + 1 skipped）+ 13 脚本自检。
+- **仓库卫生**：移除误入库的 `.workbuddy/memory/*`（3 个文件，PUBLIC 仓）并 `.gitignore` 忽略 `.workbuddy/`。
+- **诚实边界**：会话/消息编排、会话编辑重问、反馈、任务、文件、记忆、用量统计、`/v1/me` 概览、内容闸门审计查询等域仍 ~61 处 repo 直连留在 server.py，后续逐域迁移并继续下调天花板。
+
 ### 2026-12-17 · 第三十二轮：自助数据治理——删除联动清理 + 个人数据导出 / 一键清空（P2，已修）
 - **问题核实（两处真实缺陷 + 一处缺口）**：①`repo.delete_session` 只删 `messages/files/sessions`，残留 `feedback`（`message_id` → `messages.id` 外键）与 `tasks`（`session_id` → `sessions.id` 外键）——生产 Postgres 上带反馈或任务的会话**删不掉（FK violation）**；SQLite 不报错但留孤儿行；磁盘上传文件/生成产物目录不删；`memories.source_session` 派生记忆与 `memory_extracts` 不删（会话删了事实仍会被召回注入）；删除无审计。②`DELETE /v1/files/{id}` 删盘删库但无审计。③没有用户自助的数据导出/清空入口。
 - **服务层** `src/services/data_service.py`（API 不再直连 repo，新增路由零 repo 调用）：

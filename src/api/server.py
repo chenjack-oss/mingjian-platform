@@ -41,18 +41,14 @@ from src.routing.tiers import ALL_TIERS, AUTO, RESEARCH, TIER_META, resolve_tier
 from src.session import checkpointer, service, stream
 from src.tasks import dispatch as tasks
 
-from src.services import apps_service, data_service, users_service
+from src.services import apps_service, data_service, orgs_service, users_service
 from src.services.audit import admin_audit as _admin_audit
 from src.services.common import (app_key_public as _app_key_public,
                                  public_user as _public_user,
                                  serialize_row as _ser,
                                  serialize_rows as _ser_all)
 from src.services.errors import ServiceError
-from src.services.quota_service import (app_quota_state, org_quota_state,
-                                        quota_state, KINDS)
-from src.services.validation import (budget_action as _budget_action,
-                                     budget_cny as _budget_cny,
-                                     budget_tokens as _budget_tokens)
+from src.services.quota_service import quota_state
 
 from src.observe.logging_setup import configure_logging, get_logger
 from src.observe import metrics as _metrics
@@ -648,11 +644,7 @@ async def budgets_all():
 @app.get("/v1/orgs/{org_id}/budgets")
 async def org_budgets(org_id: str, user: Dict = Depends(auth.current_user)):
     """组织内部门预算 + 归属该组织的应用预算（费用敏感：仅 owner/admin 可看）。"""
-    try:
-        _require_org_admin(org_id, user["id"])
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅 owner/admin 可查看组织预算")
-    return budget_mod.org_budget_states(org_id)
+    return orgs_service.org_budgets_view(user["id"], org_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1610,10 +1602,8 @@ async def audit_log(limit: int = 200, action: Optional[str] = None, all: int = 0
 
 
 # ---------------------------------------------------------------------------
-# 多租户（P-6）：组织 + 成员。叠加式，个人数据私有 + 组织能力显式共享。
-#
-# 隔离：查组织详情/成员/用量都必须先确认"当前用户是成员"，否则 403。
-# 越权一律 403（不返回 404），避免"组织是否存在"的信息泄漏。
+# 多租户（P-6）：组织 + 成员 / 租户配额 / 部门树 —— 路由薄层，规则与审计在 orgs_service
+# 隔离红线：查详情/成员/用量/部门先确认成员（越权 403 不泄露存在性）；写操作落审计 org_*/dept_*。
 # ---------------------------------------------------------------------------
 class OrgCreateIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
@@ -1628,212 +1618,12 @@ class MemberUpdateIn(BaseModel):
     role: str = Field(..., pattern="^(admin|member)$")
 
 
-@app.get("/v1/orgs")
-async def orgs_list(user: Dict = Depends(auth.current_user)):
-    """列出当前用户所属的组织（含角色）。"""
-    orgs = repo.list_orgs(user["id"])
-    return {"count": len(orgs), "orgs": orgs}
-
-
-@app.post("/v1/orgs")
-async def orgs_create(body: OrgCreateIn, user: Dict = Depends(auth.current_user)):
-    """创建组织，创建者自动成为 owner。"""
-    org = repo.create_org(user["id"], body.name)
-    repo.add_audit(user["id"], "org_create", target=org["id"], detail=f"name={body.name}")
-    return {"org": org}
-
-
-@app.get("/v1/orgs/{org_id}")
-async def org_detail(org_id: str, user: Dict = Depends(auth.current_user)):
-    """组织详情 + 成员列表。非成员 403。"""
-    try:
-        org = repo.get_org(user["id"], org_id)
-        members = repo.list_members(org_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "组织不存在")
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该组织")
-    return {"org": org, "members": members}
-
-
-@app.delete("/v1/orgs/{org_id}")
-async def org_delete(org_id: str, user: Dict = Depends(auth.current_user)):
-    """删除组织。仅 owner 可删。"""
-    try:
-        repo.delete_org(user["id"], org_id)
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅组织 owner 可删除组织")
-    repo.add_audit(user["id"], "org_delete", target=org_id)
-    return {"status": "deleted", "org_id": org_id}
-
-
-@app.post("/v1/orgs/{org_id}/members")
-async def org_add_member(org_id: str, body: MemberAddIn,
-                         user: Dict = Depends(auth.current_user)):
-    """邀请成员加入。仅 owner/admin 可操作。"""
-    try:
-        _require_org_admin(org_id, user["id"])
-        repo.add_member(org_id, body.user_id, body.role)
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅 owner/admin 可管理成员")
-    except ValueError as e:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
-    repo.add_audit(user["id"], "org_add_member", target=org_id,
-                   detail=f"member={body.user_id}, role={body.role}")
-    return {"status": "added", "org_id": org_id, "user_id": body.user_id}
-
-
-@app.patch("/v1/orgs/{org_id}/members/{member_id}")
-async def org_update_member(org_id: str, member_id: str, body: MemberUpdateIn,
-                            user: Dict = Depends(auth.current_user)):
-    """改成员角色（admin/member）。仅 owner/admin 可操作；owner 不可被改。"""
-    try:
-        _require_org_admin(org_id, user["id"])
-        repo.update_member_role(org_id, member_id, body.role)
-    except repo.Forbidden as e:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, str(e))
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "成员不存在")
-    except ValueError as e:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
-    repo.add_audit(user["id"], "org_update_member", target=org_id,
-                   detail=f"member={member_id}, role={body.role}")
-    return {"status": "updated", "org_id": org_id, "user_id": member_id, "role": body.role}
-
-
-@app.delete("/v1/orgs/{org_id}/members/{member_id}")
-async def org_remove_member(org_id: str, member_id: str,
-                            user: Dict = Depends(auth.current_user)):
-    """移除成员。仅 owner/admin 可操作；owner 不可被移除。"""
-    try:
-        _require_org_admin(org_id, user["id"])
-        repo.remove_member(org_id, member_id)
-    except repo.Forbidden as e:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, str(e))
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "成员不存在")
-    repo.add_audit(user["id"], "org_remove_member", target=org_id, detail=f"member={member_id}")
-    return {"status": "removed", "org_id": org_id, "user_id": member_id}
-
-
-@app.get("/v1/orgs/{org_id}/usage")
-async def org_usage(org_id: str, since_days: int = 30,
-                    user: Dict = Depends(auth.current_user)):
-    """组织级 token 用量聚合（所有成员汇总）。非成员 403。"""
-    try:
-        repo.get_org(user["id"], org_id)
-        per_model = repo.org_token_usage(org_id, since_days=since_days)
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该组织")
-    ip = settings.llm_price_input_per_million
-    op = settings.llm_price_output_per_million
-    has_price = ip > 0 or op > 0
-    total_input = total_output = 0
-    by_model = []
-    for model, bucket in per_model.items():
-        it, ot = bucket["input_tokens"], bucket["output_tokens"]
-        total_input += it
-        total_output += ot
-        entry = {"model": model, "input_tokens": it, "output_tokens": ot}
-        if has_price:
-            entry["cost"] = round((it * ip + ot * op) / 1_000_000, 6)
-        by_model.append(entry)
-    total_cost = round((total_input * ip + total_output * op) / 1_000_000, 6) if has_price else None
-    return {
-        "org_id": org_id,
-        "since_days": since_days,
-        "member_count": len(repo.org_member_ids(org_id)),
-        "totals": {"input_tokens": total_input, "output_tokens": total_output,
-                   "cost": total_cost},
-        "by_model": by_model,
-    }
-
-
-# ---------------------------------------------------------------------------
-# 租户配额（P7）：组织级每日共享池配置 + 当日用量
-#
-# 语义：成员带 X-Org-Id 的请求同时消耗「个人配额」与「组织共享池」；
-#   个人工作区（不带 X-Org-Id）只消耗个人配额，不进组织账。
-#   配置值 NULL=继承平台默认；0=不限制；>0=每日上限；按 UTC 日界重置。
-# 权限：成员可读（透明知道池子多大、还剩多少）；仅 owner/admin 可改（并落审计）。
-# ---------------------------------------------------------------------------
 class OrgQuotaIn(BaseModel):
     """组织配额部分更新：显式 null = 继承平台默认；0 = 不限制；正数 = 上限。"""
     quota_messages_per_day: Optional[int] = None
     quota_searches_per_day: Optional[int] = None
 
 
-def _org_quota_payload(org: Dict[str, Any], role: str, include_members: bool) -> Dict[str, Any]:
-    payload = org_quota_state(org)
-    payload["name"] = org.get("name", "")
-    payload["my_role"] = role or "member"
-    payload["can_edit"] = role in ("owner", "admin")
-    if include_members and payload["can_edit"]:
-        # 谁在消耗共享池：仅 owner/admin 可见（普通成员只看到池子的总量）
-        payload["members_today"] = repo.usage_today_org_members(org["id"], KINDS)
-    return payload
-
-
-@app.get("/v1/orgs/{org_id}/quota")
-async def org_quota_get(org_id: str, user: Dict = Depends(auth.current_user)):
-    """组织配额与今日共享池用量。组织成员可读；成员消耗明细仅 owner/admin 可见。"""
-    try:
-        org = repo.get_org(user["id"], org_id)
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该组织")
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "组织不存在")
-    membership = repo.get_membership(org_id, user["id"]) or {}
-    return _org_quota_payload(org, membership.get("role") or "member", include_members=True)
-
-
-@app.patch("/v1/orgs/{org_id}/quota")
-async def org_quota_update(org_id: str, body: OrgQuotaIn,
-                           user: Dict = Depends(auth.current_user)):
-    """修改组织每日共享池上限（仅 owner/admin）。显式 null=继承默认，0=不限制。"""
-    try:
-        _require_org_admin(org_id, user["id"])
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅组织 owner/admin 可修改租户配额")
-    cur = repo.get_org_row(org_id)
-    if cur is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "组织不存在")
-    raw = body.model_dump(exclude_unset=True)
-    if not raw:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "没有可更新的字段")
-
-    new: Dict[str, Any] = {}
-    for qk in ("quota_messages_per_day", "quota_searches_per_day"):
-        if qk not in raw:
-            continue
-        qv = raw[qk]
-        if qv is None:
-            new[qk] = None          # 清除覆盖 → 继承平台默认
-            continue
-        try:
-            qv = int(qv)
-        except (TypeError, ValueError):
-            raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                                f"{qk} 必须是整数（0=不限制，null=继承平台默认）")
-        if qv < 0 or qv > 10_000_000:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                                f"{qk} 必须在 0~10000000 之间（0=不限制，null=继承平台默认）")
-        new[qk] = qv
-
-    changed = {k: [cur.get(k), v] for k, v in new.items() if cur.get(k) != v}
-    org = repo.update_org_quota(org_id, new) if new else cur
-    if changed:
-        diff = "; ".join(f"{k}:{old}->{val}" for k, (old, val) in changed.items())
-        repo.add_audit(user["id"], "org_quota_update", target=org_id, detail=diff)
-    membership = repo.get_membership(org_id, user["id"]) or {}
-    payload = _org_quota_payload(org, membership.get("role") or "admin", include_members=True)
-    payload["changed"] = changed
-    return payload
-
-
-# ---------------------------------------------------------------------------
-# 部门树（departments）：组织内部门 CRUD + 成员归部门
-# ---------------------------------------------------------------------------
 class DeptCreateIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
     parent_id: Optional[str] = None
@@ -1852,131 +1642,112 @@ class DeptAssignIn(BaseModel):
     user_id: str = Field(..., min_length=1)
 
 
+@app.get("/v1/orgs")
+async def orgs_list(user: Dict = Depends(auth.current_user)):
+    """列出当前用户所属的组织（含角色）。"""
+    return orgs_service.list_orgs(user["id"])
+
+
+@app.post("/v1/orgs")
+async def orgs_create(body: OrgCreateIn, user: Dict = Depends(auth.current_user)):
+    """创建组织，创建者自动成为 owner。"""
+    return orgs_service.create_org(user["id"], body.name)
+
+
+@app.get("/v1/orgs/{org_id}")
+async def org_detail(org_id: str, user: Dict = Depends(auth.current_user)):
+    """组织详情 + 成员列表。非成员 403。"""
+    return orgs_service.get_org_detail(user["id"], org_id)
+
+
+@app.delete("/v1/orgs/{org_id}")
+async def org_delete(org_id: str, user: Dict = Depends(auth.current_user)):
+    """删除组织。仅 owner 可删。"""
+    return orgs_service.delete_org(user["id"], org_id)
+
+
+@app.post("/v1/orgs/{org_id}/members")
+async def org_add_member(org_id: str, body: MemberAddIn,
+                         user: Dict = Depends(auth.current_user)):
+    """邀请成员加入。仅 owner/admin 可操作。"""
+    return orgs_service.add_member(org_id, user["id"], body.user_id, body.role)
+
+
+@app.patch("/v1/orgs/{org_id}/members/{member_id}")
+async def org_update_member(org_id: str, member_id: str, body: MemberUpdateIn,
+                            user: Dict = Depends(auth.current_user)):
+    """改成员角色（admin/member）。仅 owner/admin 可操作；owner 不可被改。"""
+    return orgs_service.update_member(org_id, member_id, user["id"], body.role)
+
+
+@app.delete("/v1/orgs/{org_id}/members/{member_id}")
+async def org_remove_member(org_id: str, member_id: str,
+                            user: Dict = Depends(auth.current_user)):
+    """移除成员。仅 owner/admin 可操作；owner 不可被移除。"""
+    return orgs_service.remove_member(org_id, member_id, user["id"])
+
+
+@app.get("/v1/orgs/{org_id}/usage")
+async def org_usage(org_id: str, since_days: int = 30,
+                    user: Dict = Depends(auth.current_user)):
+    """组织级 token 用量聚合（所有成员汇总）。非成员 403。"""
+    return orgs_service.org_usage(user["id"], org_id, since_days)
+
+
+@app.get("/v1/orgs/{org_id}/quota")
+async def org_quota_get(org_id: str, user: Dict = Depends(auth.current_user)):
+    """组织配额与今日共享池用量。组织成员可读；成员消耗明细仅 owner/admin 可见。"""
+    return orgs_service.org_quota_get(user["id"], org_id)
+
+
+@app.patch("/v1/orgs/{org_id}/quota")
+async def org_quota_update(org_id: str, body: OrgQuotaIn,
+                           user: Dict = Depends(auth.current_user)):
+    """修改组织每日共享池上限（仅 owner/admin）。显式 null=继承默认，0=不限制。"""
+    return orgs_service.org_quota_update(user["id"], org_id,
+                                         body.model_dump(exclude_unset=True))
+
+
 @app.get("/v1/orgs/{org_id}/departments")
 async def org_departments(org_id: str, user: Dict = Depends(auth.current_user)):
     """组织部门树（按 path 先序）+ 每个部门成员数。组织成员可读。"""
-    try:
-        repo.get_org(user["id"], org_id)
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该组织")
-    depts = repo.list_departments(org_id)
-    return {"count": len(depts), "departments": depts}
+    return orgs_service.list_departments(user["id"], org_id)
 
 
 @app.post("/v1/orgs/{org_id}/departments")
 async def org_create_department(org_id: str, body: DeptCreateIn,
                                 user: Dict = Depends(auth.current_user)):
     """新建部门（可选父部门）。仅组织 owner/admin 可操作。"""
-    try:
-        _require_org_admin(org_id, user["id"])
-        dept = repo.create_department(org_id, body.name, body.parent_id)
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅 owner/admin 可管理部门")
-    except repo.NotFound as e:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(e))
-    except ValueError as e:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
-    repo.add_audit(user["id"], "dept_create", target=dept["id"],
-                   detail=f"org={org_id}, name={dept['name']}, parent={dept.get('parent_id')}")
-    return {"department": dept}
+    return orgs_service.create_department(user["id"], org_id, body.name, body.parent_id)
 
 
 @app.patch("/v1/orgs/{org_id}/departments/{dept_id}")
 async def org_update_department(org_id: str, dept_id: str, body: DeptUpdateIn,
                                 user: Dict = Depends(auth.current_user)):
-    """改名 / 移动部门（移动会改写整棵子树的物化路径）。仅 owner/admin。"""
-    raw = body.model_dump(exclude_unset=True)
-    if not raw:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "没有可更新的字段")
-    # D5-6 预算字段（"__unset__"=未传；None=清除预算）
-    try:
-        b_cny = _budget_cny(raw["budget_cny"]) if "budget_cny" in raw else "__unset__"
-        b_tok = _budget_tokens(raw["budget_tokens"]) if "budget_tokens" in raw else "__unset__"
-        b_act = _budget_action(raw["budget_action"]) if "budget_action" in raw else "__unset__"
-    except ValueError as e:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
-    try:
-        _require_org_admin(org_id, user["id"])
-        dept = repo.update_department(
-            org_id, dept_id,
-            name=raw.get("name") if "name" in raw else None,
-            parent_id=(raw["parent_id"] if "parent_id" in raw else "__unset__"),
-            budget_cny=b_cny, budget_tokens=b_tok, budget_action=b_act,
-        )
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅 owner/admin 可管理部门")
-    except repo.NotFound as e:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(e))
-    except ValueError as e:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
-    detail = "; ".join(f"{k}={raw[k]}" for k in raw)
-    repo.add_audit(user["id"], "dept_update", target=dept_id,
-                   detail=f"org={org_id}; {detail}")
-    return {"department": dept}
+    """改名 / 移动部门（移动会改写整棵子树的物化路径） / 月度预算。仅 owner/admin。"""
+    return orgs_service.update_department(user["id"], org_id, dept_id,
+                                          body.model_dump(exclude_unset=True))
 
 
 @app.delete("/v1/orgs/{org_id}/departments/{dept_id}")
 async def org_delete_department(org_id: str, dept_id: str,
                                 user: Dict = Depends(auth.current_user)):
     """删除部门：要求无子部门且无成员（避免把用户挂到不存在的部门）。"""
-    try:
-        _require_org_admin(org_id, user["id"])
-        repo.delete_department(org_id, dept_id)
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅 owner/admin 可管理部门")
-    except repo.NotFound as e:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(e))
-    except ValueError as e:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
-    repo.add_audit(user["id"], "dept_delete", target=dept_id, detail=f"org={org_id}")
-    return {"status": "deleted", "dept_id": dept_id}
+    return orgs_service.delete_department(user["id"], org_id, dept_id)
 
 
 @app.post("/v1/orgs/{org_id}/departments/{dept_id}/members")
 async def org_assign_department(org_id: str, dept_id: str, body: DeptAssignIn,
                                 user: Dict = Depends(auth.current_user)):
     """把组织成员分配到部门（写 users.dept_id，ABAC 部门判定立即生效）。"""
-    try:
-        _require_org_admin(org_id, user["id"])
-        u = repo.assign_user_department(org_id, dept_id, body.user_id)
-    except repo.Forbidden as e:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, str(e))
-    except repo.NotFound as e:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(e))
-    except ValueError as e:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
-    repo.add_audit(user["id"], "dept_assign_member", target=dept_id,
-                   detail=f"org={org_id}, member={body.user_id}")
-    return {"status": "assigned", "dept_id": dept_id, "user_id": body.user_id,
-            "user": _public_user(u)}
+    return orgs_service.assign_department_member(user["id"], org_id, dept_id, body.user_id)
 
 
 @app.delete("/v1/orgs/{org_id}/departments/{dept_id}/members/{member_id}")
 async def org_remove_department_member(org_id: str, dept_id: str, member_id: str,
                                        user: Dict = Depends(auth.current_user)):
     """把成员从本部门移除（只清 dept_id，不退出组织）。"""
-    try:
-        _require_org_admin(org_id, user["id"])
-        u = repo.remove_user_department(org_id, dept_id, member_id)
-    except repo.Forbidden as e:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, str(e))
-    except repo.NotFound as e:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(e))
-    except ValueError as e:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
-    repo.add_audit(user["id"], "dept_remove_member", target=dept_id,
-                   detail=f"org={org_id}, member={member_id}")
-    return {"status": "removed", "dept_id": dept_id, "user_id": member_id,
-            "user": _public_user(u)}
-
-
-def _require_org_admin(org_id: str, user_id: str) -> None:
-    """确认 user 在 org 里是 owner 或 admin；否则 Forbidden。"""
-    role = repo.get_membership(org_id, user_id)
-    if role is None:
-        raise repo.Forbidden(f"无权访问组织: {org_id}")
-    if role["role"] not in ("owner", "admin"):
-        raise repo.Forbidden("仅 owner/admin 可管理成员")
+    return orgs_service.remove_department_member(user["id"], org_id, dept_id, member_id)
 
 
 # ---------------------------------------------------------------------------

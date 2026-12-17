@@ -36,3 +36,6 @@ build*.log
 pytest-of-*/
 .pytest_cache/
 junit-*.xml
+
+# 本地 Agent 工作记录（不属于代码）
+.workbuddy/
