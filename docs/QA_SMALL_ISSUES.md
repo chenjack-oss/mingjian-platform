@@ -4,6 +4,19 @@
 
 ## 已修复
 
+### 2026-12-17 · 第三十五轮：服务层拆分第四刀（收官）——文件 / 用量成本 / 长期记忆 / 审计查询 / 异步任务迁出 API，`server.py` 零 `repo` 直连（三笔债之一完成，已修）
+- **问题核实**：第三刀后 `server.py` 仍有 25 处 `repo.` 直连，且这些域同样把校验/异常映射/审计写在路由里：任务四个路由各自 `try/except repo.NotFound/Forbidden` + 状态冲突拼 409；文件上传把大小上限、路径穿越防护、落盘、记账写在一个路由；`/v1/cost` 的成本换算逻辑与 `orgs_service.org_usage` 重复；`/v1/audit` 的 `all=1` 权限判断与内容闸门审计查询散落在路由。
+- **新增五个服务模块**（均不 import fastapi/core 依赖，可脱离 HTTP 单测）：
+  - `src/services/files_service.py`：`upload_file`（会话归属 → 大小上限 `PayloadTooLargeError` 413 → basename 规范化（兼容反斜杠）→ 落盘 → `files` 表 + `upload` 用量）、`list_files`（按用户隔离）、`get_file_for_download`（不存在与越权统一 404「文件不存在」；记录在但磁盘丢失 `GoneError` 410）。
+  - `src/services/usage_service.py`：`summary`、`usage_view`（个人 / 租户 / 应用三层配额快照与兼容字段）、`cost_view`（`since_days` 收敛 1~365；按模型聚合 token；按 `MJ_LLM_PRICE_*` 估算成本，未配置单价 cost=null 不编造）。
+  - `src/services/memories_service.py`：`list_memories`（scope 过滤、limit 收敛 1~200）、`delete_memory`（仅 owner；删不到统一 404「记忆不存在或无权删除」；写 `memory_delete` 审计）。
+  - `src/services/audit_service.py`：`list_audit`（默认只看本人；普通用户 `all=1` → 403「仅管理员可查看全部审计日志」不静默降级；管理员查全量）、`content_blocked`（只读、limit 收敛 1~500）。
+  - `src/services/tasks_service.py`：`get_task`（不存在/越权统一 404「任务不存在」）、`retry_task`（仅 stalled/failure，否则 409）、`cancel_task`（already_finished / eager_mode → 409「任务无法取消」；成功写 `task_cancel` 审计）、`resume_task`（仅 interrupted，否则 409；写 `task_resume` 审计含 confirmed/plan_count）。派发仍由 `src/tasks/dispatch.py` 负责。
+- **公共层与 API 层清理**：`errors.py` 新增 `GoneError`（410）与 `PayloadTooLargeError`（413）；`server.py` 删除 `from src.db import repo` 与不再使用的 `_ser/_ser_all/_app_key_public/quota_state/keys` 导入；`/v1/me`、`/v1/usage`、`/v1/cost`、`/v1/memories*`、`/v1/audit`、`/v1/content-gate/audit`、`/v1/files*`、`/v1/tasks*` 共 14 个路由变薄。
+- **成效**：`server.py` **1,724 → 1,587 行（-137；累计 2,356 → 1,587，-769）**，`repo.` 直连 **25 → 0（累计 176 → 0）**，`REPO_CALL_CEILING` **25 → 0**，ratchet 测试同时断言 API 不再 `import repo`。
+- **测试**：`tests/test_service_layer.py` 增至 9 条（新增文件/用量成本/记忆/审计四域行为与任务域映射/409/审计两条）；受影响 90 项测试（含 1 skipped）全过；全量 **414 项**（本地 413 passed + 1 skipped）+ 13 脚本自检。
+- **诚实边界**：`src/api/quota.py` 的 `check_quota` 是 FastAPI 依赖仍留 API 层（状态计算已在 `quota_service`）；`/v1/sessions/{id}/resume` 的 checkpointer 探测、`/v1/meta` 能力探测、`/v1/prompts` 发布动作属 API 编排或资产存储，不经 `repo`；`/v1/stats/overview` 经 `ops_stats` 聚合；任务派发仍封装在 `src/tasks/dispatch.py`。
+
 ### 2026-12-17 · 第三十四轮：服务层拆分第三刀——会话 / 消息重放 / 反馈迁入 `sessions_service`（三笔债之一续，已修）
 - **问题核实**：前两刀迁走用户/应用/组织/数据治理四域后，`server.py` 里会话域仍直连 repo 约 30 处，且每个路由各自 `try/except repo.NotFound/Forbidden` 映射 HTTP——`get_session` 的「不存在 404 / 越权 403」口径在创建、列表、详情、更新、resume、任务创建、上传文件、产物下载 8 处重复；重新生成/编辑重问的「消息归属+角色+空内容」校验与破坏性截断（改正文+删其后消息）混在路由里。
 - **新增 `src/services/sessions_service.py`（不 import fastapi）**：
