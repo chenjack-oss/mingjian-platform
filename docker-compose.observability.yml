@@ -10,18 +10,31 @@
 # ## 用法
 #
 #   docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
-#   Grafana      http://localhost:3000   （admin / 见 GRAFANA_ADMIN_PASSWORD）
-#   Prometheus   http://localhost:9090   （Alerts 页可看 4 类 6 条告警状态）
+#   Grafana      http://localhost:3300   （admin / 见 GRAFANA_ADMIN_PASSWORD）
+#   Prometheus   http://localhost:9090   （Alerts 页可看 5 类 8 条告警状态）
 #   Alertmanager http://localhost:9093   （分组/静默/抑制；接通知见 alertmanager.yml）
 #
 # ## 端口暴露（D7 收紧）
 #
-# 9090 / 9093 / 3000 默认只绑 **127.0.0.1**（本机访问）：监控面板与告警管理能读到全部
+# 9090 / 9093 / 3300 默认只绑 **127.0.0.1**（本机访问）：监控面板与告警管理能读到全部
 # 指标、也能改数据源/静默告警，不该默认暴露到公网。远程看请用 SSH 隧道
-#    ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 -L 9093:127.0.0.1:9093 ubuntu@host
-# 确有内网直连需求时再自行把 ports 改成 "0.0.0.0:3000:3000" 并配防火墙。
-# 🔴 Grafana 默认口令必须改（GRAFANA_ADMIN_PASSWORD）；它不只是一个看图工具，
-#    能读到全部指标，也能被改成任意数据源。
+#    ssh -L 3300:127.0.0.1:3300 -L 9090:127.0.0.1:9090 -L 9093:127.0.0.1:9093 ubuntu@host
+# 确有内网直连需求时再自行把 ports 改成 "0.0.0.0:3300:3000" 并配防火墙。
+#
+# ## 为什么 Grafana 的宿主机端口是 3300 而不是 3000
+#
+# 3000 是共享宿主机上最抢手的端口之一 —— 同机 Langfuse web 就占着 127.0.0.1:3000。
+# host:3000 已被占用时 overlay 直接 bind 失败、整个监控栈起不来；
+# 映射宿主机 3300 → 容器 3000 避开冲突，又不改 Grafana 自身监听端口。
+#
+# ## Grafana 口令的容器变量名（2026-12-17 上线踩到的坑）
+#
+# Grafana 官方镜像只认 `GF_SECURITY_ADMIN_USER` / `GF_SECURITY_ADMIN_PASSWORD`。
+# 此前这里写成 `GRAFANA_ADMIN_PASSWORD`：它**不报错、也不生效**，容器里仍是 admin/admin。
+# `.env` 里继续写 GRAFANA_ADMIN_PASSWORD 没问题（compose 用它做 ${} 变量替换），
+# 但传进容器必须用 GF_ 前缀。启动后用 `curl -u admin:<pw> 127.0.0.1:3300/api/health`
+# 验收：默认口令返回 401、新口令返回 200 才算真生效。
+# 🔴 Grafana 不只是一个看图工具，能读全部指标、也能被改成任意数据源，口令必须改。
 
 services:
   prometheus:
@@ -36,9 +49,15 @@ services:
       - --storage.tsdb.retention.time=15d
       # 允许热重载配置（改完 prometheus.yml 不需要重启容器）
       - --web.enable-lifecycle
+      # 让 prometheus.yml 里 external_labels 的 ${OBS_ENV} 真正被环境变量替换；
+      # 不开这项，带出去的外部标签（告警/联邦）是字面量 ${OBS_ENV}，分不清哪台机器
+      - --enable-feature=expand-external-labels
+    environment:
+      # 默认 local（本机开发）；线上 .env 里 MJ_ENV=production 即自动落成 env: production
+      OBS_ENV: ${MJ_ENV:-local}
     volumes:
       - ./deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      # D7：告警规则（4 类 6 条）挂进容器，规则改完 POST /-/reload 或重启即生效
+      # D7：告警规则（5 类 8 条）挂进容器，规则改完 POST /-/reload 或重启即生效
       - ./deploy/observability/alerts.yml:/etc/prometheus/alerts.yml:ro
       - promdata:/prometheus
     ports:
@@ -57,7 +76,9 @@ services:
     command:
       - --config.file=/etc/alertmanager/alertmanager.yml
       - --storage.path=/alertmanager
-      - --web.enable-lifecycle
+      # 注意：不要加 --web.enable-lifecycle —— 那是 Prometheus 的 flag，Alertmanager v0.27
+      # 不认（会直接 "unknown long flag" 退出、容器重启循环，2026-12-17 首次真启动才发现）。
+      # Alertmanager 的配置热载走它自带的 `POST /-/reload`（或 SIGHUP），不需要额外开关。
     volumes:
       - ./deploy/observability/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - alertdata:/alertmanager
@@ -70,8 +91,9 @@ services:
     image: grafana/grafana:11.4.0
     container_name: mj-grafana
     environment:
-      GRAFANA_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GRAFANA_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me-before-exposing}
+      # 必须 GF_ 前缀：Grafana 镜像只认 GF_SECURITY_ADMIN_*，其它名字静默不生效（见文件头）
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me-before-exposing}
       # 关掉注册与遥测：内网工具没有开放注册的理由
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
@@ -82,7 +104,8 @@ services:
       - ./deploy/observability/grafana/dashboards:/etc/grafana/dashboards:ro
       - grafanadata:/var/lib/grafana
     ports:
-      - "127.0.0.1:3000:3000"
+      # 宿主机 3300 → 容器 3000（同机 Langfuse web 已占 127.0.0.1:3000，见文件头）
+      - "127.0.0.1:3300:3000"
     depends_on:
       - prometheus
     networks: [mjnet]
