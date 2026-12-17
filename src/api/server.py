@@ -41,7 +41,8 @@ from src.routing.tiers import ALL_TIERS, AUTO, RESEARCH, TIER_META, resolve_tier
 from src.session import checkpointer, service, stream
 from src.tasks import dispatch as tasks
 
-from src.services import apps_service, data_service, orgs_service, users_service
+from src.services import (apps_service, data_service, orgs_service,
+                          sessions_service, users_service)
 from src.services.audit import admin_audit as _admin_audit
 from src.services.common import (app_key_public as _app_key_public,
                                  public_user as _public_user,
@@ -828,12 +829,7 @@ async def _prepare_message_request(user: Dict, session_id: str, body: SendMessag
     返回 (sess, tier, query, effort, model, replay_message_id, gate_in)。
     replay_message_id 为 None 表示普通发送；否则表示复用该 user 消息（不重复落库）。
     """
-    try:
-        sess = repo.get_session(user["id"], session_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该会话")
+    sess = sessions_service.require_session(user["id"], session_id)
 
     if body.regenerate_of is not None and body.edit_of is not None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST,
@@ -844,27 +840,8 @@ async def _prepare_message_request(user: Dict, session_id: str, body: SendMessag
     if body.regenerate_of is not None or body.edit_of is not None:
         is_edit = body.edit_of is not None
         replay_id = int(body.edit_of if is_edit else body.regenerate_of)
-        try:
-            msg = repo.get_message(user["id"], replay_id)
-        except repo.NotFound:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "消息不存在")
-        except repo.Forbidden:
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "无权操作该消息")
-        if msg["session_id"] != session_id:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "消息不存在")
-        if msg["role"] != "user":
-            raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                                "只能对用户消息重新生成或编辑重问")
-        if is_edit:
-            query = (body.content or "").strip()
-            if not query:
-                raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                                    "编辑重问需要提供新的 content")
-            edit_content = query
-        else:
-            query = (msg.get("content") or "").strip()
-            if not query:
-                raise HTTPException(status.HTTP_400_BAD_REQUEST, "原消息内容为空，无法重新生成")
+        query, edit_content = sessions_service.resolve_replay(
+            user["id"], session_id, replay_id, is_edit, body.content)
     else:
         query = (body.content or "").strip()
         if not query:
@@ -894,16 +871,9 @@ async def _prepare_message_request(user: Dict, session_id: str, body: SendMessag
         if edit_content is not None:
             edit_content = query
 
-    # 校验全部通过后才做破坏性变更（编辑正文 + 截断旧回答/后续轮次）
+    # 校验全部通过后才做破坏性变更（编辑正文 + 截断旧回答/后续轮次）—— 在 sessions_service
     if replay_id is not None:
-        try:
-            if edit_content is not None:
-                repo.update_message_content(user["id"], replay_id, edit_content)
-            repo.delete_messages_after(user["id"], session_id, replay_id)
-        except (repo.NotFound, repo.Forbidden) as e:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "消息不存在") from e
-        except ValueError as e:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
+        sessions_service.apply_replay(user["id"], session_id, replay_id, edit_content)
 
     return sess, tier, query, effort, model, replay_id, gate_in
 
@@ -936,30 +906,20 @@ class FeedbackIn(BaseModel):
 
 @app.post("/v1/sessions")
 async def create_session(body: CreateSessionIn, user: Dict = Depends(auth.current_user)):
-    if body.preferred_tier not in [AUTO, *ALL_TIERS]:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                            f"preferred_tier 必须是 auto 或 {ALL_TIERS}")
-    sess = repo.create_session(user["id"], body.title, body.preferred_tier)
-    return {"session": _ser(sess), "thread_id": make_thread_id(user["id"], sess["id"])}
+    """新建会话（创建者即 owner；preferred_tier 校验在 sessions_service）。"""
+    return sessions_service.create_session(user["id"], body.title, body.preferred_tier)
 
 
 @app.get("/v1/sessions")
 async def list_sessions(status_filter: Optional[str] = None,
                         user: Dict = Depends(auth.current_user)):
-    return {"sessions": _ser_all(repo.list_sessions(user["id"], status_filter))}
+    return sessions_service.list_sessions(user["id"], status_filter)
 
 
 @app.get("/v1/sessions/{session_id}")
 async def get_session(session_id: str, user: Dict = Depends(auth.current_user)):
-    try:
-        sess = repo.get_session(user["id"], session_id)
-        msgs = repo.list_messages(user["id"], session_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该会话")
-    return {"session": _ser(sess), "messages": _ser_all(msgs),
-            "thread_id": make_thread_id(user["id"], session_id)}
+    """会话详情 + 消息列表 + thread_id（归属校验与序列化在 sessions_service）。"""
+    return sessions_service.get_session_detail(user["id"], session_id)
 
 
 @app.get("/v1/sessions/{session_id}/resume")
@@ -976,15 +936,8 @@ async def resume_session(session_id: str, user: Dict = Depends(auth.current_user
     现在（会话恢复阶段）不碰任务级 interrupt；P-3 会在这里返回 checkpoint_id
     与 interrupt_payload，实现从断点续跑。
     """
-    try:
-        sess = repo.get_session(user["id"], session_id)
-        msgs = repo.list_messages(user["id"], session_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该会话")
-
-    thread_id = make_thread_id(user["id"], session_id)
+    detail = sessions_service.get_session_detail(user["id"], session_id)
+    thread_id = detail["thread_id"]
     resumable = False
     cp_kind = "unknown"
     cp_state = None
@@ -1009,8 +962,8 @@ async def resume_session(session_id: str, user: Dict = Depends(auth.current_user
         pass
 
     return {
-        "session": _ser(sess),
-        "messages": _ser_all(msgs),
+        "session": detail["session"],
+        "messages": detail["messages"],
         "thread_id": thread_id,
         "resumable": resumable,
         "checkpointer": cp_kind,
@@ -1023,13 +976,8 @@ async def resume_session(session_id: str, user: Dict = Depends(auth.current_user
 @app.patch("/v1/sessions/{session_id}")
 async def patch_session(session_id: str, body: UpdateSessionIn,
                         user: Dict = Depends(auth.current_user)):
-    try:
-        sess = repo.update_session(user["id"], session_id, **body.model_dump())
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该会话")
-    return {"session": _ser(sess)}
+    """部分更新会话（title / status / preferred_tier）。"""
+    return sessions_service.update_session(user["id"], session_id, body.model_dump())
 
 
 @app.delete("/v1/sessions/{session_id}")
@@ -1177,24 +1125,15 @@ async def stream_message(session_id: str, body: SendMessageIn,
 @app.post("/v1/messages/{message_id}/feedback")
 async def submit_feedback(message_id: int, body: FeedbackIn,
                           user: Dict = Depends(auth.current_user)):
-    if body.rating not in (1, -1):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "rating 必须是 1 或 -1")
-    try:
-        fb = repo.add_feedback(user["id"], message_id, body.rating,
-                               body.comment.strip(), body.reason_tag.strip())
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "消息不存在")
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权评价该消息")
-    return {"feedback": fb}
+    """提交 👍 / 👎 反馈（rating 校验、裁剪与归属校验在 sessions_service）。"""
+    return sessions_service.add_feedback(user["id"], message_id, body.rating,
+                                         body.comment, body.reason_tag)
 
 
 @app.get("/v1/feedback", dependencies=[Depends(auth.require_admin)])
 async def list_feedback(limit: int = 100, rating: Optional[int] = None):
-    if rating not in (None, 1, -1):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "rating 只能是 1 / -1")
-    rows = repo.list_feedback(limit=min(max(limit, 1), 500), rating=rating)
-    return {"count": len(rows), "feedback": rows}
+    """管理侧反馈列表（新→旧）；limit 收敛 1~500，rating 只认 1 / -1。"""
+    return sessions_service.list_feedback(limit, rating)
 
 
 # ---------------------------------------------------------------------------
@@ -1248,12 +1187,7 @@ async def _dispatch_async(user: Dict, session_id: str, content: str, tier: str,
 async def create_task(body: CreateTaskIn, user: Dict = Depends(rate_limit),
                       tenant: Dict = Depends(tenant_scope),
                       _quota: Dict = Depends(check_quota)):
-    try:
-        sess = repo.get_session(user["id"], body.session_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该会话")
+    sess = sessions_service.require_session(user["id"], body.session_id)
     try:
         tier = resolve_tier(body.tier, sess.get("preferred_tier", AUTO), query=body.content).tier
     except ValueError as e:
@@ -1378,12 +1312,7 @@ async def resume_task(task_id: str, body: ResumeTaskIn,
 async def upload_file(session_id: str, file: UploadFile = File(...),
                       user: Dict = Depends(rate_limit),
                       _tenant: Dict = Depends(tenant_scope)):
-    try:
-        repo.get_session(user["id"], session_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该会话")
+    sessions_service.require_session(user["id"], session_id)
 
     data = await file.read()
     max_bytes = settings.max_upload_mb * 1024 * 1024
@@ -1437,10 +1366,9 @@ async def download_artifact(session_id: str, filename: str,
     上传文件落盘名是 f_<hex>_xxx，若允许按这个名字下载，等于绕过 files 表归属记录。
     """
     try:
-        repo.get_session(user["id"], session_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
-    except repo.Forbidden:
+        sessions_service.require_session(user["id"], session_id)
+    except ServiceError:
+        # 产物下载对「不存在」与「越权」统一 404，不泄露会话是否存在
         raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
     from src.capabilities.files import _safe_filename, is_uploaded_name
     name = _safe_filename(filename)

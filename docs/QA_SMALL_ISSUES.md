@@ -4,6 +4,17 @@
 
 ## 已修复
 
+### 2026-12-17 · 第三十四轮：服务层拆分第三刀——会话 / 消息重放 / 反馈迁入 `sessions_service`（三笔债之一续，已修）
+- **问题核实**：前两刀迁走用户/应用/组织/数据治理四域后，`server.py` 里会话域仍直连 repo 约 30 处，且每个路由各自 `try/except repo.NotFound/Forbidden` 映射 HTTP——`get_session` 的「不存在 404 / 越权 403」口径在创建、列表、详情、更新、resume、任务创建、上传文件、产物下载 8 处重复；重新生成/编辑重问的「消息归属+角色+空内容」校验与破坏性截断（改正文+删其后消息）混在路由里。
+- **新增 `src/services/sessions_service.py`（不 import fastapi）**：
+  - 会话：`require_session`（404 会话不存在 / 403 无权访问该会话）、`create_session`（`preferred_tier` 必须是 auto 或四档之一，否则 400）、`list_sessions`、`get_session_detail`（会话 + 消息 + thread_id）、`update_session`（部分更新）。
+  - 消息重放：`get_user_message`、`resolve_replay`（只允许 user 消息；会话归属不符按 404；编辑重问空内容 400；重新生成读原消息正文且为空 400）、`apply_replay`（可选改正文 + 截断其后消息；**调用方必须先完成档位/模型/输入闸门校验**，拦截时不删历史）。
+  - 反馈：`add_feedback`（rating ±1、评论/标签 strip、归属 403 无权评价该消息、不存在 404）、`list_feedback`（limit 收敛 1~500、rating 只认 1/-1）。
+- **API 层**：`_prepare_message_request` 改调 `require_session / resolve_replay / apply_replay`；会话创建/列表/详情/更新、反馈提交/列表 6 个路由变薄；`resume_session` 复用 `get_session_detail`（仍返回 checkpointer 探测字段）；`create_task / upload_file / download_artifact` 复用 `require_session`（产物下载 `except ServiceError` 转 404 保持「越权=不存在」口径）。
+- **成效**：`server.py` **1,796 → 1,724 行（-72）**，`repo.` 直连 **61 → 25（-36）**，`REPO_CALL_CEILING` **61 → 25**。
+- **测试**：`tests/test_service_layer.py` 7 条（新增 `test_sessions_service_lifecycle_replay_and_feedback` 覆盖 preferred_tier 400、列表隔离、越权 403/不存在 404、更新归属、重放三类校验、编辑重问截断、反馈 upsert/裁剪/rating 校验/过滤；ratchet 守卫补 sessions_service 关键 repo 调用与 4 条规则只在服务层断言）；相关 51 项测试通过；全量 **412 项**（本地 411 passed + 1 skipped）+ 13 脚本自检。
+- **诚实边界**：任务取消/续跑审计与 tasks 异常映射、文件上传/列表/下载、用量统计（`/v1/me`·`/v1/usage`·`/v1/cost`）、长期记忆、审计日志、内容闸门拦截审计等 ~25 处 repo 直连仍在 server.py。
+
 ### 2026-12-17 · 第三十三轮：服务层拆分第二刀——组织 / 成员 / 租户配额 / 部门树迁入 `orgs_service`（三笔债之一续，已修）
 - **问题核实**：第一刀只迁了用户与接入方应用两域。组织域（`server.py` 约 360 行）仍直连 repo：组织 CRUD、成员与角色、租户配额 `GET/PATCH /v1/orgs/{id}/quota`、部门树 CRUD、成员归部门、组织预算视图，且内联 `_require_org_admin` / `_org_quota_payload` 两个私有助手被多个路由复制调用。
 - **新增 `src/services/orgs_service.py`**（19 个函数，不 import fastapi）：
