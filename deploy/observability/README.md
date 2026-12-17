@@ -11,15 +11,25 @@ docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
 
 | 入口 | 地址 | 说明 |
 |---|---|---|
-| Grafana | http://localhost:3000 | 面板已自动装配，进去直接在「明辨中台」目录里 |
+| Grafana | http://localhost:3300 | 面板已自动装配，进去直接在「明辨中台」目录里（宿主机 3300 → 容器 3000） |
 | Prometheus | http://localhost:9090 | 查原始序列（Graph / Alerts 页） |
 | Alertmanager | http://localhost:9093 | 告警分组 / 静默 / 抑制（默认不接外部通知） |
 | 指标原文 | http://localhost:8080/metrics | API 直接吐的 exposition 格式 |
 
-> 9090 / 9093 / 3000 默认只绑 `127.0.0.1`（D7 收紧，不默认暴露公网）；远程访问用 SSH 隧道，例如 `ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 -L 9093:127.0.0.1:9093 ubuntu@<host>`。
+> 9090 / 9093 / 3300 默认只绑 `127.0.0.1`（D7 收紧，不默认暴露公网）；远程访问用 SSH 隧道，例如 `ssh -L 3300:127.0.0.1:3300 -L 9090:127.0.0.1:9090 -L 9093:127.0.0.1:9093 ubuntu@<host>`。
 
-Grafana 口令由 `GRAFANA_ADMIN_PASSWORD` 给，没给时是占位值（`change-me-before-exposing`），
-**对外暴露前必须改**。也可写进 `.env` 一劳永逸。
+Grafana 口令由 `.env` 的 `GRAFANA_ADMIN_PASSWORD` 给，没给时是占位值（`change-me-before-exposing`），
+**对外暴露前必须改**。容器里必须用 `GF_SECURITY_ADMIN_PASSWORD` 这个键名（compose 已映射）——
+Grafana 镜像**只认 `GF_` 前缀**，写成 `GRAFANA_ADMIN_*` 不会报错也不会生效，仍是 `admin/admin`。
+
+**为什么宿主机是 3300**：3000 在共享宿主机上很抢手，同机 Langfuse web 已占 `127.0.0.1:3000`；
+`host:3000` 被占时 overlay 直接 bind 失败、三个监控容器一个都起不来。映射 3300 → 3000 规避冲突，
+Grafana 自身监听端口不变。
+
+**环境标签**：`prometheus.yml` 的 `external_labels.env` 写的是 `${OBS_ENV}`，由 overlay 用
+`.env` 的 `MJ_ENV` 注入（缺省 `local`）；需要 prometheus 带 `--enable-feature=expand-external-labels`
+启动（overlay 已带该 flag）。线上 `MJ_ENV=production` → 带出去的外部标签就是 `env=production`，
+本机开发默认 `env=local`，多台机器混看告警时分得清。
 
 ## 目录结构
 
@@ -103,6 +113,40 @@ param     只能查自己的数据（hr_query / team_report / order*）
 
 **label 铁律**：只放可枚举维度。`user_id`、`query`、`doc_id` 一律不进 label——
 它们会让时间序列数按用户数×查询数爆炸，Prometheus 内存先垮，然后整个监控一起失效。
+
+## 线上启用与验收（2026-12-17，生产宿主机实测）
+
+D7 交付时只做了离线校验（`promtool` / `amtool` / 单测），overlay 从没真起过。2026-12-17 在生产宿主机按 overlay 常驻后，
+**第一次真启动就暴露 3 个离线校验抓不到的缺陷**，已修复并固化成断言：
+
+| 缺陷 | 现象 | 修复 |
+|---|---|---|
+| Grafana 口令变量写错 | compose 写 `GRAFANA_ADMIN_PASSWORD`，Grafana 镜像只认 `GF_SECURITY_ADMIN_*` → **不报错也不生效**，实测仍是 `admin/admin` | 容器变量改 `GF_SECURITY_ADMIN_USER/PASSWORD`（`.env` 键名不变） |
+| Alertmanager 无效 flag | `--web.enable-lifecycle` 是 Prometheus 的 flag，Alertmanager v0.27.0 直接 `unknown long flag` 退出 → 容器 restart 循环 | 删除该 flag；热重载走自带的 `POST /-/reload`（实测 200） |
+| Grafana 端口冲突 | 同机 Langfuse web 已占 `127.0.0.1:3000` → overlay bind 失败，监控栈起不来 | 宿主机映射改 `127.0.0.1:3300 → 容器 3000`（SSH 隧道同步改 3300） |
+
+同时修正两处「写着和生产不一致」的配置：`external_labels.env` 原来写死 `local`，改为 `${OBS_ENV}`
+（overlay 用 `.env` 的 `MJ_ENV` 注入 + `--enable-feature=expand-external-labels`），线上实测
+`/api/v1/status/config` 里就是 `env: production`；宿主机 `.env` 的 `MJ_CORS_ORIGINS` 还指着上一台机器的
+旧 IP（`118.195.165.57`），改为当前来源 `http://118.195.152.183,http://118.195.152.183:8080`。
+
+### 线上验收清单（31 项全过）
+
+| 项 | 实测结果 |
+|---|---|
+| 容器 | `mj-prometheus` / `mj-alertmanager` / `mj-grafana` 均 Up（`restart: unless-stopped`），与 api 同 `mjnet` |
+| 端口暴露 | `ss -lntp`：9090 / 9093 / 3300 只监听 `127.0.0.1`，无 `0.0.0.0`/`[::]` |
+| 抓取目标 | `/api/v1/targets`：`mingjian-api` up、`prometheus` up（2/2） |
+| 告警规则 | `/api/v1/rules`：5 组 8 条全 `health=ok`、状态 `inactive`（未触发） |
+| Prometheus→Alertmanager | `/api/v1/alertmanagers`：active `http://alertmanager:9093/api/v2/alerts` |
+| 告警管道往返 | `POST /api/v2/alerts` 注入合成告警 → `GET /api/v2/alerts` 可读 → 发过去 `endsAt` 后归零 |
+| 环境标签 | `/api/v1/status/config`：`external_labels: env: production` |
+| Grafana 口令 | `/api/users`：`admin/admin` → 401；`.env` 新口令 → 200（`/api/health` 免鉴权，不能用来验口令） |
+| Grafana 装配 | `/api/datasources`：`mj-prom` → `http://prometheus:9090`；`/api/search`：「明辨 AI 中台 · 总览」 |
+| 指标链路 | 打 `/mj/health` 几次后 `mj_http_requests_total` 在 Prometheus 查到 2 条序列 |
+| CORS | 预检 `Origin: http://118.195.152.183` → 200 + 回显 ACAO；陌生来源 → 400 且无 ACAO；api 日志无 CORS WARN |
+
+> 线上监控仍只绑回环，访问走 SSH 隧道；仍**没有外部通知通道**（默认 receiver 空，告警可见不可推送）。
 
 ## 已知边界（别当它能干这些）
 

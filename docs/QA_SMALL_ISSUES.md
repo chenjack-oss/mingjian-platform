@@ -11,6 +11,17 @@
 - **测试**：`tests/test_content_gate.py` 14 → 15 条（新增 `test_task_result_replay_goes_through_output_gate`：默认 mask 返回脱敏 + safety 且库内原文保留/原 dict 不被原地改写、HTTP `GET /v1/tasks/{id}` 同样脱敏、输出 PII=block 时固定文案 + `content_blocked` 审计无原文 + 库内不动、词表收紧拦截、正常内容原样返回不注入 safety）；`tests/test_service_layer.py` 适配 `get_task` 异步并补 `gate_result`/`gate_output` 守卫断言；全量 **421 项**（本地 420 passed + 1 skipped）+ 13 脚本自检。
 - **诚实边界**：`/v1/me/export` 本人数据导出仍按原件语义返回；跨会话历史消息与 RAG 文档既有 PII 不追溯清洗；重放读取在配置了外部审核时每次会重跑一次审核（延迟叠加同聊天输出）。
 
+### 2026-12-17 · 第四十一轮：观测栈线上真启动 + 3 个静默缺陷修复 + 环境标签/CORS 对齐（D7 收口，已修）
+- **问题核实**：D7 的告警规则/Alertmanager/面板交付时只做过离线校验（promtool/amtool/单测），overlay **从未真起过**；生产 `.env` 的 `MJ_CORS_ORIGINS` 还指着上一台机器的旧 IP `118.195.165.57`；`prometheus.yml` 的 `external_labels.env` 写死 `local`（与「多环境混看能区分」的注释自相矛盾）。
+- **首次真启动暴露的 3 个静默缺陷**（离线校验全抓不到）：
+  1. **Grafana 口令变量写错**：compose 传 `GRAFANA_ADMIN_PASSWORD`，Grafana 镜像只认 `GF_SECURITY_ADMIN_USER/PASSWORD` —— 写错不报错、也不生效，容器里仍是 `admin/admin`。→ 改映射 `GF_SECURITY_ADMIN_*`（`.env` 键名不变）；验收必须打需鉴权的 `/api/users`（`/api/health` 免鉴权，拿它验口令会假通过：实测 admin/admin 也 200）。
+  2. **Alertmanager 启动 flag 无效**：`--web.enable-lifecycle` 是 Prometheus 的 flag，Alertmanager v0.27.0 直接 `error: unknown long flag '--web.enable-lifecycle'` 退出 → 容器 restart 循环、`mj-alertmanager` 起不来、Prometheus 无 AM 可连。→ 删除该 flag；热重载走 Alertmanager 自带 `POST /-/reload`（实测 200）。
+  3. **Grafana 端口冲突**：同机 Langfuse web 已占 `127.0.0.1:3000`，overlay 的 `127.0.0.1:3000:3000` 无法 bind，整个监控栈起不来。→ 宿主机映射改 `127.0.0.1:3300:3000`，SSH 隧道示例同步改 3300。
+- **配置对齐**：`external_labels.env: ${OBS_ENV}` + overlay 注入 `OBS_ENV: ${MJ_ENV:-local}` + prometheus 启动带 `--enable-feature=expand-external-labels`（线上实测 `/api/v1/status/config` 为 `env: production`，本机默认 `local`）；生产 `.env` 备份为 `.env.bak_r41`，`MJ_CORS_ORIGINS` 改为 `http://118.195.152.183,http://118.195.152.183:8080`，`GRAFANA_ADMIN_PASSWORD` 生成随机口令（保存于宿主机 `.env`，不进仓库）。
+- **线上验收**（stdlib 脚本 31 项 ALL_OK）：3 容器 Up；`ss` 9090/9093/3300 只监听 127.0.0.1；targets `mingjian-api`/`prometheus` 2/2 up；`/api/v1/rules` 5 组 8 条全 `health=ok`；`/api/v1/alertmanagers` active `alertmanager:9093`；合成告警 POST→可读→发过去 `endsAt` 后清零；Grafana `admin/admin` 401、新口令 200、数据源 `mj-prom`、面板「明辨 AI 中台 · 总览」自动装配；打 `/mj/health` 后 `mj_http_requests_total` 查到 2 条序列；CORS 预检放行当前来源、陌生来源 400 且无 ACAO、api 日志无 CORS WARN。
+- **测试**：`tests/test_alerts.py` 的规则契约测试扩充回归断言（Grafana 必须 `GF_SECURITY_ADMIN_*`、Grafana 端口 `127.0.0.1:3300:3000`、compose 带 expand-external-labels 与 `OBS_ENV`、`prometheus.yml` 用 `env: ${OBS_ENV}`、Alertmanager command 禁止 `--web.enable-lifecycle`）；用例数不变，全量 **421 项**（420 passed + 1 skipped）。
+- **诚实边界**：线上仍无外部通知通道（默认 receiver 空，告警可见不可推送）；监控三端口只绑回环，看面板需 SSH 隧道；Grafana 口令只存在宿主机 `.env` 与容器环境变量，未进仓库。
+
 ### 2026-12-17 · 第三十九轮：evalops clarify 告警复核——系统提示词补「指代不明先问清」+ 判分器补措辞 → 门禁 🟡 warn → 🟢 pass（D10 续，已修）
 - **问题核实**：上轮门禁唯一告警 `clarify.asked_rate=0.3333`（3 道歧义题只 1 道追问）。逐题看真实输出：
   1. `mj_467b0d9f8f0a`「查下库存还有多少」：答案其实在要标识——「接入后**告诉我 SKU**（或仓库，比如 W12）就能直接查」——但 evalops 澄清正则（`_CLARIFY_PATTERNS`）只写了「告知」没写「告诉」→ **判分器假阴性**；
@@ -413,6 +424,6 @@
 - [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。
 - [x] P1 **部门/组织树管理**：已修（第十二轮，部门 CRUD/移动子树/成员归部门/审计 + 组织页部门树）。
 - [x] P1 **运营看板（数据总览升级）**：已修（第十三轮，`/v1/stats/overview` + 运营看板页：KPI/趋势/降级分布/档位/工具）。
-- [ ] P1 **CORS 与安全头**：服务器日志仍警告未配置 MJ_CORS_ORIGINS（放行所有来源）；需显式配置域名 + 安全响应头 + 上传白名单复核。
+- [x] P1 **CORS 与安全头**：已修（安全响应头在安全加固轮上线；第四十一轮把生产 `MJ_CORS_ORIGINS` 从旧机 IP `118.195.165.57` 改为当前来源 `http://118.195.152.183,http://118.195.152.183:8080`，预检放行/陌生来源拒绝均实测，api 日志无 CORS WARN）。上传白名单复核仍见待办项。
 - [ ] P2 **知识库文档级权限 / 多租户隔离**：KB 检索路径尚未携带用户身份做 chunk 级过滤；组织目前是成员集合，不完全等于租户数据隔离。
 - [x] P2 **自助数据治理**：已修（第三十二轮，会话删除级联反馈/任务/派生记忆/磁盘目录/审计 + 文件删除审计 + `/v1/me/export` 导出 + `/v1/me/purge` 确认清空 + 个人空间面板；应用 Key 默认拒）。

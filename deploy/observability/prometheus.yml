@@ -9,7 +9,10 @@ global:
   evaluation_interval: 15s
   # 抓取时统一打上来源标签，多环境（本机/服务器）混看时能区分
   external_labels:
-    env: local
+    # 由 overlay 的 OBS_ENV 注入（取 .env 的 MJ_ENV，缺省 local）：
+    # 生效需 prometheus 带 --enable-feature=expand-external-labels 启动（overlay 已带）。
+    # 裸跑 prometheus 不加该 flag，标签会保持字面量 —— 用 overlay 起，别裸跑。
+    env: ${OBS_ENV}
 
 # D7：告警规则（4 类 6 条）+ Alertmanager 接线。规则文件随 overlay 挂载到容器内同路径。
 rule_files:
