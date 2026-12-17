@@ -1546,9 +1546,16 @@ async def org_remove_department_member(org_id: str, dept_id: str, member_id: str
 # ---------------------------------------------------------------------------
 # 只服务白名单里的两个文件（不拼用户输入路径 → 天然无路径穿越）；引用用相对路径
 # （<link href="app.css"> / <script src="app.js">），因此挂在 / 或 nginx 的 /mj/ 前缀下都能取到。
+# 前端脚本按功能拆成 js/*.js（经典脚本按 index_v2.html 中的 <script> 顺序加载），
+# 这里用白名单显式列出 —— 不拼用户输入路径，未知文件一律 404（无路径穿越面）。
+_JS_MODULES = (
+    "core", "sessions", "messages", "artifacts", "chat", "tasks", "files",
+    "ops", "account", "task-history", "orgs", "admin", "prompts", "apps", "budget",
+)
 _WEB_ASSETS = {
     "app.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
+    **{f"js/{m}.js": "application/javascript; charset=utf-8" for m in _JS_MODULES},
 }
 
 
@@ -1570,6 +1577,12 @@ async def web_app_css():
 @app.get("/app.js", include_in_schema=False)
 async def web_app_js():
     return _static_asset("app.js")
+
+
+@app.get("/js/{name}", include_in_schema=False)
+async def web_app_js_module(name: str):
+    """功能模块脚本（白名单 `js/<name>.js`；含 `/` 的路径不会命中本路由，未知名字 404）。"""
+    return _static_asset(f"js/{name}")
 
 
 @app.get("/", include_in_schema=False)
