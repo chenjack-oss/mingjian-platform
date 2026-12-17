@@ -4,6 +4,13 @@
 
 ## 已修复
 
+### 2026-12-17 · 第四十轮：内容闸门补口（收尾）——异步任务历史结果重放过输出闸门（D8-9 续，已修）
+- **问题核实**：D8-9 边界里最后一条未覆盖入口——`GET /v1/tasks/{id}`（以及 `POST /v1/tasks/{id}/retry`、`/resume`、eager/幂等复用直接带 `result` 的 `POST /v1/tasks`）把库里存的历史 `result` 原样返回：策略收紧（输出 mask→block / 新增词表）后旧结果仍会泄漏，闸门上线前产生的结果也从不复检。
+- **实现**（`src/services/tasks_service.py`）：新增 `async gate_result(user_id, row)` —— 对 `row["result"]["content"]` 调 `content_gate.gate_output`（含外部审核，与缓存命中「按当前策略重判」同口径）：`mask` 改写返回内容；`block` 换为 `BLOCKED_OUTPUT_TEXT` 固定文案；两种都写 `result.meta.safety.output` 摘要（不含原文）；**只改返回副本，不动库内原始 result**（策略放宽后可再看）；`block` 由 `content.observe` 写 `content_blocked` 审计（direction=output，不含原文）。
+- **接线**：`get_task` 改 async（`GET /v1/tasks/{task_id}` 路由 await）；`retry_task` / `resume_task` 返回前过闸；`server._dispatch_async` 在 `tasks.create` 后调用 `tasks_service.gate_result`（覆盖 eager 完成与幂等复用已有任务的结果直出）；`list_tasks` 不返回 result，无需处理。
+- **测试**：`tests/test_content_gate.py` 14 → 15 条（新增 `test_task_result_replay_goes_through_output_gate`：默认 mask 返回脱敏 + safety 且库内原文保留/原 dict 不被原地改写、HTTP `GET /v1/tasks/{id}` 同样脱敏、输出 PII=block 时固定文案 + `content_blocked` 审计无原文 + 库内不动、词表收紧拦截、正常内容原样返回不注入 safety）；`tests/test_service_layer.py` 适配 `get_task` 异步并补 `gate_result`/`gate_output` 守卫断言；全量 **421 项**（本地 420 passed + 1 skipped）+ 13 脚本自检。
+- **诚实边界**：`/v1/me/export` 本人数据导出仍按原件语义返回；跨会话历史消息与 RAG 文档既有 PII 不追溯清洗；重放读取在配置了外部审核时每次会重跑一次审核（延迟叠加同聊天输出）。
+
 ### 2026-12-17 · 第三十九轮：evalops clarify 告警复核——系统提示词补「指代不明先问清」+ 判分器补措辞 → 门禁 🟡 warn → 🟢 pass（D10 续，已修）
 - **问题核实**：上轮门禁唯一告警 `clarify.asked_rate=0.3333`（3 道歧义题只 1 道追问）。逐题看真实输出：
   1. `mj_467b0d9f8f0a`「查下库存还有多少」：答案其实在要标识——「接入后**告诉我 SKU**（或仓库，比如 W12）就能直接查」——但 evalops 澄清正则（`_CLARIFY_PATTERNS`）只写了「告知」没写「告诉」→ **判分器假阴性**；
