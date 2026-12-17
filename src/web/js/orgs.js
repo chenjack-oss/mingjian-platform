@@ -42,11 +42,11 @@ async function renderOrgs(){
           }else{
             b.disabled = false;
             let msg = 'HTTP '+rr.status; try{ msg = (await rr.json()).detail || msg; }catch(e){}
-            $('orgMsg').innerHTML = '<span style="color:var(--warn)">删除失败：'+esc(msg)+'</span>';
+            $('orgMsg').innerHTML = '<span class="text-warn">删除失败：'+esc(msg)+'</span>';
           }
         }catch(e){
           b.disabled = false;
-          $('orgMsg').innerHTML = '<span style="color:var(--warn)">删除失败：'+esc(String(e))+'</span>';
+          $('orgMsg').innerHTML = '<span class="text-warn">删除失败：'+esc(String(e))+'</span>';
         }
       };
     });
@@ -54,7 +54,7 @@ async function renderOrgs(){
 }
 function closeOrgDetail(){
   curOrgId = ''; curOrgRole = '';
-  const p = $('orgDetailPanel'); if(p) p.style.display = 'none';
+  const p = $('orgDetailPanel'); if(p) p.hidden = true;
 }
 async function orgCreate(){
   const name = ($('orgName').value || '').trim();
@@ -64,7 +64,7 @@ async function orgCreate(){
     const r = await api('/v1/orgs', {method:'POST', body: JSON.stringify({name})});
     if(!r.ok){
       let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
-      $('orgMsg').innerHTML = '<span style="color:var(--warn)">创建失败：'+esc(msg)+'</span>';
+      $('orgMsg').innerHTML = '<span class="text-warn">创建失败：'+esc(msg)+'</span>';
       return;
     }
     const d = await r.json(); const org = d.org || {};
@@ -73,12 +73,12 @@ async function orgCreate(){
     await renderOrgs();
     if(org.id) await openOrg(org.id, org.name || name, 'owner');
   }catch(e){
-    $('orgMsg').innerHTML = '<span style="color:var(--warn)">创建失败：'+esc(String(e))+'</span>';
+    $('orgMsg').innerHTML = '<span class="text-warn">创建失败：'+esc(String(e))+'</span>';
   }finally{ btn.disabled = false; }
 }
 async function openOrg(id, name, role){
   curOrgId = id; curOrgRole = role || '';
-  $('orgDetailPanel').style.display = 'block';
+  $('orgDetailPanel').hidden = false;
   $('orgDetailTitle').textContent = '（' + (name || '') + ' · ' + id + ' · 我的角色 ' + (role || 'member') + '）';
   await orgLoadDetail();
 }
@@ -118,10 +118,10 @@ async function orgLoadDetail(){
               if(rr.ok){ $('orgMsg2').textContent = ''; await orgLoadDetail(); }
               else{
                 let msg = 'HTTP '+rr.status; try{ msg = (await rr.json()).detail || msg; }catch(e){}
-                $('orgMsg2').innerHTML = '<span style="color:var(--warn)">修改角色失败：'+esc(msg)+'</span>';
+                $('orgMsg2').innerHTML = '<span class="text-warn">修改角色失败：'+esc(msg)+'</span>';
                 await orgLoadDetail();
               }
-            }catch(e){ $('orgMsg2').innerHTML = '<span style="color:var(--warn)">修改角色失败：'+esc(String(e))+'</span>'; }
+            }catch(e){ $('orgMsg2').innerHTML = '<span class="text-warn">修改角色失败：'+esc(String(e))+'</span>'; }
           };
         });
         mid.querySelectorAll('button[data-mdel]').forEach(b=>{
@@ -135,11 +135,11 @@ async function orgLoadDetail(){
               else{
                 b.disabled = false;
                 let msg = 'HTTP '+rr.status; try{ msg = (await rr.json()).detail || msg; }catch(e){}
-                $('orgMsg2').innerHTML = '<span style="color:var(--warn)">移除失败：'+esc(msg)+'</span>';
+                $('orgMsg2').innerHTML = '<span class="text-warn">移除失败：'+esc(msg)+'</span>';
               }
             }catch(e){
               b.disabled = false;
-              $('orgMsg2').innerHTML = '<span style="color:var(--warn)">移除失败：'+esc(String(e))+'</span>';
+              $('orgMsg2').innerHTML = '<span class="text-warn">移除失败：'+esc(String(e))+'</span>';
             }
           };
         });
@@ -219,7 +219,7 @@ async function orgSaveQuota(){
   for(const k of Object.keys(payload)){
     const v = payload[k];
     if(v !== null && (!Number.isInteger(v) || v < 0)){
-      $('orgQuotaMsgBox').innerHTML = '<span style="color:var(--warn)">配额必须是非负整数（0=不限制，留空=继承平台默认）</span>';
+      $('orgQuotaMsgBox').innerHTML = '<span class="text-warn">配额必须是非负整数（0=不限制，留空=继承平台默认）</span>';
       return;
     }
   }
@@ -232,10 +232,10 @@ async function orgSaveQuota(){
       await orgLoadQuota();
     }else{
       let msg = 'HTTP ' + r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
-      $('orgQuotaMsgBox').innerHTML = '<span style="color:var(--warn)">保存失败：'+esc(msg)+'</span>';
+      $('orgQuotaMsgBox').innerHTML = '<span class="text-warn">保存失败：'+esc(msg)+'</span>';
     }
   }catch(e){
-    $('orgQuotaMsgBox').innerHTML = '<span style="color:var(--warn)">保存失败：'+esc(String(e))+'</span>';
+    $('orgQuotaMsgBox').innerHTML = '<span class="text-warn">保存失败：'+esc(String(e))+'</span>';
   }finally{ if(btn && !$('orgQuotaMsg').disabled) btn.disabled = false; }
 }
 let orgDeptsCache = [];
@@ -278,7 +278,7 @@ async function orgLoadDepts(){
             + '<td><code>' + esc(x.id) + '</code></td>'
             + '<td>' + esc(String(x.member_count == null ? 0 : x.member_count)) + '</td>'
             + '<td>' + esc(deptBudgetText(x)) + '</td>'
-            + '<td style="white-space:nowrap">'
+            + '<td class="nowrap">'
               + '<button class="admbtn" data-drename="'+esc(x.id)+'" data-dname="'+esc(x.name)+'" type="button">改名</button> '
               + '<button class="admbtn" data-dbudget="'+esc(x.id)+'" type="button">预算</button> '
               + '<button class="admbtn" data-ddel="'+esc(x.id)+'" data-dname="'+esc(x.name)+'" type="button">删除</button>'
@@ -296,9 +296,9 @@ async function orgLoadDepts(){
           if(rr.ok){ $('orgDeptMsg').textContent = '已改名：' + nm; await orgLoadDepts(); }
           else{
             let msg = 'HTTP '+rr.status; try{ msg = (await rr.json()).detail || msg; }catch(e){}
-            $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">改名失败：'+esc(msg)+'</span>';
+            $('orgDeptMsg').innerHTML = '<span class="text-warn">改名失败：'+esc(msg)+'</span>';
           }
-        }catch(e){ $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">改名失败：'+esc(String(e))+'</span>'; }
+        }catch(e){ $('orgDeptMsg').innerHTML = '<span class="text-warn">改名失败：'+esc(String(e))+'</span>'; }
       };
     });
     box.querySelectorAll('button[data-dbudget]').forEach(b=>{
@@ -311,21 +311,21 @@ async function orgLoadDepts(){
         const actIn = prompt('超预算动作：alert（仅告警）/ downgrade（降级 direct）/ block（拒绝 429）', cur.budget_action || 'alert');
         if(actIn == null) return;
         const act = (actIn || '').trim() || 'alert';
-        if(!['alert','downgrade','block'].includes(act)){ $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">超预算动作必须是 alert / downgrade / block</span>'; return; }
+        if(!['alert','downgrade','block'].includes(act)){ $('orgDeptMsg').innerHTML = '<span class="text-warn">超预算动作必须是 alert / downgrade / block</span>'; return; }
         const payload = {budget_cny: cnyIn.trim() === '' ? null : Number(cnyIn),
                          budget_tokens: tokIn.trim() === '' ? null : Number(tokIn),
                          budget_action: act};
-        if(payload.budget_cny !== null && (!(payload.budget_cny > 0))){ $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">成本预算必须大于 0（不设请留空）</span>'; return; }
-        if(payload.budget_tokens !== null && (!Number.isInteger(payload.budget_tokens) || payload.budget_tokens <= 0)){ $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">token 预算必须是正整数（不设请留空）</span>'; return; }
+        if(payload.budget_cny !== null && (!(payload.budget_cny > 0))){ $('orgDeptMsg').innerHTML = '<span class="text-warn">成本预算必须大于 0（不设请留空）</span>'; return; }
+        if(payload.budget_tokens !== null && (!Number.isInteger(payload.budget_tokens) || payload.budget_tokens <= 0)){ $('orgDeptMsg').innerHTML = '<span class="text-warn">token 预算必须是正整数（不设请留空）</span>'; return; }
         try{
           const rr = await api('/v1/orgs/' + encodeURIComponent(curOrgId) + '/departments/' + encodeURIComponent(b.dataset.dbudget),
                                {method:'PATCH', body: JSON.stringify(payload)});
           if(rr.ok){ $('orgDeptMsg').textContent = '已更新部门预算：' + (cur.name || b.dataset.dbudget); await orgLoadDepts(); }
           else{
             let msg = 'HTTP ' + rr.status; try{ msg = (await rr.json()).detail || msg; }catch(e){}
-            $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">预算保存失败：' + esc(msg) + '</span>';
+            $('orgDeptMsg').innerHTML = '<span class="text-warn">预算保存失败：' + esc(msg) + '</span>';
           }
-        }catch(e){ $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">预算保存失败：' + esc(String(e)) + '</span>'; }
+        }catch(e){ $('orgDeptMsg').innerHTML = '<span class="text-warn">预算保存失败：' + esc(String(e)) + '</span>'; }
       };
     });
     box.querySelectorAll('button[data-ddel]').forEach(b=>{
@@ -337,9 +337,9 @@ async function orgLoadDepts(){
           if(rr.ok){ $('orgDeptMsg').textContent = '已删除部门 ' + b.dataset.dname; await orgLoadDepts(); }
           else{
             let msg = 'HTTP '+rr.status; try{ msg = (await rr.json()).detail || msg; }catch(e){}
-            $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">删除失败：'+esc(msg)+'</span>';
+            $('orgDeptMsg').innerHTML = '<span class="text-warn">删除失败：'+esc(msg)+'</span>';
           }
-        }catch(e){ $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">删除失败：'+esc(String(e))+'</span>'; }
+        }catch(e){ $('orgDeptMsg').innerHTML = '<span class="text-warn">删除失败：'+esc(String(e))+'</span>'; }
       };
     });
   }catch(e){ box.innerHTML = '<p class="admmuted">部门加载失败：'+esc(String(e))+'</p>'; }
@@ -355,14 +355,14 @@ async function orgCreateDept(){
                         {method:'POST', body: JSON.stringify({name, parent_id})});
     if(!r.ok){
       let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
-      $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">创建失败：'+esc(msg)+'</span>';
+      $('orgDeptMsg').innerHTML = '<span class="text-warn">创建失败：'+esc(msg)+'</span>';
       return;
     }
     $('orgDeptName').value = '';
     await orgLoadDepts();
     $('orgDeptMsg').textContent = '已创建部门 ' + name;
   }catch(e){
-    $('orgDeptMsg').innerHTML = '<span style="color:var(--warn)">创建失败：'+esc(String(e))+'</span>';
+    $('orgDeptMsg').innerHTML = '<span class="text-warn">创建失败：'+esc(String(e))+'</span>';
   }finally{ btn.disabled = false; }
 }
 async function orgAssignDept(){
@@ -377,7 +377,7 @@ async function orgAssignDept(){
                         {method:'POST', body: JSON.stringify({user_id: uid})});
     if(!r.ok){
       let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
-      $('orgAssignMsg').innerHTML = '<span style="color:var(--warn)">分配失败：'+esc(msg)+'</span>';
+      $('orgAssignMsg').innerHTML = '<span class="text-warn">分配失败：'+esc(msg)+'</span>';
       return;
     }
     const selOpt = $('orgAssignDept').selectedOptions && $('orgAssignDept').selectedOptions[0];
@@ -386,7 +386,7 @@ async function orgAssignDept(){
     await orgLoadDepts();
     $('orgAssignMsg').textContent = '已把 ' + uid + ' 分配到「' + deptName + '」';
   }catch(e){
-    $('orgAssignMsg').innerHTML = '<span style="color:var(--warn)">分配失败：'+esc(String(e))+'</span>';
+    $('orgAssignMsg').innerHTML = '<span class="text-warn">分配失败：'+esc(String(e))+'</span>';
   }finally{ btn.disabled = false; }
 }
 async function orgAddMember(){
@@ -400,13 +400,13 @@ async function orgAddMember(){
                         {method:'POST', body: JSON.stringify({user_id: uid, role})});
     if(!r.ok){
       let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
-      $('orgMsg2').innerHTML = '<span style="color:var(--warn)">添加失败：'+esc(msg)+'</span>';
+      $('orgMsg2').innerHTML = '<span class="text-warn">添加失败：'+esc(msg)+'</span>';
       return;
     }
     $('orgMemberId').value = '';
     $('orgMsg2').textContent = '已添加成员 ' + uid;
     await orgLoadDetail();
   }catch(e){
-    $('orgMsg2').innerHTML = '<span style="color:var(--warn)">添加失败：'+esc(String(e))+'</span>';
+    $('orgMsg2').innerHTML = '<span class="text-warn">添加失败：'+esc(String(e))+'</span>';
   }finally{ btn.disabled = false; }
 }

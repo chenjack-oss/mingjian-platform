@@ -6,8 +6,11 @@
      → HTML 壳 + `app.css` + `app.js`，CSP `script-src` 收紧为 `'self'`；
   2. 2026-12-17 第二刀（JS 模块化）：`app.js` 2,972 行单文件 → 15 个按功能划分的
      `js/*.js`（core / sessions / messages / artifacts / chat / tasks / files / ops / account /
-     task-history / orgs / admin / prompts / apps / budget）+ 115 行入口 `app.js`（事件绑定与启动）。
-     仍是无构建步骤的经典脚本（同序加载、共享全局作用域）；`style-src` 因行内 style 属性保留 unsafe-inline。
+     task-history / orgs / admin / prompts / apps / budget）+ 120 行入口 `app.js`（事件绑定与启动）。
+     仍是无构建步骤的经典脚本（同序加载、共享全局作用域）；
+  3. 2026-12-17 第三刀（行内样式清零）：HTML/JS 里的 `style="..."` 全部迁成 `app.css` 工具类/组件类，
+     显隐统一 `hidden` 属性（`[hidden]{display:none !important}`），动态宽高改 `data-w`/`data-h` + CSSOM；
+     CSP `style-src` 同步收紧为 `'self'`（与 `script-src` 一样不再有 `'unsafe-inline'`）。
 """
 import re
 
@@ -36,6 +39,9 @@ def test_index_shell_has_no_inline_code_and_references_assets():
     # 无内联事件处理器 / javascript: 伪协议（否则 script-src 'self' 会被绕过/阻断）
     assert not re.search(r"\son[a-z]+\s*=\s*['\"]", shell, re.I)
     assert "javascript:" not in shell.lower()
+    # 无行内 style 属性（第三刀：全部迁 class / hidden 属性，style-src 'self' 才成立）
+    assert not re.search(r"\sstyle\s*=", shell, re.I)
+    assert 'style="' not in js and "style='" not in js
 
     # 静态资源内容真实存在且各自独立
     assert len(js.splitlines()) > 2000 and "function send" in js and "const K = 'mj_api_key'" in js
@@ -112,6 +118,7 @@ def test_static_assets_served_with_security_headers():
         csp = r_css.headers.get("content-security-policy", "")
         assert "script-src 'self';" in csp
         assert "script-src 'self' 'unsafe-inline'" not in csp
+        assert "style-src 'self';" in csp and "unsafe-inline" not in csp
 
         # 入口 + 全部功能模块脚本：200 / JS 类型 / 安全头齐全
         for rel in script_sources():
@@ -136,18 +143,56 @@ def test_static_assets_served_with_security_headers():
         assert client.get("/app.css/../server.py").status_code == 404
 
 
-def test_csp_script_src_strict_style_boundary_documented():
+def test_csp_script_and_style_src_strict():
     from src.api import security as S
 
     csp = S.CSP_VALUE
     assert "script-src 'self';" in csp
-    assert "script-src 'self' 'unsafe-inline'" not in csp
-    # 诚实边界：HTML/JS 仍有行内 style 属性 → style-src 仍允许 unsafe-inline（写在源码注释里）
-    assert "style-src 'self' 'unsafe-inline';" in csp
-    assert "行内样式" in (S.__doc__ or "")
+    assert "style-src 'self';" in csp
+    # 第三刀后 script-src 与 style-src 都不再需要 unsafe-inline
+    assert "unsafe-inline" not in csp
+    assert "行内样式" in (S.__doc__ or "") and "style-src" in (S.__doc__ or "")
     h = S.build_security_headers("/app.js")
     assert h["Content-Security-Policy"] == csp
     h2 = S.build_security_headers("/js/core.js")
     assert h2["Content-Security-Policy"] == csp
+    h3 = S.build_security_headers("/")
+    assert h3["Content-Security-Policy"] == csp
     # 静态资源不是 /v1/*，不强制 no-store（可缓存）
     assert "Cache-Control" not in h
+
+
+def test_no_inline_style_attributes_and_utility_classes_defined():
+    """第三刀守卫：HTML/JS 零 style 属性；显隐走 hidden 属性；CSS 提供对应工具类与 [hidden] 规则。"""
+    shell = html_shell()
+    js = js_bundle()
+    css = css_bundle()
+
+    # 1) 静态 HTML 与 JS 生成的 HTML 字符串里都没有 style 属性
+    assert not re.search(r"\sstyle\s*=\s*[\"']", shell, re.I)
+    assert not re.search(r"\sstyle\s*=\s*[\"']", js, re.I)
+    # 也不用 setAttribute('style') / cssText 这类等价写法；显隐不再靠 .style.display
+    assert "setAttribute('style'" not in js and 'setAttribute("style"' not in js
+    assert "cssText" not in js and ".style.display" not in js
+
+    # 2) 显隐统一 hidden 属性：HTML 初始隐藏用 hidden，JS 用 .hidden 切换
+    assert shell.count(" hidden>") >= 12, shell.count(" hidden>")
+    for el in ("app", "navAdmin", "orgDetailPanel", "admUserEdit", "admAppDetail", "admPromptDetail"):
+        assert re.search(rf'id="{el}"[^>]*\bhidden\b', shell), el
+    assert "$('app').hidden = false;" in js and "$('navAdmin').hidden" in js
+    assert "panel.hidden = false" in js or "panel.hidden = " in js
+
+    # 3) CSS 规则：隐藏规则 + 迁移后的工具类/组件类真实存在
+    assert "[hidden]{display:none !important}" in css
+    for cls in (".text-warn{", ".text-ok{", ".nowrap{", ".subpanel{", ".hero-bottom{",
+                ".audit-all{", ".plan-editor{", ".fb-textarea{", ".fb-row{", ".plan-list{",
+                ".task-detail-body{", ".mono-sm{", ".note-soft{"):
+        assert cls in css, cls
+
+    # 4) 动态宽高不再写 style 属性，改 data-w / data-h + applyDataDims（CSSOM）
+    assert "applyDataDims" in js and "querySelectorAll('[data-w]')" in js
+    assert 'data-h="' in js and 'data-w="' in js
+    # 5) CSP 输出头同步收紧
+    from src.api import security as S
+    assert "style-src 'self';" in S.build_security_headers("/")["Content-Security-Policy"]
+    assert "unsafe-inline" not in S.build_security_headers("/")["Content-Security-Policy"]

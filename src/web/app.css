@@ -66,7 +66,7 @@
   /* ============ 主区 ============ */
   .main{flex:1;display:flex;flex-direction:column;min-width:0;position:relative}
   .unfold{position:absolute;top:12px;left:12px;z-index:5;color:var(--muted);
-          padding:6px;border-radius:8px}
+          padding:6px;border-radius:8px;display:block}
   .unfold:hover{background:var(--hover)}
 
   .view{flex:1;display:none;flex-direction:column;min-height:0}
@@ -237,7 +237,7 @@
   .taskbar > i{display:block;height:100%;width:35%;border-radius:3px;background:var(--brand);
                animation:taskmove 1.2s ease-in-out infinite}
   @keyframes taskmove{0%{transform:translateX(-100%)}100%{transform:translateX(320%)}}
-  .taskerr{white-space:pre-wrap;word-break:break-word}
+  .taskerr{white-space:pre-wrap;word-break:break-word;color:var(--muted)}
   .meta .bad{background:var(--warn-soft);color:var(--warn)}
   /* 任务态下的操作按钮（取消 / 重试）：沿用 tag 的尺寸，但要能点、要有 hover 反馈 */
   .meta .act{cursor:pointer;border:1px solid var(--line);background:#fff;
@@ -319,3 +319,40 @@
     .bubble{max-width:96%}
     .page{padding:20px 16px}
   }
+
+  /* ============ 工具类（2026-12-17：原行内 style 属性全部迁 class，CSP style-src 收紧为 'self'） ============ */
+  [hidden]{display:none !important}
+  .clickable{cursor:pointer}
+  .nowrap{white-space:nowrap}
+  .text-warn{color:var(--warn)}
+  .text-ok{color:var(--ok,#1f8f4e)}
+  .text-muted{color:var(--muted)}
+  .text-soft{color:#8a8f99}
+  .note-soft{font-size:12.5px;color:#8a8f99}
+  .mono-sm{font-family:ui-monospace,monospace;font-size:12px}
+  .block-mt2{display:block;margin-top:2px}
+  .mt2{margin-top:2px}
+  .mt6{margin-top:6px}
+  .mt8{margin-top:8px}
+  .mt10{margin-top:10px}
+  .mt14{margin-top:14px}
+  .mb4{margin-bottom:4px}
+  .mb6{margin-bottom:6px}
+  .mb8{margin-bottom:8px}
+  .mb10{margin-bottom:10px}
+  .mb12{margin-bottom:12px}
+  .mx-auto{margin:0 auto}
+  .minw260{min-width:260px}
+  .mw360{max-width:360px}
+  .ta-min{min-height:24px}
+  .spacer-14{height:14px}
+  .hero-bottom{padding:12px 24px 18px;flex:0 0 auto}
+  .audit-all{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+  .subpanel{margin-top:10px;border-top:1px dashed var(--line);padding-top:10px}
+  .task-detail-body{border:none;padding:0;background:transparent;max-width:100%}
+  .plan-editor{width:100%;min-height:90px;border:1px solid var(--line);border-radius:8px;
+               padding:8px;font:inherit;margin:6px 0;resize:vertical}
+  .fb-textarea{width:100%;min-height:72px;border:1px solid var(--line);border-radius:8px;
+               padding:8px;font:inherit;resize:vertical;background:#fff;color:var(--text)}
+  .fb-row{display:flex;gap:8px;margin-top:6px}
+  .plan-list{margin:8px 0 4px;padding-left:18px;font-size:13px;line-height:1.9}

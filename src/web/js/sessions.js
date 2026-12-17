@@ -69,11 +69,11 @@ function newSessionUI(){
   // 不立刻建后端会话：首条消息发出时才建（lazy），空态才能显示 hero
   sid = null;
   $('title').textContent = '新对话';
-  $('log').innerHTML=''; $('log').style.display='none';
-  $('chatTop').style.display='none';
-  $('hero').style.display='flex';
-  $('heroBottom').style.display='none';
-  $('tierBadge').textContent=''; $('srcBadge').style.display='none';
+  $('log').innerHTML=''; $('log').hidden = true;
+  $('chatTop').hidden = true;
+  $('hero').hidden = false;
+  $('heroBottom').hidden = true;
+  $('tierBadge').textContent=''; $('srcBadge').hidden = true;
   if($('fileBar')) $('fileBar').innerHTML='';
   refreshList();
 }
@@ -95,11 +95,11 @@ async function openSession(id, title){
 function showChat(){ showView('chat'); }
 function enterChatView(){
   showChat();
-  $('hero').style.display='none';
-  $('chatTop').style.display='flex';
-  $('log').style.display='block';
-  $('heroBottom').style.display='flex';
+  $('hero').hidden = true;
+  $('chatTop').hidden = false;
+  $('log').hidden = false;
+  $('heroBottom').hidden = false;
 }
 function activeInput(){
-  return ($('hero').style.display === 'none') ? $('input2') : $('input');
+  return $('hero').hidden ? $('input2') : $('input');
 }

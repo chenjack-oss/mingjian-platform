@@ -8,7 +8,7 @@
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<div class="app" id="app" style="display:none">
+<div class="app" id="app" hidden>
 
   <!-- ================= 侧栏 ================= -->
   <aside class="side" id="side">
@@ -58,7 +58,7 @@
           <path d="M9 3h6l2 2h2a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h2z"/>
           <path d="M9 11h6M9 15h4"/></svg>
         审计日志</button>
-      <button class="nav" data-view="admin" id="navAdmin" style="display:none">
+      <button class="nav" data-view="admin" id="navAdmin" hidden>
         <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round">
           <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.2a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.2a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.2a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.2a1.7 1.7 0 0 0-1.4 1z"/></svg>
         管理后台</button>
@@ -76,7 +76,7 @@
                    C8.3 4.9 7.2 5.2 7.2 5.2a3.7 3.7 0 0 0-.1 2.7 4 4 0 0 0-.1 1.8
                    c0 4 2.3 4.9 4.7 5.2a2.6 2.6 0 0 0-.7 2v3"/></svg>
         GitHub</a>
-      <span class="footrow" id="whoami" title="点击退出登录" style="cursor:pointer">
+      <span class="footrow clickable" id="whoami" title="点击退出登录">
         <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round">
           <circle cx="12" cy="8.5" r="3.5"/><path d="M5 19.5c1.5-3.5 4-5 7-5s5.5 1.5 7 5"/></svg>
         <span id="uname">未登录</span>
@@ -90,7 +90,7 @@
 
   <!-- ================= 主区 ================= -->
   <main class="main">
-    <button class="unfold" id="unfold" title="展开侧栏" style="display:none">
+    <button class="unfold" id="unfold" title="展开侧栏" hidden>
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
         stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
     </button>
@@ -100,7 +100,7 @@
       <div class="hero" id="hero">
         <h1>审问之，明辨之</h1>
         <div class="card">
-          <div class="rowtop advrow" style="display:none">
+          <div class="rowtop advrow" hidden>
             <div class="ctl">
               <span class="ctl-label">档位</span>
               <div class="seg" id="tierSeg" role="group" aria-label="档位"></div>
@@ -116,7 +116,7 @@
             <button class="iconbtn" id="upBtn" title="上传文件（可直接提问让我读取）">
               <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round">
                 <path d="M12 5v14M5 12h14"/></svg></button>
-            <input type="file" id="file" style="display:none">
+            <input type="file" id="file" hidden>
             <span id="upInfo"></span>
             <button class="advbtn" id="advBtn" type="button" title="高级设置：档位与推理强度">高级</button>
             <button class="modelpick" id="modelPick" type="button" title="选择本次对话使用的模型">
@@ -126,7 +126,7 @@
               <svg class="chev" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round">
                 <path d="m6 9 6 6 6-6"/></svg>
             </button>
-            <button class="iconbtn stopbtn" id="stopBtn" title="停止生成" style="display:none">
+            <button class="iconbtn stopbtn" id="stopBtn" title="停止生成" hidden>
               <svg viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
             <button class="send" id="send" title="发送">
               <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round">
@@ -142,19 +142,19 @@
         </div>
       </div>
 
-      <div class="top" id="chatTop" style="display:none">
+      <div class="top" id="chatTop" hidden>
         <b id="title">新对话</b>
         <span class="badge" id="tierBadge"></span>
-        <span class="badge" id="srcBadge" style="display:none"></span>
+        <span class="badge" id="srcBadge" hidden></span>
         <div class="filebar" id="fileBar"></div>
         <span class="sp"></span>
         <button class="admbtn" id="exportBtn" type="button" title="导出当前会话为 Markdown 文件">导出</button>
       </div>
-      <div class="log" id="log" style="display:none"></div>
+      <div class="log" id="log" hidden></div>
 
-      <div class="hero" id="heroBottom" style="display:none;padding:12px 24px 18px;flex:0 0 auto">
-        <div class="card" style="margin:0 auto">
-          <div class="rowtop advrow" style="display:none">
+      <div class="hero hero-bottom" id="heroBottom" hidden>
+        <div class="card mx-auto">
+          <div class="rowtop advrow" hidden>
             <div class="ctl">
               <span class="ctl-label">档位</span>
               <div class="seg" id="tierSeg2" role="group" aria-label="档位"></div>
@@ -164,7 +164,7 @@
               <div class="seg" id="effortSeg2" role="group" aria-label="推理强度"></div>
             </div>
           </div>
-          <textarea id="input2" rows="1" style="min-height:24px"
+          <textarea id="input2" rows="1" class="ta-min"
             placeholder="继续问点什么？Enter 发送，Shift+Enter 换行"></textarea>
           <div class="rowbot">
             <button class="iconbtn" id="upBtn2" title="上传文件（可直接提问让我读取）">
@@ -179,7 +179,7 @@
               <svg class="chev" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round">
                 <path d="m6 9 6 6 6-6"/></svg>
             </button>
-            <button class="iconbtn stopbtn" id="stopBtn2" title="停止生成" style="display:none">
+            <button class="iconbtn stopbtn" id="stopBtn2" title="停止生成" hidden>
               <svg viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
             <button class="send" id="send2" title="发送">
               <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round">
@@ -215,7 +215,7 @@
             <button class="admbtn" id="meExportBtn" type="button">导出我的数据 (.json)</button>
             <button class="admbtn" id="mePurgeBtn" type="button">清空我的对话数据</button>
           </div>
-          <div id="meDataMsg" class="admmuted" style="margin-top:8px"></div>
+          <div id="meDataMsg" class="admmuted mt8"></div>
         </div>
       </div>
     </section>
@@ -232,30 +232,30 @@
             <input id="orgName" placeholder="新组织名称" maxlength="128" autocomplete="off">
             <button class="admbtn primary" id="orgCreate" type="button">创建组织</button>
           </div>
-          <div id="orgMsg" class="admmuted" style="margin-top:8px"></div>
-          <div id="orgList" class="admwrap" style="margin-top:10px"><p class="admmuted">加载中…</p></div>
+          <div id="orgMsg" class="admmuted mt8"></div>
+          <div id="orgList" class="admwrap mt10"><p class="admmuted">加载中…</p></div>
         </div>
 
-        <div class="panel" id="orgDetailPanel" style="display:none">
+        <div class="panel" id="orgDetailPanel" hidden>
           <h3>组织详情 <span class="admmuted" id="orgDetailTitle"></span></h3>
           <div id="orgMembers" class="admwrap"><p class="admmuted">加载中…</p></div>
-          <h3 style="margin-top:14px">部门结构 <span class="admmuted" id="orgDeptCount"></span></h3>
+          <h3 class="mt14">部门结构 <span class="admmuted" id="orgDeptCount"></span></h3>
           <p>部门归属写入用户 dept_id，ABAC 的「同部门可见」与文档密级判定直接使用；删除前需先清空子部门与成员。</p>
           <div class="admform">
             <input id="orgDeptName" placeholder="新部门名称" maxlength="128" autocomplete="off">
             <select id="orgDeptParent"><option value="">（顶级部门）</option></select>
             <button class="admbtn primary" id="orgDeptCreate" type="button">新建部门</button>
           </div>
-          <div id="orgDeptMsg" class="admmuted" style="margin-top:6px"></div>
-          <div id="orgDepts" class="admwrap" style="margin-top:8px"><p class="admmuted">加载中…</p></div>
-          <h3 style="margin-top:14px">成员归属部门</h3>
+          <div id="orgDeptMsg" class="admmuted mt6"></div>
+          <div id="orgDepts" class="admwrap mt8"><p class="admmuted">加载中…</p></div>
+          <h3 class="mt14">成员归属部门</h3>
           <div class="admform">
             <input id="orgAssignUser" placeholder="用户 ID（须为组织成员）" autocomplete="off">
             <select id="orgAssignDept"></select>
             <button class="admbtn primary" id="orgAssignBtn" type="button">分配部门</button>
           </div>
-          <div id="orgAssignMsg" class="admmuted" style="margin-top:6px"></div>
-          <h3 style="margin-top:14px">添加成员</h3>
+          <div id="orgAssignMsg" class="admmuted mt6"></div>
+          <h3 class="mt14">添加成员</h3>
           <p>输入用户 ID（管理员可在「管理后台」用户列表查到）与角色。</p>
           <div class="admform">
             <input id="orgMemberId" placeholder="用户 ID，如 u_xxxx" autocomplete="off">
@@ -265,18 +265,18 @@
             </select>
             <button class="admbtn primary" id="orgAddMember" type="button">添加成员</button>
           </div>
-          <div id="orgMsg2" class="admmuted" style="margin-top:8px"></div>
-          <h3 style="margin-top:14px">组织 Token 用量（近 30 天）</h3>
+          <div id="orgMsg2" class="admmuted mt8"></div>
+          <h3 class="mt14">组织 Token 用量（近 30 天）</h3>
           <div id="orgUsage" class="admwrap"><p class="admmuted">加载中…</p></div>
-          <h3 style="margin-top:14px">租户配额（每日共享池）<span class="admmuted" id="orgQuotaHint"></span></h3>
+          <h3 class="mt14">租户配额（每日共享池）<span class="admmuted" id="orgQuotaHint"></span></h3>
           <p>成员带请求头 <code>X-Org-Id: 组织ID</code> 的调用同时消耗「个人配额」与「本共享池」；个人工作区（不带该头）不计入。留空 = 继承平台默认，0 = 不限制（UTC 0 点重置）。仅 owner / admin 可修改。</p>
           <div class="admform">
             <input id="orgQuotaMsg" type="number" min="0" placeholder="每日消息上限（留空=平台默认）" autocomplete="off">
             <input id="orgQuotaSearch" type="number" min="0" placeholder="每日检索上限（留空=平台默认）" autocomplete="off">
             <button class="admbtn primary" id="orgQuotaSave" type="button">保存配额</button>
           </div>
-          <div id="orgQuotaMsgBox" class="admmuted" style="margin-top:6px"></div>
-          <div id="orgQuotaInfo" class="admwrap" style="margin-top:8px"><p class="admmuted">加载中…</p></div>
+          <div id="orgQuotaMsgBox" class="admmuted mt6"></div>
+          <div id="orgQuotaInfo" class="admwrap mt8"><p class="admmuted">加载中…</p></div>
         </div>
       </div>
     </section>
@@ -296,13 +296,13 @@
       <div class="page">
         <h2>运营看板</h2>
         <div class="sub">实时聚合 messages.meta / usage / feedback 客观记录：成功率、降级分布、P50/P95 耗时、来源覆盖率、反馈好评率（耗时只统计成功且非深度调研的对话；调研异步任务单列）</div>
-        <div class="admform" style="margin-bottom:10px">
+        <div class="admform mb10">
           <select id="opsDays">
             <option value="7">近 7 天</option>
             <option value="14">近 14 天</option>
             <option value="30">近 30 天</option>
           </select>
-          <select id="opsScope" style="display:none">
+          <select id="opsScope" hidden>
             <option value="self">仅我</option>
             <option value="all">全平台</option>
           </select>
@@ -310,7 +310,7 @@
           <span class="admmuted" id="opsHint"></span>
         </div>
         <div class="grid" id="opsGrid"></div>
-        <div style="height:14px"></div>
+        <div class="spacer-14"></div>
         <div class="panel"><h3>每日请求趋势 <span class="admmuted" id="opsTrendHint"></span></h3>
           <div id="opsTrend"></div></div>
         <div class="panel"><h3>降级原因分布</h3><div id="opsDegr" class="opslist"></div></div>
@@ -332,13 +332,13 @@
             <button class="admbtn" id="taskReload" type="button">刷新任务列表</button>
             <span id="taskMsg" class="admmuted"></span>
           </div>
-          <div id="taskList" class="admwrap" style="margin-top:10px"><p class="admmuted">加载中…</p></div>
+          <div id="taskList" class="admwrap mt10"><p class="admmuted">加载中…</p></div>
         </div>
-        <div class="panel" id="taskDetailPanel" style="display:none">
+        <div class="panel" id="taskDetailPanel" hidden>
           <h3>任务结果 <span class="admmuted" id="taskDetailTitle"></span></h3>
-          <div id="taskDetailMeta" class="meta" style="margin-bottom:8px"></div>
-          <div id="taskDetailBody" class="bubble md" style="border:none;padding:0;background:transparent;max-width:100%"></div>
-          <div id="taskDetailActs" class="admform" style="margin-top:10px"></div>
+          <div id="taskDetailMeta" class="meta mb8"></div>
+          <div id="taskDetailBody" class="bubble md task-detail-body"></div>
+          <div id="taskDetailActs" class="admform mt10"></div>
           <div id="taskDetailErr"></div>
         </div>
       </div>
@@ -349,8 +349,8 @@
       <div class="page">
         <h2>审计日志</h2>
         <div class="sub">关键操作留痕（建用户 / 取消任务 / 续跑 / 删记忆 / 组织成员变更）—— 合规底线</div>
-        <div class="admform" style="margin-bottom:12px">
-          <label id="auditAllWrap" class="admmuted" style="display:none;align-items:center;gap:6px;cursor:pointer">
+        <div class="admform mb12">
+          <label id="auditAllWrap" class="admmuted audit-all" hidden>
             <input type="checkbox" id="auditAll"> 查看全部用户（管理员）
           </label>
           <span id="auditScope" class="admmuted"></span>
@@ -369,11 +369,11 @@
           <h3>管理员令牌</h3>
           <p>用于调用 /v1/users（建用户 / 轮换 Key），不会写入 localStorage。</p>
           <div class="admform">
-            <input id="admToken" type="password" placeholder="X-Admin-Token" autocomplete="off" style="min-width:260px">
+            <input id="admToken" type="password" placeholder="X-Admin-Token" autocomplete="off" class="minw260">
             <button class="admbtn primary" id="admLoad" type="button">加载用户列表</button>
             <button class="admbtn" id="admClear" type="button">清除令牌</button>
           </div>
-          <div id="admMsg" class="admmuted" style="margin-top:8px"></div>
+          <div id="admMsg" class="admmuted mt8"></div>
         </div>
 
         <div class="panel">
@@ -396,8 +396,8 @@
           <h3>用户列表 <span class="admmuted" id="admUserCount"></span></h3>
           <p>角色 / 部门 / 密级 / 启用状态可编辑，改动即时生效并写入审计日志；停用后该用户所有 Key 立刻失效。</p>
           <div id="admUsers" class="admwrap"><p class="admmuted">输入管理员令牌后加载。</p></div>
-          <div id="admUserEdit" style="display:none;margin-top:10px;border-top:1px dashed var(--line);padding-top:10px">
-            <div class="admmuted" id="admEditWho" style="margin-bottom:4px"></div>
+          <div id="admUserEdit" class="subpanel" hidden>
+            <div class="admmuted mb4" id="admEditWho"></div>
             <div class="admform">
               <input id="admEditName" placeholder="姓名" autocomplete="off">
               <select id="admEditRole">
@@ -434,10 +434,10 @@
             <input id="admAppScopes" value="chat,files,usage" placeholder="scopes（逗号分隔）" autocomplete="off">
             <button class="admbtn primary" id="admAppCreate" type="button">创建应用</button>
           </div>
-          <div id="admAppMsg" class="admmuted" style="margin-top:6px"></div>
-          <div id="admApps" class="admwrap" style="margin-top:8px"><p class="admmuted">输入管理员令牌后加载。</p></div>
-          <div id="admAppDetail" style="display:none;margin-top:10px;border-top:1px dashed var(--line);padding-top:10px">
-            <div class="admmuted" id="admAppWho" style="margin-bottom:6px"></div>
+          <div id="admAppMsg" class="admmuted mt6"></div>
+          <div id="admApps" class="admwrap mt8"><p class="admmuted">输入管理员令牌后加载。</p></div>
+          <div id="admAppDetail" class="subpanel" hidden>
+            <div class="admmuted mb6" id="admAppWho"></div>
             <div class="admform">
               <input id="admAppScopesEdit" placeholder="scopes（逗号分隔）" autocomplete="off">
               <input id="admAppQMsg" type="number" min="0" placeholder="每日消息配额（留空=默认，0=不限）" autocomplete="off">
@@ -454,15 +454,15 @@
               <button class="admbtn" id="admAppDelete" type="button">删除应用</button>
               <button class="admbtn" id="admAppClose" type="button">关闭</button>
             </div>
-            <div id="admAppDetailMsg" class="admmuted" style="margin-top:6px"></div>
+            <div id="admAppDetailMsg" class="admmuted mt6"></div>
             <div id="admAppNewKey"></div>
-            <h3 style="margin-top:10px">Key 列表</h3>
+            <h3 class="mt10">Key 列表</h3>
             <div class="admform">
               <input id="admAppKeyLabel" placeholder="Key 标签（如 生产环境）" maxlength="64" autocomplete="off">
               <button class="admbtn primary" id="admAppKeyCreate" type="button">签发新 Key</button>
             </div>
-            <div id="admAppKeys" class="admwrap" style="margin-top:6px"></div>
-            <h3 style="margin-top:10px">用量与成本（近 30 天）</h3>
+            <div id="admAppKeys" class="admwrap mt6"></div>
+            <h3 class="mt10">用量与成本（近 30 天）</h3>
             <div id="admAppUsage" class="admwrap"></div>
           </div>
         </div>
@@ -471,7 +471,7 @@
           <h3>预算与成本中心 <span class="admmuted" id="admBudgetSummary"></span></h3>
           <p>部门 / 应用<b>月度预算</b>（token 或成本 ¥，UTC 自然月）：≥80% 告警、≥100% 按策略动作（<code>alert</code> 仅告警 / <code>downgrade</code> 强制 direct 廉价模型 / <code>block</code> 拒绝 429）。配额是限流，预算是结算。</p>
           <div class="admform"><button class="admbtn" id="admBudgetReload" type="button">刷新预算状态</button></div>
-          <div id="admBudgets" class="admwrap" style="margin-top:8px"><p class="admmuted">输入管理员令牌后加载。</p></div>
+          <div id="admBudgets" class="admwrap mt8"><p class="admmuted">输入管理员令牌后加载。</p></div>
         </div>
 
         <div class="panel">
@@ -498,19 +498,19 @@
           <h3>Prompt 资产与发布 <span class="admmuted" id="admPromptSummary"></span></h3>
           <p>提示词是版本化资产：草稿 → 灰度（按用户确定性分桶 1~99%）→ 生产 / 回滚。改提示词不再发版；每次回答的 <code>meta.prompt_versions</code> 记录实际生效版本。</p>
           <div id="admPrompts" class="admwrap"><p class="admmuted">输入管理员令牌后加载。</p></div>
-          <div id="admPromptDetail" style="display:none;margin-top:10px;border-top:1px dashed var(--line);padding-top:10px">
-            <div class="admmuted" id="admPromptWho" style="margin-bottom:6px"></div>
+          <div id="admPromptDetail" class="subpanel" hidden>
+            <div class="admmuted mb6" id="admPromptWho"></div>
             <div class="admform">
-              <textarea id="admPromptNew" rows="5" placeholder="新版本正文（保存为草稿，不会立即影响线上）" style="width:100%;min-height:90px"></textarea>
+              <textarea id="admPromptNew" rows="5" placeholder="新版本正文（保存为草稿，不会立即影响线上）" class="plan-editor"></textarea>
             </div>
-            <div class="admform" style="margin-top:6px">
+            <div class="admform mt6">
               <input id="admPromptNote" placeholder="变更说明（changelog）" maxlength="256" autocomplete="off">
               <button class="admbtn primary" id="admPromptCreate" type="button">保存为草稿</button>
               <button class="admbtn" id="admPromptRollback" type="button">取消灰度 / 回滚</button>
               <button class="admbtn" id="admPromptClose" type="button">关闭</button>
             </div>
-            <div id="admPromptMsg" class="admmuted" style="margin-top:6px"></div>
-            <div id="admPromptVersions" class="admwrap" style="margin-top:8px"></div>
+            <div id="admPromptMsg" class="admmuted mt6"></div>
+            <div id="admPromptVersions" class="admwrap mt8"></div>
           </div>
         </div>
 

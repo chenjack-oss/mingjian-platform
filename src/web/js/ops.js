@@ -10,13 +10,13 @@ function opsBarList(rows, labelFn, max){
   return rows.map(x=>{
     const w = max>0 ? Math.max(2, Math.round(x.count / max * 140)) : 2;
     return '<div>'+esc(labelFn(x))+'<span class="cnt">'+(x.count||0)+'</span>'
-      + '<span class="bar" style="width:'+w+'px"></span></div>';
+      + '<span class="bar" data-w="'+w+'"></span></div>';
   }).join('');
 }
 async function renderOpsOverview(){
   const grid = $('opsGrid'); if(!grid) return;
   const days = $('opsDays') ? $('opsDays').value : '7';
-  const scope = ($('opsScope') && $('opsScope').style.display !== 'none' && $('opsScope').value) || 'self';
+  const scope = ($('opsScope') && !$('opsScope').hidden && $('opsScope').value) || 'self';
   grid.innerHTML = '<div class="stat"><b>…</b><span>加载中</span></div>';
   $('opsHint').textContent = '加载中…';
   let d;
@@ -47,7 +47,7 @@ async function renderOpsOverview(){
     ['深度调研（异步）', opsNum((d.research||{}).requests), '平均 '+opsSec((d.research||{}).avg_sec)+' / P95 '+opsSec((d.research||{}).p95_sec)],
   ];
   grid.innerHTML = items.map(([k,v,sub])=>
-    '<div class="stat"><b>'+esc(String(v))+'</b><span>'+esc(k)+'</span><span class="admmuted" style="display:block;margin-top:2px">'+esc(sub)+'</span></div>').join('');
+    '<div class="stat"><b>'+esc(String(v))+'</b><span>'+esc(k)+'</span><span class="admmuted block-mt2">'+esc(sub)+'</span></div>').join('');
   $('opsHint').textContent = (d.scope==='all'?'全平台':'仅我') + ' · 最近 ' + d.days + ' 天 · 更新于 ' + fmtTime(d.generated_at);
 
   // 每日趋势（柱高按请求数，降级部分用另一根柱对比）
@@ -59,11 +59,12 @@ async function renderOpsOverview(){
     const hd = x.degraded ? Math.max(2, Math.round((x.degraded||0)/maxReq*70)) : 0;
     const tip = x.date+'：请求 '+(x.requests||0)+'，降级 '+(x.degraded||0)+'，来源 '+(x.sources||0)+'，平均 '+opsSec(x.avg_sec);
     return '<div class="opsbar" title="'+esc(tip)+'">'
-      + (hd ? '<div class="col degr" style="height:'+hd+'px"></div>' : '')
-      + '<div class="col" style="height:'+h+'px"></div>'
+      + (hd ? '<div class="col degr" data-h="'+hd+'"></div>' : '')
+      + '<div class="col" data-h="'+h+'"></div>'
       + '<div class="lab">'+esc(x.date)+'</div>'
       + '<div class="lab">'+(x.requests||0)+'</div></div>';
   }).join('') + '</div>' : '<p class="admmuted">暂无数据</p>';
+  applyDataDims($('opsTrend'));
 
   // 降级原因
   const degr = d.degradation_reasons || [];
@@ -71,6 +72,7 @@ async function renderOpsOverview(){
   $('opsDegr').innerHTML = degr.length
     ? opsBarList(degr, x => degradationLabel(x.code) + '（' + x.code + '）', maxDegr)
     : '<span class="admmuted">时间窗内没有降级记录。</span>';
+  applyDataDims($('opsDegr'));
 
   // 档位表现
   const tiersObj = d.by_tier || {};
@@ -93,6 +95,7 @@ async function renderOpsOverview(){
   $('opsTools').innerHTML = tools.length
     ? opsBarList(tools, x => x.name, maxTool)
     : '<span class="admmuted">时间窗内没有工具调用记录。</span>';
+  applyDataDims($('opsTools'));
 }
 async function renderStats(){
   const r = await api('/v1/usage');
@@ -109,7 +112,7 @@ async function renderStats(){
   ];
   $('statGrid').innerHTML = items.map(([k,v])=>
     '<div class="stat"><b>'+v+'</b><span>'+k+'</span></div>').join('');
-  if($('opsScope')) $('opsScope').style.display = (meRole === 'admin') ? '' : 'none';
+  if($('opsScope')) $('opsScope').hidden = (meRole !== 'admin');
   await renderOpsOverview();
 
   // P-4：token 成本核算。token 数是客观记账，成本按配置单价换算（未配单价只报 token）。
@@ -122,11 +125,11 @@ async function renderStats(){
         const t = cd.totals||{};
         const fmtCost = v => (v==null||v===0) ? '未计费' : ('¥'+Number(v).toFixed(4));
         let byModel = (cd.by_model||[]).map(m =>
-          '<div style="font-size:12.5px;color:#8a8f99;margin-top:2px">'
+          '<div class="note-soft mt2">'
           + esc(m.model||'unknown')+'：入 '+m.input_tokens+' / 出 '+m.output_tokens
           + ' token' + (m.cost!=null?' · '+fmtCost(m.cost):'') + '</div>'
         ).join('');
-        if(!byModel) byModel = '<div style="font-size:12.5px;color:#8a8f99">近 30 天暂无 token 用量</div>';
+        if(!byModel) byModel = '<div class="note-soft">近 30 天暂无 token 用量</div>';
         costEl.innerHTML = '<h3>Token 成本 <span class="st ok">近 30 天</span></h3>'
           + '<p>输入 '+t.input_tokens+' token · 输出 '+t.output_tokens+' token'
           + ' · 合计 '+fmtCost(t.cost)+'</p>' + byModel;

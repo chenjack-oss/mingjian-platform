@@ -23,7 +23,7 @@ def test_frontend_effort_visibility_contract():
     assert "function effortSupported(id)" in html
     assert "return (m.provider || '') === 'deepseek';" in html
     assert "if(!ok) curEffort = '';" in html
-    assert "el.style.display = ok ? '' : 'none';" in html
+    assert "el.hidden = !ok;" in html
     # 选模型时同步刷新控件 + 发送时兜底不传 effort
     assert "if(!effortSupported(curModel)) curEffort = '';" in html
     assert "const effort = effortSupported(curModel) ? curEffort : '';" in html
