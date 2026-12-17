@@ -73,6 +73,8 @@ BLOCK_ACTIONS = ("off", "block")
 
 # 输出被拦截时替换成的固定文案（不含原文，不进入缓存）
 BLOCKED_OUTPUT_TEXT = "抱歉，该回答未通过内容安全审核，已被拦截。"
+# 记忆列表单条被拦截时的占位文案（不删库，仅隐藏；原文不返回）
+BLOCKED_MEMORY_TEXT = "[该条记忆未通过内容安全审核，已隐藏]"
 
 
 @dataclass(frozen=True)
@@ -276,21 +278,24 @@ def gate_local(text: str, direction: str = "input") -> GateResult:
     return GateResult(text=text)
 
 
-def block_message(direction: str, res: GateResult) -> str:
-    """把拦截结果翻译成给调用方的可读说明（绝不回显原文/命中词）。"""
+def block_message(direction: str, res: GateResult, label: str = "输入") -> str:
+    """把拦截结果翻译成给调用方的可读说明（绝不回显原文/命中词）。
+
+    label：主体称谓（默认「输入」；反馈备注等入口可传「反馈备注」）。
+    """
     if res.reason.startswith("pii"):
         labels = "、".join(KIND_LABEL.get(k, k) for k in sorted(res.hits))
         if direction == "input":
-            return (f"输入包含敏感个人信息（{labels}），按当前内容安全策略拒绝处理；"
+            return (f"{label}包含敏感个人信息（{labels}），按当前内容安全策略拒绝处理；"
                     f"可先自行脱敏后重试")
         return "回答包含敏感个人信息，按当前内容安全策略已拦截"
     if res.reason == "blocklist":
-        return "输入命中内容安全策略（违规词表），已被拦截"
+        return f"{label}命中内容安全策略（违规词表），已被拦截"
     if res.reason.startswith("moderation"):
-        return "输入未通过外部内容审核，已被拦截"
+        return f"{label}未通过外部内容审核，已被拦截"
     if res.reason == "moderation_unavailable":
         return "外部内容审核服务不可用，按合规策略（fail-closed）已拦截，请稍后重试"
-    return "输入未通过内容安全策略"
+    return f"{label}未通过内容安全策略"
 
 
 # ---------------------------------------------------------------------------
@@ -397,6 +402,20 @@ async def _gate(text: str, direction: str, *, user_id: str = "",
                         _metrics.record_content_gate(direction, "error", "moderation")
                     except Exception:   # noqa: BLE001
                         pass
+    observe(direction, res, user_id=user_id, session_id=session_id)
+    return res
+
+
+def gate_sync(text: str, direction: str = "output", *, user_id: str = "",
+              session_id: str = "") -> GateResult:
+    """同步边界用的闸门（只跑本地确定性规则 + 留痕，不调外部审核）。
+
+    用于同步上下文：上传文件读取成文本、记忆列表/记忆写入/提示词注入、
+    反馈备注等 —— 这些路径不能 await 外部审核网关（会阻塞事件循环或拖慢
+    纯函数调用），但 PII 脱敏 / 词表拦截的本地规则必须与主链路同一口径。
+    需要外部审核的入口（聊天/任务/反馈提交）走 `gate_input` / `gate_output`。
+    """
+    res = gate_local(text, direction)
     observe(direction, res, user_id=user_id, session_id=session_id)
     return res
 

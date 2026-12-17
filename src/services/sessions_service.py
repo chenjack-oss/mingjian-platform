@@ -16,6 +16,7 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from src.db import repo
+from src.governance import content as content_gate
 from src.identity.namespace import make_thread_id
 from src.routing.tiers import ALL_TIERS, AUTO
 from src.services.common import serialize_row, serialize_rows
@@ -128,14 +129,25 @@ def apply_replay(user_id: str, session_id: str, replay_id: int,
 # ---------------------------------------------------------------------------
 # 反馈（在线闭环）：用户对 assistant 消息的 👍 / 👎
 # ---------------------------------------------------------------------------
-def add_feedback(user_id: str, message_id: int, rating: int,
-                 comment: str = "", reason_tag: str = "") -> Dict[str, Any]:
-    """新建或更新对某条消息的反馈（同用户同消息只留一条）。"""
+async def add_feedback(user_id: str, message_id: int, rating: int,
+                       comment: str = "", reason_tag: str = "") -> Dict[str, Any]:
+    """新建或更新对某条消息的反馈（同用户同消息只留一条）。
+
+    D8-9 补口：`comment` / `reason_tag` 提交前过输入闸门（与聊天入口同口径，
+    含外部审核）—— mask 落库脱敏后的文本；block → 400（文案不包含原文/命中词）。
+    """
     if rating not in (1, -1):
         raise BadRequestError("rating 必须是 1 或 -1")
+    gated: Dict[str, str] = {}
+    for field, raw in (("comment", (comment or "").strip()),
+                       ("reason_tag", (reason_tag or "").strip())):
+        res = await content_gate.gate_input(raw, user_id=user_id)
+        if res.action == "block":
+            raise BadRequestError(content_gate.block_message("input", res, label="反馈备注"))
+        gated[field] = res.text if res.action == "mask" else raw
     try:
         fb = repo.add_feedback(user_id, message_id, rating,
-                               (comment or "").strip(), (reason_tag or "").strip())
+                               gated["comment"], gated["reason_tag"])
     except repo.NotFound:
         raise NotFoundError("消息不存在")
     except repo.Forbidden:

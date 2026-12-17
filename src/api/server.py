@@ -1120,9 +1120,9 @@ async def stream_message(session_id: str, body: SendMessageIn,
 @app.post("/v1/messages/{message_id}/feedback")
 async def submit_feedback(message_id: int, body: FeedbackIn,
                           user: Dict = Depends(auth.current_user)):
-    """提交 👍 / 👎 反馈（rating 校验、裁剪与归属校验在 sessions_service）。"""
-    return sessions_service.add_feedback(user["id"], message_id, body.rating,
-                                         body.comment, body.reason_tag)
+    """提交 👍 / 👎 反馈（rating / 输入闸门 / 裁剪 / 归属校验在 sessions_service）。"""
+    return await sessions_service.add_feedback(user["id"], message_id, body.rating,
+                                               body.comment, body.reason_tag)
 
 
 @app.get("/v1/feedback", dependencies=[Depends(auth.require_admin)])
