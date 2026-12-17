@@ -41,7 +41,7 @@ from src.routing.tiers import ALL_TIERS, AUTO, RESEARCH, TIER_META, resolve_tier
 from src.session import checkpointer, service, stream
 from src.tasks import dispatch as tasks
 
-from src.services import apps_service, users_service
+from src.services import apps_service, data_service, users_service
 from src.services.audit import admin_audit as _admin_audit
 from src.services.common import (app_key_public as _app_key_public,
                                  public_user as _public_user,
@@ -454,6 +454,25 @@ async def me(user: Dict = Depends(auth.current_user)):
                       "org_id": app.get("org_id") or None, "scopes": app.get("scopes"),
                       "key_id": app.get("key_id"), "key_label": app.get("key_label")}
     return out
+
+
+# ---------------------------------------------------------------------------
+# 自助数据治理（P2）：个人数据导出 / 一键清空（仅用户 Key；应用凭证默认拒）
+# ---------------------------------------------------------------------------
+@app.get("/v1/me/export")
+async def me_export(user: Dict = Depends(auth.current_user)):
+    """导出当前用户全部个人工作区数据（会话/消息/文件清单/反馈/记忆/用量汇总）。"""
+    return data_service.export_user_data(user["id"])
+
+
+class PurgeDataIn(BaseModel):
+    confirm: str = ""
+
+
+@app.post("/v1/me/purge")
+async def me_purge(body: PurgeDataIn, user: Dict = Depends(auth.current_user)):
+    """一键清空个人工作区数据（防误触：必须传 confirm="DELETE"）。"""
+    return data_service.purge_user_data(user["id"], body.confirm)
 
 
 # ---------------------------------------------------------------------------
@@ -1023,20 +1042,8 @@ async def patch_session(session_id: str, body: UpdateSessionIn,
 
 @app.delete("/v1/sessions/{session_id}")
 async def remove_session(session_id: str, user: Dict = Depends(auth.current_user)):
-    try:
-        repo.delete_session(user["id"], session_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该会话")
-    # 清理该会话的引用校验注册表：不清理会只增不减（内存慢泄漏）。
-    # key 用的是 make_thread_id（citation_key），与检索时 register_urls 的键一致。
-    try:
-        from src.capabilities import citation_guard
-        citation_guard.clear(make_thread_id(user["id"], session_id))
-    except Exception:               # noqa: BLE001 清理失败不影响删除主流程
-        pass
-    return {"status": "deleted", "session_id": session_id}
+    """删除会话：级联清理消息/反馈/文件/任务/派生记忆 + 磁盘目录 + 审计（data_service）。"""
+    return data_service.delete_session(user["id"], session_id)
 
 
 @app.post("/v1/sessions/{session_id}/messages")
@@ -1456,18 +1463,8 @@ async def download_artifact(session_id: str, filename: str,
 
 @app.delete("/v1/files/{file_id}")
 async def remove_file(file_id: str, user: Dict = Depends(auth.current_user)):
-    try:
-        rec = repo.get_file(user["id"], file_id)
-    except repo.NotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "文件不存在")
-    except repo.Forbidden:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "文件不存在")
-    try:
-        Path(rec["storage_path"]).unlink(missing_ok=True)
-    except Exception:
-        pass
-    repo.delete_file(user["id"], file_id)
-    return {"status": "deleted", "file_id": file_id}
+    """删除上传文件（记录 + 磁盘 + file_delete 审计；不存在/越权统一 404）。"""
+    return data_service.delete_file(user["id"], file_id)
 
 
 # ---------------------------------------------------------------------------
