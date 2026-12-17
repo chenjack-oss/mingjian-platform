@@ -2,11 +2,12 @@
 """服务层拆分（三笔债之一：API 不再直连仓储）的架构守卫与行为单测。
 
 背景：`src/api/server.py` 曾 2300+ 行、176 处 `repo.` 直接调用 —— 业务规则、校验、
-审计全写在路由里，接第二个业务域时权限/配额/审计只能复制粘贴。本轮先拆
-users / apps 两个域 + 公共 errors/audit/common/validation/quota_service：
+审计全写在路由里，接第二个业务域时权限/配额/审计只能复制粘贴。已拆出
+users / apps / orgs（组织·成员·租户配额·部门树）/ data 四个域 +
+公共 errors/audit/common/validation/quota_service：
   - 路由只做 HTTP 关心的事（鉴权依赖 / Pydantic 出入参 / 响应透传）；
   - 服务层不 import fastapi，抛 ServiceError 子类，由 API 层异常处理器统一映射；
-  - `server.py` 的 repo 调用数设**只降不升**的天花板（130），新域必须写服务层。
+  - `server.py` 的 repo 调用数设**只降不升**的天花板（61），新域必须写服务层。
 """
 import ast
 import re
@@ -17,7 +18,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SERVICES = ROOT / "src" / "services"
 SERVER_PY = ROOT / "src" / "api" / "server.py"
-REPO_CALL_CEILING = 130      # 2026-12-17 拆分后 176 → 130；只能降不能升
+REPO_CALL_CEILING = 61       # 2026-12-17 组织域迁出后 130 → 61；只能降不能升
 
 
 @pytest.fixture(autouse=True)
@@ -79,12 +80,18 @@ def test_api_repo_debt_ratchet_only_goes_down():
     # 服务层确实承担了数据访问与审计
     apps_src = (SERVICES / "apps_service.py").read_text(encoding="utf-8")
     users_src = (SERVICES / "users_service.py").read_text(encoding="utf-8")
+    orgs_src = (SERVICES / "orgs_service.py").read_text(encoding="utf-8")
     assert "repo.create_app(" in apps_src and "repo.rotate_app_key(" in apps_src
     assert "repo.update_user(" in users_src and "repo.count_active_admins()" in users_src
-    # 路由不再内联业务实现（抽查关键规则只存在于服务层）
+    assert "repo.create_org(" in orgs_src and "repo.update_org_quota(" in orgs_src
+    assert "repo.create_department(" in orgs_src and "repo.assign_user_department(" in orgs_src
+    # 路由不再内联业务实现（抽查关键规则/审计动作只存在于服务层）
     assert "不能停用或降级最后一个活跃管理员" in users_src
     assert "不能停用或降级最后一个活跃管理员" not in src
     assert "应用已停用，不能签发 Key" in apps_src and "应用已停用，不能签发 Key" not in src
+    for action in ("org_create", "org_quota_update", "dept_assign_member", "dept_update"):
+        assert f'"{action}"' in orgs_src and f'"{action}"' not in src, action
+    assert "仅 owner/admin 可管理部门" in orgs_src and "仅 owner/admin 可管理部门" not in src
 
 
 def test_users_service_validation_errors_and_last_admin_guard():
@@ -253,3 +260,131 @@ def test_service_error_is_mapped_to_http_and_quota_reexports():
         r3 = client.patch(f"/v1/users/{uid}", headers=HDR, json={"role": "employee"})
         assert r3.status_code == 409
         assert "最后一个活跃管理员" in r3.json()["detail"]
+
+def test_orgs_service_isolation_quota_departments_and_audit():
+    """组织域迁入 orgs_service 后：越权 403 不泄漏、成员只读/管理员可写、配额与部门约束、审计齐全。"""
+    from src.db import repo
+    from src.services import orgs_service
+    from src.services.errors import BadRequestError, ForbiddenError, NotFoundError
+
+    # 管理员动作审计需要至少一个活跃 admin 作为 actor
+    repo.create_user("审计管理员", "admin")
+    owner = repo.create_user("组织 owner", "employee")["user"]
+    plain = repo.create_user("普通成员", "employee")["user"]
+    admin_m = repo.create_user("管理员成员", "employee")["user"]
+    outsider = repo.create_user("外部用户", "employee")["user"]
+
+    org_id = orgs_service.create_org(owner["id"], "测试组织")["org"]["id"]
+    assert orgs_service.list_orgs(owner["id"])["count"] == 1
+
+    # 越权一律 ForbiddenError（403），不返回 404、不泄漏组织是否存在
+    with pytest.raises(ForbiddenError):
+        orgs_service.get_org_detail(outsider["id"], org_id)
+    with pytest.raises(ForbiddenError):
+        orgs_service.get_org_detail(owner["id"], "org_missing")
+    with pytest.raises(ForbiddenError):
+        orgs_service.list_departments(outsider["id"], org_id)
+    with pytest.raises(ForbiddenError):
+        orgs_service.org_usage(outsider["id"], org_id)
+
+    # 邀请成员：仅 owner/admin；角色只能是 admin/member（repo 层 ValueError → 400）
+    assert orgs_service.add_member(org_id, owner["id"], plain["id"], "member")["status"] == "added"
+    assert orgs_service.add_member(org_id, owner["id"], admin_m["id"], "admin")["status"] == "added"
+    with pytest.raises(ForbiddenError) as e0:
+        orgs_service.add_member(org_id, plain["id"], outsider["id"], "member")
+    assert "仅 owner/admin" in e0.value.detail
+    with pytest.raises(BadRequestError):
+        orgs_service.add_member(org_id, owner["id"], outsider["id"], "owner")
+    detail = orgs_service.get_org_detail(plain["id"], org_id)
+    assert detail["org"]["id"] == org_id
+    assert {m["user_id"] for m in detail["members"]} == {owner["id"], plain["id"], admin_m["id"]}
+
+    # owner 保护：不可改 owner 角色、不可移除 owner、仅 owner 可删组织
+    with pytest.raises(ForbiddenError):
+        orgs_service.update_member(org_id, owner["id"], owner["id"], "member")
+    with pytest.raises(ForbiddenError):
+        orgs_service.remove_member(org_id, owner["id"], owner["id"])
+    with pytest.raises(ForbiddenError):
+        orgs_service.delete_org(plain["id"], org_id)
+    # admin 可改/移除普通成员；不存在 → NotFound
+    assert orgs_service.update_member(org_id, plain["id"], admin_m["id"], "admin")["role"] == "admin"
+    assert orgs_service.update_member(org_id, plain["id"], owner["id"], "member")["role"] == "member"
+    with pytest.raises(NotFoundError):
+        orgs_service.remove_member(org_id, "u_missing", owner["id"])
+
+    # 租户配额：普通成员只读（无成员消耗明细），仅 owner/admin 可改；显式 null=继承默认
+    q_plain = orgs_service.org_quota_get(plain["id"], org_id)
+    assert q_plain["can_edit"] is False and "members_today" not in q_plain
+    assert q_plain["my_role"] == "member"
+    with pytest.raises(ForbiddenError) as e1:
+        orgs_service.org_quota_update(plain["id"], org_id, {"quota_messages_per_day": 100})
+    assert "仅组织 owner/admin 可修改租户配额" in e1.value.detail
+    q_owner = orgs_service.org_quota_get(owner["id"], org_id)
+    assert q_owner["can_edit"] is True and "members_today" in q_owner
+    upd = orgs_service.org_quota_update(owner["id"], org_id, {
+        "quota_messages_per_day": 500, "quota_searches_per_day": None})
+    assert upd["changed"]["quota_messages_per_day"] == [None, 500]
+    assert repo.get_org_row(org_id)["quota_messages_per_day"] == 500
+    with pytest.raises(BadRequestError) as e2:
+        orgs_service.org_quota_update(owner["id"], org_id, {})
+    assert "没有可更新的字段" in e2.value.detail
+    with pytest.raises(BadRequestError):
+        orgs_service.org_quota_update(owner["id"], org_id, {"quota_messages_per_day": -1})
+    with pytest.raises(ForbiddenError):
+        orgs_service.org_quota_update(owner["id"], "org_missing",
+                                      {"quota_messages_per_day": 1})
+
+    # 组织用量 / 预算视图：成员可查用量，预算仅 owner/admin
+    usage = orgs_service.org_usage(plain["id"], org_id)
+    assert usage["org_id"] == org_id and usage["member_count"] == 3
+    with pytest.raises(ForbiddenError) as e3:
+        orgs_service.org_budgets_view(plain["id"], org_id)
+    assert "仅 owner/admin 可查看组织预算" in e3.value.detail
+    assert isinstance(orgs_service.org_budgets_view(owner["id"], org_id), dict)
+
+    # 部门树：成员可读不可写；预算字段校验；分配/移除成员；删除约束
+    with pytest.raises(ForbiddenError) as e4:
+        orgs_service.create_department(plain["id"], org_id, "越权部门")
+    assert "仅 owner/admin 可管理部门" in e4.value.detail
+    root = orgs_service.create_department(owner["id"], org_id, "技术部")["department"]
+    child = orgs_service.create_department(owner["id"], org_id, "算法组", root["id"])["department"]
+    assert root["path"] == f"/{root['id']}/" and child["path"] == f"/{root['id']}/{child['id']}/"
+    assert orgs_service.list_departments(plain["id"], org_id)["count"] == 2
+    with pytest.raises(NotFoundError):
+        orgs_service.create_department(owner["id"], org_id, "x", "d_missing")
+    with pytest.raises(BadRequestError):
+        orgs_service.update_department(owner["id"], org_id, child["id"], {})
+    with pytest.raises(BadRequestError):
+        orgs_service.update_department(owner["id"], org_id, child["id"], {"budget_action": "explode"})
+    mv = orgs_service.update_department(owner["id"], org_id, child["id"],
+                                        {"name": "算法与模型组", "budget_tokens": 1000,
+                                         "budget_action": "downgrade"})
+    assert mv["department"]["name"] == "算法与模型组"
+    assert mv["department"]["budget_tokens"] == 1000
+    with pytest.raises(NotFoundError):
+        orgs_service.update_department(owner["id"], org_id, "d_missing", {"name": "x"})
+
+    assigned = orgs_service.assign_department_member(owner["id"], org_id, child["id"], plain["id"])
+    assert assigned["status"] == "assigned" and assigned["user"]["dept_id"] == child["id"]
+    assert "api_key_hash" not in assigned["user"]
+    with pytest.raises(ForbiddenError):
+        orgs_service.assign_department_member(owner["id"], org_id, child["id"], outsider["id"])
+    with pytest.raises(BadRequestError) as e5:
+        orgs_service.delete_department(owner["id"], org_id, root["id"])
+    assert "子部门" in e5.value.detail
+    with pytest.raises(BadRequestError) as e6:
+        orgs_service.delete_department(owner["id"], org_id, child["id"])
+    assert "用户" in e6.value.detail
+    rm = orgs_service.remove_department_member(owner["id"], org_id, child["id"], plain["id"])
+    assert rm["status"] == "removed" and rm["user"]["dept_id"] is None
+    assert orgs_service.delete_department(owner["id"], org_id, child["id"])["status"] == "deleted"
+    assert orgs_service.delete_department(owner["id"], org_id, root["id"])["status"] == "deleted"
+    with pytest.raises(NotFoundError):
+        orgs_service.delete_department(owner["id"], org_id, root["id"])
+
+    # 删除组织（仅 owner）+ 审计动作齐全
+    assert orgs_service.delete_org(owner["id"], org_id)["status"] == "deleted"
+    acts = {a["action"] for a in repo.list_audit(limit=300)}
+    assert {"org_create", "org_add_member", "org_update_member", "org_quota_update",
+            "dept_create", "dept_update", "dept_assign_member", "dept_remove_member",
+            "dept_delete", "org_delete"} <= acts, acts
