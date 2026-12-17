@@ -1162,6 +1162,8 @@ async def _dispatch_async(user: Dict, session_id: str, content: str, tier: str,
                                      force_new=force_new,
                                      reuse_user_message=reuse_user_message,
                                      org_id=org_id or None, app_id=app_id or None)
+    # D8-9 补口：eager 完成 / 幂等复用已有任务时也是「结果重放」，按当前策略重过输出闸门
+    row = await tasks_service.gate_result(user["id"], row)
     payload = {
         "async": True,
         "reused": reused,          # True = 命中幂等键，复用了已有任务
@@ -1214,9 +1216,9 @@ async def list_tasks(limit: int = 50, user: Dict = Depends(auth.current_user)):
 
 @app.get("/v1/tasks/{task_id}")
 async def get_task(task_id: str, user: Dict = Depends(auth.current_user)):
-    """任务详情（不存在/越权统一 404，不泄露存在性）。"""
-    return {"task": tasks.public(tasks_service.get_task(user["id"], task_id),
-                                  with_result=True)}
+    """任务详情（不存在/越权统一 404，不泄露存在性；历史 result 重放过输出闸门）。"""
+    row = await tasks_service.get_task(user["id"], task_id)
+    return {"task": tasks.public(row, with_result=True)}
 
 
 @app.post("/v1/tasks/{task_id}/retry")

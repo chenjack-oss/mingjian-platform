@@ -114,6 +114,7 @@ def test_api_repo_debt_ratchet_only_goes_down():
     assert "repo.delete_memory(" in mem_src and "repo.list_memories(" in mem_src
     assert "repo.list_audit(" in audit_src
     assert "repo.add_audit(" in tasks_src and "tasks.cancel(" in tasks_src
+    assert "gate_result" in tasks_src and "content_gate.gate_output(" in tasks_src
     for phrase in ("文件记录存在但磁盘上已丢失", "文件不存在"):
         assert phrase in files_src and phrase not in src, phrase
     for phrase in ("仅管理员可查看全部审计日志", "记忆不存在或无权删除"):
@@ -631,18 +632,18 @@ def test_tasks_service_error_mapping_audit_and_conflicts(monkeypatch):
     sid = repo.create_session(owner["id"], "任务会话")["id"]
 
     with pytest.raises(NotFoundError) as e0:
-        tasks_service.get_task(owner["id"], "t_missing")
+        asyncio.run(tasks_service.get_task(owner["id"], "t_missing"))
     assert e0.value.detail == "任务不存在"
     with pytest.raises(NotFoundError) as e1:
-        tasks_service.get_task(other["id"], "t_missing")
+        asyncio.run(tasks_service.get_task(other["id"], "t_missing"))
     assert e1.value.detail == "任务不存在"
 
     done = repo.create_task(owner["id"], sid, "direct", "q-done")
     repo.update_task(done["id"], status="success", result="ok")
-    got = tasks_service.get_task(owner["id"], done["id"])
+    got = asyncio.run(tasks_service.get_task(owner["id"], done["id"]))
     assert got["id"] == done["id"] and got["status"] == "success"
     with pytest.raises(NotFoundError) as e2:
-        tasks_service.get_task(other["id"], done["id"])
+        asyncio.run(tasks_service.get_task(other["id"], done["id"]))
     assert e2.value.detail == "任务不存在"
 
     # 状态冲突统一 409（ConflictError），措辞保持原样

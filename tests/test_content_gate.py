@@ -738,3 +738,71 @@ def test_memories_list_inject_and_write_gate(monkeypatch):
     assert mem._gate_memory_text("喜欢简洁回答", uid) == "喜欢简洁回答"
     monkeypatch.setattr(settings, "pii_output_action", "block")
     assert mem._gate_memory_text("电话13812345678", uid) is None
+
+def test_task_result_replay_goes_through_output_gate(monkeypatch):
+    """D8-9 补口：异步任务历史结果重放（GET /v1/tasks/{id} 等）按当前策略重过输出闸门。
+
+    - mask：返回脱敏内容 + meta.safety.output，库内原始 result 不动；
+    - block（词表 / 输出 PII=block）：返回固定拦截文案，审计 content_blocked 不含原文；
+    - 正常内容原样返回、不注入 safety。
+    """
+    from fastapi.testclient import TestClient
+    from src.api.server import app
+    from src.config import settings
+    from src.db import repo
+    from src.governance import content as C
+    from src.services import tasks_service
+
+    created = repo.create_user("任务回放员工", "employee")
+    u = created["user"]
+    api_key = created["api_key"]
+    uid = u["id"]
+    sid = repo.create_session(uid, "t")["id"]
+    tid = repo.create_task(uid, sid, "research", "调研")["id"]
+    raw = {"content": "客户电话 13812345678 请回电", "meta": {"ok": True}, "tier": "research"}
+    repo.update_task(tid, status="success", result=raw, error=None)
+
+    # 1) 默认输出 mask：重放时脱敏；库里原文保留（策略放宽后可再看）
+    row = asyncio.run(tasks_service.get_task(uid, tid))
+    assert "13812345678" not in row["result"]["content"]
+    assert "[手机号已脱敏]" in row["result"]["content"]
+    assert row["result"]["meta"]["safety"]["output"]["action"] == "mask"
+    assert row["result"]["meta"]["safety"]["output"]["hits"].get("mobile") == 1
+    assert "13812345678" in repo.get_task(tid)["result"]["content"]
+    # result 原 dict/meta 不被原地改写（返回副本）
+    assert raw["content"] == "客户电话 13812345678 请回电" and "safety" not in raw["meta"]
+
+    # 2) HTTP GET /v1/tasks/{id} 同样过闸门
+    with TestClient(app) as client:
+        r = client.get(f"/v1/tasks/{tid}", headers={"X-API-Key": api_key})
+        assert r.status_code == 200, r.text
+        assert "13812345678" not in r.json()["task"]["result"]["content"]
+        assert "[手机号已脱敏]" in r.json()["task"]["result"]["content"]
+
+    # 3) 策略收紧为输出 block：历史结果重放时变成固定拦截文案 + 审计（不含原文）
+    monkeypatch.setattr(settings, "pii_output_action", "block")
+    row2 = asyncio.run(tasks_service.get_task(uid, tid))
+    assert row2["result"]["content"] == C.BLOCKED_OUTPUT_TEXT
+    assert row2["result"]["meta"]["safety"]["output"]["action"] == "block"
+    assert "13812345678" not in json.dumps(row2, ensure_ascii=False, default=str)
+    blocks = [a for a in repo.list_audit(user_id=uid, limit=50, action="content_blocked")]
+    assert blocks and "direction=output" in blocks[0]["detail"]
+    assert "13812345678" not in json.dumps(blocks, ensure_ascii=False, default=str)
+    # 库内原文仍不动
+    assert "13812345678" in repo.get_task(tid)["result"]["content"]
+    monkeypatch.setattr(settings, "pii_output_action", "mask")
+
+    # 4) 违规词表收紧：同样在重放时拦截
+    repo.update_task(tid, result={"content": "这里包含内部机密 字样", "meta": {}})
+    monkeypatch.setattr(settings, "content_blocklist", "内部机密")
+    row3 = asyncio.run(tasks_service.get_task(uid, tid))
+    assert row3["result"]["content"] == C.BLOCKED_OUTPUT_TEXT
+    assert "内部机密" not in json.dumps(row3, ensure_ascii=False, default=str)
+    assert row3["result"]["meta"]["safety"]["output"]["reason"] == "blocklist"
+    monkeypatch.setattr(settings, "content_blocklist", "")
+
+    # 5) 正常内容原样返回、不注入 safety
+    repo.update_task(tid, result={"content": "订单 SO-900188 已发货", "meta": {"ok": True}})
+    row4 = asyncio.run(tasks_service.get_task(uid, tid))
+    assert row4["result"]["content"] == "订单 SO-900188 已发货"
+    assert "safety" not in (row4["result"].get("meta") or {})
