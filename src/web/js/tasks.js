@@ -148,10 +148,10 @@ async function trackTask(task, userW, userText){
     const intr = d.interrupt || {};
     const plan = intr.plan || [];
     const list = document.createElement('div');
-    list.style.cssText = 'margin:8px 0 4px;padding-left:18px;font-size:13px;line-height:1.9';
+    list.className = 'plan-list';
     list.innerHTML = plan.length
       ? plan.map((p,i)=>'<div>'+ (i+1) +'. '+esc(p)+'</div>').join('')
-      : '<div style="color:#8a8f99">（无子任务清单）</div>';
+      : '<div class="text-soft">（无子任务清单）</div>';
     w.appendChild(list);
 
     const okBtn = document.createElement('button');
@@ -181,8 +181,7 @@ async function trackTask(task, userW, userText){
     editBtn.onclick = ()=>{
       const txt = document.createElement('textarea');
       txt.value = plan.join('\n');
-      txt.style.cssText = 'width:100%;min-height:90px;border:1px solid var(--line);'
-        +'border-radius:8px;padding:8px;font:inherit;margin:6px 0;resize:vertical';
+      txt.className = 'plan-editor';
       list.innerHTML=''; list.appendChild(txt);
       const save = document.createElement('button');
       save.className='act'; save.textContent='按此修改确认';
@@ -195,7 +194,7 @@ async function trackTask(task, userW, userText){
         else{ save.disabled=false; save.textContent='按此修改确认'; }
       };
       list.appendChild(save);
-      editBtn.style.display='none';
+      editBtn.hidden = true;
     };
     acts.appendChild(editBtn);
     return;
@@ -291,8 +290,8 @@ function setBusy(b){
   $('send').disabled=b; $('send2').disabled=b;
   $('send').title = b? '模型运行中…':'发送';
   const showStop = !!(b && canStop);
-  if($('stopBtn')) $('stopBtn').style.display = showStop ? 'flex' : 'none';
-  if($('stopBtn2')) $('stopBtn2').style.display = showStop ? 'flex' : 'none';
+  if($('stopBtn')) $('stopBtn').hidden = !showStop;
+  if($('stopBtn2')) $('stopBtn2').hidden = !showStop;
 }
 function stopGeneration(){
   if(curAbort){ try{ curAbort.abort(); }catch(e){} }

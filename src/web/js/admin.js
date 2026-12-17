@@ -73,7 +73,7 @@ async function admLoadUsers(){
   catch(e){ box.innerHTML = '<p class="admmuted">网络错误：'+esc(String(e))+'</p>'; return; }
   if(!r.ok){
     let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
-    $('admMsg').innerHTML = '<span style="color:var(--warn)">加载失败：'+esc(msg)+'</span>';
+    $('admMsg').innerHTML = '<span class="text-warn">加载失败：'+esc(msg)+'</span>';
     box.innerHTML = '<p class="admmuted">请检查管理员令牌。</p>';
     return;
   }
@@ -91,7 +91,7 @@ async function admLoadUsers(){
       + '<td>'+esc(u.dept_id || '-')+' <span class="admmuted">/ ' + esc(String(u.secret_clearance == null ? '-' : u.secret_clearance)) + '</span></td>'
       + '<td>'+(u.status === 'active' ? '<span class="st ok">启用</span>' : '<span class="st no">停用</span>')+'</td>'
       + '<td><code>'+esc((u.api_key_prefix || '') + '…')+'</code></td>'
-      + '<td style="white-space:nowrap"><button class="admbtn" data-edit="'+esc(u.id || '')+'" type="button">编辑</button> '
+      + '<td class="nowrap"><button class="admbtn" data-edit="'+esc(u.id || '')+'" type="button">编辑</button> '
       + '<button class="admbtn" data-toggle="'+esc(u.id || '')+'" data-status="'+esc(u.status || 'active')+'" data-name="'+esc(u.name || u.id || '')+'" type="button">'
       + (u.status === 'active' ? '停用' : '启用') + '</button> '
       + '<button class="admbtn" data-rotate="'+esc(u.id || '')+'" data-name="'+esc(u.name || u.id || '')+'" type="button">轮换 Key</button></td>'
@@ -118,11 +118,11 @@ async function admLoadUsers(){
         }else{
           btn.disabled = false;
           let msg = 'HTTP '+rr.status; try{ msg = (await rr.json()).detail || msg; }catch(e){}
-          $('admMsg').innerHTML = '<span style="color:var(--warn)">轮换失败：'+esc(msg)+'</span>';
+          $('admMsg').innerHTML = '<span class="text-warn">轮换失败：'+esc(msg)+'</span>';
         }
       }catch(e){
         btn.disabled = false;
-        $('admMsg').innerHTML = '<span style="color:var(--warn)">轮换失败：'+esc(String(e))+'</span>';
+        $('admMsg').innerHTML = '<span class="text-warn">轮换失败：'+esc(String(e))+'</span>';
       }
     };
   });
@@ -141,12 +141,12 @@ function admEditUser(uid){
   $('admEditStatus').value = u.status || 'active';
   if($('admEditQMsg')) $('admEditQMsg').value = (u.quota_messages_per_day == null ? '' : String(u.quota_messages_per_day));
   if($('admEditQSearch')) $('admEditQSearch').value = (u.quota_searches_per_day == null ? '' : String(u.quota_searches_per_day));
-  box.style.display = '';
+  box.hidden = false;
   $('admEditName').focus();
 }
 function admCancelEdit(){
   admEditId = '';
-  const box = $('admUserEdit'); if(box) box.style.display = 'none';
+  const box = $('admUserEdit'); if(box) box.hidden = true;
 }
 async function admPatchUser(uid, payload){
   const r = await adminFetch('/v1/users/' + encodeURIComponent(uid), {
@@ -184,10 +184,10 @@ async function admSaveUser(){
     const savedId = admEditId;
     admCancelEdit();
     await admLoadUsers();   // 注意顺序：admLoadUsers 开头会清空 admMsg，成功提示必须放它后面
-    $('admMsg').innerHTML = '<span style="color:var(--ok, #1f8f4e)">已更新用户 ' + esc(savedId)
+    $('admMsg').innerHTML = '<span class="text-ok">已更新用户 ' + esc(savedId)
       + (n ? '（' + esc(Object.keys(d.changed).join(' / ')) + '）' : '（无变化）') + '</span>';
   }catch(e){
-    $('admMsg').innerHTML = '<span style="color:var(--warn)">保存失败：' + esc(String(e.message || e)) + '</span>';
+    $('admMsg').innerHTML = '<span class="text-warn">保存失败：' + esc(String(e.message || e)) + '</span>';
   }finally{ btn.disabled = false; }
 }
 async function admToggleUser(uid, curStatus, name){
@@ -196,10 +196,10 @@ async function admToggleUser(uid, curStatus, name){
   try{
     await admPatchUser(uid, {status: next});
     await admLoadUsers();
-    $('admMsg').innerHTML = '<span style="color:var(--ok, #1f8f4e)">已' + (next === 'active' ? '启用' : '停用')
+    $('admMsg').innerHTML = '<span class="text-ok">已' + (next === 'active' ? '启用' : '停用')
       + '用户 ' + esc(name) + '</span>';
   }catch(e){
-    $('admMsg').innerHTML = '<span style="color:var(--warn)">操作失败：' + esc(String(e.message || e)) + '</span>';
+    $('admMsg').innerHTML = '<span class="text-warn">操作失败：' + esc(String(e.message || e)) + '</span>';
   }
 }
 async function admCreateUser(){
@@ -212,7 +212,7 @@ async function admCreateUser(){
     const r = await adminFetch('/v1/users', {method:'POST', body: JSON.stringify({name, role})});
     if(!r.ok){
       let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
-      $('admMsg').innerHTML = '<span style="color:var(--warn)">创建失败：'+esc(msg)+'</span>';
+      $('admMsg').innerHTML = '<span class="text-warn">创建失败：'+esc(msg)+'</span>';
       return;
     }
     const d = await r.json();
@@ -221,7 +221,7 @@ async function admCreateUser(){
                   '只显示这一次，请立即交给用户保存；库中只有哈希。');
     admLoadUsers();
   }catch(e){
-    $('admMsg').innerHTML = '<span style="color:var(--warn)">创建失败：'+esc(String(e))+'</span>';
+    $('admMsg').innerHTML = '<span class="text-warn">创建失败：'+esc(String(e))+'</span>';
   }finally{ btn.disabled = false; }
 }
 function renderAdminModels(){

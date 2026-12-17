@@ -22,7 +22,7 @@ async function admLoadPrompts(){
     + rows.map(p=>'<tr>'
       + '<td><code>'+esc(p.key)+'</code></td>'
       + '<td>'+esc(p.name||'')+'</td>'
-      + '<td>'+(p.production ? ('v'+esc(String(p.production.version))+' <span class="admmuted">'+esc(String(p.production.chars))+' 字</span>') : '<span style="color:var(--warn)">无</span>')+'</td>'
+      + '<td>'+(p.production ? ('v'+esc(String(p.production.version))+' <span class="admmuted">'+esc(String(p.production.chars))+' 字</span>') : '<span class="text-warn">无</span>')+'</td>'
       + '<td>'+(p.canary ? ('v'+esc(String(p.canary.version))+' · '+esc(String(p.canary.rollout_pct))+'%') : '<span class="admmuted">—</span>')+'</td>'
       + '<td>'+esc(String(p.versions_count||0))+'</td>'
       + '<td><button class="admbtn" data-prompt-open="'+esc(p.key)+'" type="button">查看 / 发布</button></td>'
@@ -34,7 +34,7 @@ async function admLoadPrompts(){
 }
 async function admOpenPrompt(key){
   admPromptKey = key;
-  const panel = $('admPromptDetail'); if(panel) panel.style.display = '';
+  const panel = $('admPromptDetail'); if(panel) panel.hidden = false;
   if($('admPromptMsg')) $('admPromptMsg').textContent = '';
   if($('admPromptNew')) $('admPromptNew').value = '';
   if($('admPromptNote')) $('admPromptNote').value = '';
@@ -42,7 +42,7 @@ async function admOpenPrompt(key){
 }
 function admClosePrompt(){
   admPromptKey = '';
-  const p = $('admPromptDetail'); if(p) p.style.display = 'none';
+  const p = $('admPromptDetail'); if(p) p.hidden = true;
 }
 async function admLoadPromptDetail(){
   if(!admPromptKey) return;
@@ -73,7 +73,7 @@ async function admLoadPromptDetail(){
           + '<td>'+esc(String(v.chars || 0))+'</td>'
           + '<td class="wrap">'+esc(v.note || '-')+'</td>'
           + '<td>'+esc(fmtTime(v.created_at))+'</td>'
-          + '<td style="white-space:nowrap">'+(acts.join(' ') || '<span class="admmuted">—</span>')+'</td>'
+          + '<td class="nowrap">'+(acts.join(' ') || '<span class="admmuted">—</span>')+'</td>'
           + '</tr>';
       }).join('')
     + '</tbody></table>';
@@ -90,7 +90,7 @@ async function admLoadPromptDetail(){
       if(pctRaw == null) return;
       const pct = parseInt(pctRaw, 10);
       if(!Number.isInteger(pct) || pct < 1 || pct > 99){
-        if($('admPromptMsg')) $('admPromptMsg').innerHTML = '<span style="color:var(--warn)">灰度比例必须是 1~99 的整数</span>';
+        if($('admPromptMsg')) $('admPromptMsg').innerHTML = '<span class="text-warn">灰度比例必须是 1~99 的整数</span>';
         return;
       }
       await admPromptPost('/v1/prompts/' + encodeURIComponent(admPromptKey) + '/versions/'
@@ -101,10 +101,10 @@ async function admLoadPromptDetail(){
 async function admPromptPost(url, payload){
   if($('admPromptMsg')) $('admPromptMsg').textContent = '';
   let r; try{ r = await adminFetch(url, {method:'POST', body: JSON.stringify(payload)}); }
-  catch(e){ if($('admPromptMsg')) $('admPromptMsg').innerHTML = '<span style="color:var(--warn)">网络错误：'+esc(String(e))+'</span>'; return; }
+  catch(e){ if($('admPromptMsg')) $('admPromptMsg').innerHTML = '<span class="text-warn">网络错误：'+esc(String(e))+'</span>'; return; }
   if(!r.ok){
     let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
-    if($('admPromptMsg')) $('admPromptMsg').innerHTML = '<span style="color:var(--warn)">操作失败：'+esc(msg)+'</span>';
+    if($('admPromptMsg')) $('admPromptMsg').innerHTML = '<span class="text-warn">操作失败：'+esc(msg)+'</span>';
     return;
   }
   const d = await r.json();
@@ -117,7 +117,7 @@ async function admCreatePromptVersion(){
   const content = $('admPromptNew') ? $('admPromptNew').value : '';
   const note = $('admPromptNote') ? ($('admPromptNote').value || '').trim() : '';
   if(!content.trim()){
-    if($('admPromptMsg')) $('admPromptMsg').innerHTML = '<span style="color:var(--warn)">正文不能为空</span>';
+    if($('admPromptMsg')) $('admPromptMsg').innerHTML = '<span class="text-warn">正文不能为空</span>';
     return;
   }
   const btn = $('admPromptCreate'); if(btn) btn.disabled = true;

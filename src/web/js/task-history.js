@@ -30,7 +30,7 @@ async function renderTasks(){
         + '<td>'+esc(fmtTime(t.created_at))+'</td>'
         + '<td>'+taskStatusTag(t.status)+'</td>'
         + '<td>'+esc(t.tier || '-')+'</td>'
-        + '<td class="wrap" style="max-width:360px">'+esc((t.query || '').slice(0, 80))+'</td>'
+        + '<td class="wrap mw360">'+esc((t.query || '').slice(0, 80))+'</td>'
         + '<td><button class="admbtn" data-tview="'+esc(t.id || '')+'" type="button">查看</button>'
         + (['pending','running'].indexOf(t.status) >= 0
             ? ' <button class="admbtn" data-tcancel="'+esc(t.id || '')+'" type="button">取消</button>' : '')
@@ -51,11 +51,11 @@ async function renderTasks(){
           else{
             b.disabled = false;
             let msg = 'HTTP '+rr.status; try{ msg = (await rr.json()).detail || msg; }catch(e){}
-            $('taskMsg').innerHTML = '<span style="color:var(--warn)">取消失败：'+esc(msg)+'</span>';
+            $('taskMsg').innerHTML = '<span class="text-warn">取消失败：'+esc(msg)+'</span>';
           }
         }catch(e){
           b.disabled = false;
-          $('taskMsg').innerHTML = '<span style="color:var(--warn)">取消失败：'+esc(String(e))+'</span>';
+          $('taskMsg').innerHTML = '<span class="text-warn">取消失败：'+esc(String(e))+'</span>';
         }
       };
     });
@@ -68,11 +68,11 @@ async function renderTasks(){
           else{
             b.disabled = false;
             let msg = 'HTTP '+rr.status; try{ msg = (await rr.json()).detail || msg; }catch(e){}
-            $('taskMsg').innerHTML = '<span style="color:var(--warn)">重试失败：'+esc(msg)+'</span>';
+            $('taskMsg').innerHTML = '<span class="text-warn">重试失败：'+esc(msg)+'</span>';
           }
         }catch(e){
           b.disabled = false;
-          $('taskMsg').innerHTML = '<span style="color:var(--warn)">重试失败：'+esc(String(e))+'</span>';
+          $('taskMsg').innerHTML = '<span class="text-warn">重试失败：'+esc(String(e))+'</span>';
         }
       };
     });
@@ -81,7 +81,7 @@ async function renderTasks(){
 async function viewTask(tid){
   curTaskId = tid;
   const panel = $('taskDetailPanel'); if(!panel) return;
-  panel.style.display = 'block';
+  panel.hidden = false;
   $('taskDetailTitle').textContent = '（' + tid + '）';
   $('taskDetailMeta').innerHTML = '';
   $('taskDetailBody').textContent = '加载中…';
@@ -126,7 +126,7 @@ async function viewTask(tid){
       : (t.status === 'success' ? '（无结果内容）' : '（任务尚未完成或未成功）');
     if(t.error){
       $('taskDetailErr').innerHTML = '<div class="meta"><span class="tag bad">失败原因</span></div>'
-        + '<div class="meta taskerr" style="color:var(--muted)"></div>';
+        + '<div class="meta taskerr"></div>';
       const det = $('taskDetailErr').querySelector('.taskerr');
       if(det) det.textContent = t.error;
     }

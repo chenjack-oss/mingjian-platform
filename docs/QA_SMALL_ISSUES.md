@@ -4,6 +4,18 @@
 
 ## 已修复
 
+### 2026-12-17 · 第三十八轮：行内样式清零 + CSP `style-src` 收紧为 `'self'`（前端第三刀，已修）
+- **问题核实**：前两刀后 CSP 仍留一个口子：`style-src 'self' 'unsafe-inline'` —— 静态 `index_v2.html` 有 59 处 `style="..."`，JS 生成的 HTML 字符串 68 处 `style="..."`，另有 4 处 `style.cssText` 赋值；`style-src` 带 `'unsafe-inline'` 意味着页面一旦有 HTML 注入即可内联改样式（数据外带/界面伪装）。
+- **清零迁移**（行为不变）：
+  - 颜色/间距/字号等 → `app.css` 工具类：`.text-warn/.text-ok/.text-muted/.text-soft/.note-soft/.mono-sm/.block-mt2/.nowrap/.clickable/.mt2/.mt6/.mt8/.mt10/.mt14/.mb4/.mb6/.mb8/.mb10/.mb12/.mx-auto/.minw260/.mw360/.ta-min/.spacer-14`；
+  - 显隐：静态 14 处 `style="display:none"` → HTML `hidden` 属性；JS 32 处 `.style.display` 切换 → `.hidden = …`；CSS 加 `[hidden]{display:none !important}`；组件类 `.hero-bottom/.audit-all/.subpanel/.task-detail-body/.plan-editor/.fb-textarea/.fb-row/.plan-list` 承载原本内联布局；`.advrow` 改用 `hidden` 切换；
+  - 动态尺寸：运营看板柱宽/柱高 3 处 `style="width:'+w+'px"` → `data-w`/`data-h` + 新增 `applyDataDims()`（CSSOM `el.style.width/height` 赋值）；
+  - `style.cssText` 4 处（消息编辑框、规划清单/编辑器）→ `className`。
+- **CSP**：`src/api/security.py` `CSP_VALUE` 的 `style-src 'self' 'unsafe-inline'` → `style-src 'self'`（`script-src`/`style-src` 均无 `'unsafe-inline'`）。
+- **测试**：`tests/test_frontend_split.py` 4 → 5 条（新增 `test_no_inline_style_attributes_and_utility_classes_defined`：HTML/JS 零 `style=`、无 `setAttribute('style')`/`cssText`/`.style.display`、`hidden` 初始与切换、CSS 工具类与 `[hidden]` 规则、`data-w/h + applyDataDims`、CSP 头无 unsafe-inline）；`test_csp_script_and_style_src_strict` 更新；`test_model_effort_ui.py` 断言从 `el.style.display` 改 `el.hidden = !ok`；全量 **419 项**（本地 418 passed + 1 skipped）+ 13 脚本自检。
+- **本地无头浏览器实测**（Edge 159 `--headless=new` + 纯 CDP 驱动脚本，不依赖 playwright；隔离 sqlite/存储实例 8792，测后进程与临时目录清理）：登录后 `#app.hidden=false`、`#mask.hidden=true`、`#navAdmin` 管理员可见；高级设置二次点击 `.advrow.hidden` true→false→true；模型浮层打开 `hidden=false`、Esc 关闭 `hidden=true`；侧栏折叠后 `#unfold.hidden=false`；遍历 9 个视图（chat/agents/space/orgs/kb/stats/tasks/audit/admin）均切换成功；新建会话 `#log.hidden=true`、`#chatTop.hidden=true`、`#hero.hidden=false`、`#heroBottom.hidden=true`；**JS 异常 0、CSP 违规 0、console error 0**。
+- **诚实边界**：经典脚本仍共享全局作用域（非 ES Module）、无打包/内容哈希；`index.html`（P1 旧版回落页）未动；CSSOM 逐属性赋值不受 `style-src` 限制（规范行为，如 `pop.style.left`、输入框自适应 `style.height`、看板柱宽高）。
+
 ### 2026-12-17 · 第三十七轮：JS 模块化——`app.js` 2,972 行拆为 15 个功能脚本 + 入口（前端第二刀，已修）
 - **问题核实**：第一刀把单文件 HTML 拆出了 `app.js`，但它仍是 2,972 行单文件（24 个功能分节挤在一个全局脚本里）：改组织页要在 3,000 行里定位，模块边界只能靠注释，单文件缓存粒度也是整份。
 - **拆分**（按原有分节注释切，**业务代码一行未改**）：`src/web/js/` 下 15 个模块 —— `core.js`(229) / `sessions.js`(105) / `messages.js`(245) / `artifacts.js`(160) / `chat.js`(237) / `tasks.js`(299) / `files.js`(40) / `ops.js`(177) / `account.js`(158) / `task-history.js`(134) / `orgs.js`(412) / `admin.js`(268) / `prompts.js`(135) / `apps.js`(233) / `budget.js`(71)；入口 `app.js` 降到 120 行（只留事件绑定与 `if(key) boot()`，必须最后加载）。每个文件带头部注释（模块序号/职责/加载顺序约定）。验证：拆分前后非空代码行逐行一致（2,919 == 2,919），`node --check` 16 个文件全过。仍是无构建步骤的经典脚本（按 `index_v2.html` 脚本标签顺序加载、共享全局作用域）。

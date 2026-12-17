@@ -49,22 +49,22 @@ async function admLoadApps(){
 }
 async function admOpenApp(id){
   admAppKey = id;
-  const panel = $('admAppDetail'); if(panel) panel.style.display = '';
+  const panel = $('admAppDetail'); if(panel) panel.hidden = false;
   if($('admAppDetailMsg')) $('admAppDetailMsg').textContent = '';
   if($('admAppNewKey')) $('admAppNewKey').innerHTML = '';
   await admLoadAppDetail();
 }
 function admCloseApp(){
   admAppKey = ''; admAppCache = null;
-  const p = $('admAppDetail'); if(p) p.style.display = 'none';
+  const p = $('admAppDetail'); if(p) p.hidden = true;
 }
 async function admLoadAppDetail(){
   if(!admAppKey) return;
   let r; try{ r = await adminFetch('/v1/apps/' + encodeURIComponent(admAppKey)); }
-  catch(e){ if($('admAppDetailMsg')) $('admAppDetailMsg').innerHTML = '<span style="color:var(--warn)">网络错误：'+esc(String(e))+'</span>'; return; }
+  catch(e){ if($('admAppDetailMsg')) $('admAppDetailMsg').innerHTML = '<span class="text-warn">网络错误：'+esc(String(e))+'</span>'; return; }
   if(!r.ok){
     let msg = 'HTTP '+r.status; try{ msg = (await r.json()).detail || msg; }catch(e){}
-    if($('admAppDetailMsg')) $('admAppDetailMsg').innerHTML = '<span style="color:var(--warn)">加载失败：'+esc(msg)+'</span>'; return;
+    if($('admAppDetailMsg')) $('admAppDetailMsg').innerHTML = '<span class="text-warn">加载失败：'+esc(msg)+'</span>'; return;
   }
   const d = await r.json(); const a = d.app || {}; const keys = d.keys || [];
   const q = d.quota || {}; const cfg = q.configured || {}; const eff = q.effective || {}; const today = q.today || {};
@@ -91,7 +91,7 @@ async function admLoadAppDetail(){
           + '<td>'+(k.status === 'active' ? '<span class="st ok">有效</span>' : '<span class="st no">已吊销</span>')+'</td>'
           + '<td>'+esc(k.expires_at ? fmtTime(k.expires_at) : '永久')+'</td>'
           + '<td>'+esc(k.last_used_at ? fmtTime(k.last_used_at) : '从未')+'</td>'
-          + '<td style="white-space:nowrap">'+(k.status === 'active'
+          + '<td class="nowrap">'+(k.status === 'active'
               ? '<button class="admbtn" data-ak-rotate="'+esc(k.id)+'" type="button">轮换</button> '
                 + '<button class="admbtn" data-ak-revoke="'+esc(k.id)+'" type="button">吊销</button>'
               : '<span class="admmuted">—</span>')+'</td>'
@@ -142,12 +142,12 @@ async function admAppPost(url, method, payload){
   const box = $('admAppDetailMsg') || $('admAppMsg');
   if(box) box.textContent = '';
   let r; try{ r = await adminFetch(url, {method: method || 'POST', body: JSON.stringify(payload || {})}); }
-  catch(e){ if(box) box.innerHTML = '<span style="color:var(--warn)">网络错误：'+esc(String(e))+'</span>'; return null; }
+  catch(e){ if(box) box.innerHTML = '<span class="text-warn">网络错误：'+esc(String(e))+'</span>'; return null; }
   let d = {};
   try{ d = await r.json(); }catch(e){}
   if(!r.ok){
     let msg = d.detail || ('HTTP '+r.status);
-    if(box) box.innerHTML = '<span style="color:var(--warn)">操作失败：'+esc(typeof msg === 'string' ? msg : JSON.stringify(msg))+'</span>';
+    if(box) box.innerHTML = '<span class="text-warn">操作失败：'+esc(typeof msg === 'string' ? msg : JSON.stringify(msg))+'</span>';
     return null;
   }
   return d;
@@ -158,7 +158,7 @@ async function admCreateApp(){
   const org = ($('admAppOrg').value || '').trim();
   const scopes = ($('admAppScopes').value || '').trim();
   if(!name){ $('admAppName').focus(); $('admAppMsg').textContent = '请填写应用名称'; return; }
-  if(!owner){ $('admAppMsg').innerHTML = '<span style="color:var(--warn)">请先加载用户列表并选择 owner 用户</span>'; return; }
+  if(!owner){ $('admAppMsg').innerHTML = '<span class="text-warn">请先加载用户列表并选择 owner 用户</span>'; return; }
   const payload = {name, owner_id: owner, scopes: scopes || 'chat,files,usage'};
   if(org) payload.org_id = org;
   const btn = $('admAppCreate'); if(btn) btn.disabled = true;
@@ -167,7 +167,7 @@ async function admCreateApp(){
     let d = {}; try{ d = await r.json(); }catch(e){}
     if(!r.ok){
       let msg = d.detail || ('HTTP '+r.status);
-      $('admAppMsg').innerHTML = '<span style="color:var(--warn)">创建失败：'+esc(typeof msg === 'string' ? msg : JSON.stringify(msg))+'</span>';
+      $('admAppMsg').innerHTML = '<span class="text-warn">创建失败：'+esc(typeof msg === 'string' ? msg : JSON.stringify(msg))+'</span>';
       return;
     }
     const app = d.app || {};
@@ -188,10 +188,10 @@ async function admSaveApp(){
                    budget_action: ($('admAppBudgetAction') && $('admAppBudgetAction').value) || 'alert'};
   for(const k of ['quota_messages_per_day', 'quota_searches_per_day']){
     const v = payload[k];
-    if(v !== null && (!Number.isInteger(v) || v < 0)){ $('admAppDetailMsg').innerHTML = '<span style="color:var(--warn)">配额必须是非负整数（0=不限，留空=继承默认）</span>'; return; }
+    if(v !== null && (!Number.isInteger(v) || v < 0)){ $('admAppDetailMsg').innerHTML = '<span class="text-warn">配额必须是非负整数（0=不限，留空=继承默认）</span>'; return; }
   }
-  if(payload.budget_cny !== null && (!(payload.budget_cny > 0))){ $('admAppDetailMsg').innerHTML = '<span style="color:var(--warn)">月度成本预算必须大于 0（不设请留空）</span>'; return; }
-  if(payload.budget_tokens !== null && (!Number.isInteger(payload.budget_tokens) || payload.budget_tokens <= 0)){ $('admAppDetailMsg').innerHTML = '<span style="color:var(--warn)">月度 token 预算必须是正整数（不设请留空）</span>'; return; }
+  if(payload.budget_cny !== null && (!(payload.budget_cny > 0))){ $('admAppDetailMsg').innerHTML = '<span class="text-warn">月度成本预算必须大于 0（不设请留空）</span>'; return; }
+  if(payload.budget_tokens !== null && (!Number.isInteger(payload.budget_tokens) || payload.budget_tokens <= 0)){ $('admAppDetailMsg').innerHTML = '<span class="text-warn">月度 token 预算必须是正整数（不设请留空）</span>'; return; }
   const d = await admAppPost('/v1/apps/' + encodeURIComponent(admAppKey), 'PATCH', payload);
   if(d){ $('admAppDetailMsg').textContent = '已保存应用设置'; await admLoadApps(); await admLoadAppDetail(); }
 }

@@ -86,7 +86,7 @@ function effortSupported(id){
 function refreshEffortUI(){
   const ok = effortSupported(curModel);
   if(!ok) curEffort = '';
-  document.querySelectorAll('.effortctl').forEach(el => { el.style.display = ok ? '' : 'none'; });
+  document.querySelectorAll('.effortctl').forEach(el => { el.hidden = !ok; });
   return ok;
 }
 function paintControls(){
@@ -167,6 +167,12 @@ const api = async (path, opt={}) => {
   if (r.status === 401) { localStorage.removeItem(K); location.reload(); }
   return r;
 };
+// 把 data-w / data-h 还原成元素尺寸（CSSOM 赋值，不写内联 style 属性，CSP style-src 'self' 下可用）
+function applyDataDims(root){
+  const box = root || document;
+  box.querySelectorAll('[data-w]').forEach(el=>{ el.style.width = el.dataset.w + 'px'; });
+  box.querySelectorAll('[data-h]').forEach(el=>{ el.style.height = el.dataset.h + 'px'; });
+}
 
 /* ---------- 视图切换 ---------- */
 let curView = 'chat';
@@ -191,8 +197,8 @@ document.querySelectorAll('.nav[data-view]').forEach(b=>{
 $('navNew').onclick = ()=>{ showView('chat'); newSessionUI(); };
 
 /* ---------- 侧栏折叠 ---------- */
-$('fold').onclick = ()=>{ $('side').classList.add('hide'); $('unfold').style.display='block'; };
-$('unfold').onclick = ()=>{ $('side').classList.remove('hide'); $('unfold').style.display='none'; };
+$('fold').onclick = ()=>{ $('side').classList.add('hide'); $('unfold').hidden = false; };
+$('unfold').onclick = ()=>{ $('side').classList.remove('hide'); $('unfold').hidden = true; };
 
 /* ---------- 启动 ---------- */
 async function boot(){
@@ -201,10 +207,10 @@ async function boot(){
   const me = await r.json();
   $('uname').textContent = me.user.name || me.user.id;
   meRole = (me.user && me.user.role) || '';
-  if($('navAdmin')) $('navAdmin').style.display = (meRole === 'admin') ? 'flex' : 'none';
-  $('mask').style.display='none';
-  $('app').style.display='flex';
-  if(window.innerWidth <= 820){ $('side').classList.add('hide'); $('unfold').style.display='block'; }
+  if($('navAdmin')) $('navAdmin').hidden = (meRole !== 'admin');
+  $('mask').hidden = true;
+  $('app').hidden = false;
+  if(window.innerWidth <= 820){ $('side').classList.add('hide'); $('unfold').hidden = false; }
   try{
     tiers = (await (await api('/v1/tiers')).json()).tiers;
     meta  = await (await api('/v1/meta')).json();

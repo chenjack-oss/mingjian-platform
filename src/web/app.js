@@ -19,7 +19,7 @@ $('stopBtn2').onclick = stopGeneration;
 let advOpen = false;
 function toggleAdv(){
   advOpen = !advOpen;
-  document.querySelectorAll('.advrow').forEach(el=>{ el.style.display = advOpen ? 'flex' : 'none'; });
+  document.querySelectorAll('.advrow').forEach(el=>{ el.hidden = !advOpen; });
   ['advBtn','advBtn2'].forEach(id=>{
     const b = $(id); if(!b) return;
     b.classList.toggle('on', advOpen);

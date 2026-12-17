@@ -49,19 +49,18 @@ function attachUserActions(w, messageId, content){
     if(sending || w.querySelector('.editbox')) return;
     const b = w.querySelector('.bubble'); if(!b) return;
     const cur = w.dataset.content || content || '';
-    b.style.display = 'none';
+    b.hidden = true;
     const wrap = document.createElement('div'); wrap.className = 'editbox';
     const ta = document.createElement('textarea');
     ta.value = cur;
-    ta.style.cssText = 'width:100%;min-height:72px;border:1px solid var(--line);border-radius:8px;'
-      + 'padding:8px;font:inherit;resize:vertical;background:#fff;color:var(--text)';
+    ta.className = 'fb-textarea';
     const row = document.createElement('div');
-    row.style.cssText = 'display:flex;gap:8px;margin-top:6px';
+    row.className = 'fb-row';
     const save = document.createElement('button');
     save.className='fb-btn fb-retry'; save.type='button'; save.textContent='保存并重问';
     const cancel = document.createElement('button');
     cancel.className='fb-btn'; cancel.type='button'; cancel.textContent='取消';
-    cancel.onclick = ()=>{ wrap.remove(); b.style.display=''; };
+    cancel.onclick = ()=>{ wrap.remove(); b.hidden = false; };
     save.onclick = ()=>{
       if(sending) return;
       const nv = ta.value.trim();
@@ -70,7 +69,7 @@ function attachUserActions(w, messageId, content){
       let n = w.nextElementSibling;
       while(n){ const nx = n.nextElementSibling; n.remove(); n = nx; }
       w.dataset.content = nv;
-      b.textContent = nv; b.style.display = '';
+      b.textContent = nv; b.hidden = false;
       wrap.remove();
       send(nv, {mid: messageId, edit: true});
     };

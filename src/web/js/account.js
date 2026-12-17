@@ -83,7 +83,7 @@ async function renderAudit(){
   const box = $('auditList'); if(!box) return;
   const wrap = $('auditAllWrap'), cb = $('auditAll');
   const isAdmin = meRole === 'admin';
-  if(wrap) wrap.style.display = isAdmin ? 'inline-flex' : 'none';
+  if(wrap) wrap.hidden = !isAdmin;
   if(cb && !isAdmin) cb.checked = false;
   const wantAll = !!(cb && cb.checked && isAdmin);
   const r = await api('/v1/audit?limit=100' + (wantAll ? '&all=1' : ''));
@@ -141,10 +141,10 @@ async function renderAgents(){
     const cards = active.map(n=>
       '<div class="panel"><h3>'+(SUBAGENT_LABEL[n]||n)
       +' <span class="st ok">已装配</span></h3>'
-      +'<p style="font-family:ui-monospace,monospace;font-size:12px">'+esc(n)+'</p></div>'
+      +'<p class="mono-sm">'+esc(n)+'</p></div>'
     ).join('');
     const tierRows = Object.keys(byTier).map(t=>
-      '<div style="font-size:12.5px;color:#8a8f99;margin-top:2px">'
+      '<div class="note-soft mt2">'
       + esc(t)+' 档 → '+(byTier[t].length? byTier[t].join(' · ') : '（不派发）')+'</div>'
     ).join('');
     box.innerHTML = '<div class="panel"><h3>子智能体编排 <span class="st ok">'
