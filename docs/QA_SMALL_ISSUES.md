@@ -4,6 +4,13 @@
 
 ## 已修复
 
+### 2026-12-17 · 第三十七轮：JS 模块化——`app.js` 2,972 行拆为 15 个功能脚本 + 入口（前端第二刀，已修）
+- **问题核实**：第一刀把单文件 HTML 拆出了 `app.js`，但它仍是 2,972 行单文件（24 个功能分节挤在一个全局脚本里）：改组织页要在 3,000 行里定位，模块边界只能靠注释，单文件缓存粒度也是整份。
+- **拆分**（按原有分节注释切，**业务代码一行未改**）：`src/web/js/` 下 15 个模块 —— `core.js`(229) / `sessions.js`(105) / `messages.js`(245) / `artifacts.js`(160) / `chat.js`(237) / `tasks.js`(299) / `files.js`(40) / `ops.js`(177) / `account.js`(158) / `task-history.js`(134) / `orgs.js`(412) / `admin.js`(268) / `prompts.js`(135) / `apps.js`(233) / `budget.js`(71)；入口 `app.js` 降到 120 行（只留事件绑定与 `if(key) boot()`，必须最后加载）。每个文件带头部注释（模块序号/职责/加载顺序约定）。验证：拆分前后非空代码行逐行一致（2,919 == 2,919），`node --check` 16 个文件全过。仍是无构建步骤的经典脚本（按 `index_v2.html` 脚本标签顺序加载、共享全局作用域）。
+- **服务端**：`_JS_MODULES` 常量驱动 `_WEB_ASSETS` 白名单加入 `js/<name>.js`，新增 `GET /js/{name}`（白名单查找，未知名字/带路径 404，套全套安全响应头）。
+- **测试**：`tests/frontend_utils.py` 新增 `script_sources()` / `js_files()`，`js_bundle()` 改为按 HTML `<script src>` 顺序合并全部脚本；`tests/test_frontend_split.py` 3 → 4 条（新增 `test_js_modules_split_and_load_order`：磁盘文件集合 = 服务端白名单 = 壳内引用顺序（入口最后）、入口只做事件绑定、模块头注释序号连续、单文件 < 450 行、主要功能 token 齐全；静态资源测试改为遍历全部脚本逐项 200/JS 类型/安全头 + `/js/nope.js` 404）。受影响 90 项前端相关测试全过；全量 **418 项**（本地 417 passed + 1 skipped）+ 13 脚本自检。
+- **诚实边界**：经典脚本（共享全局作用域，非 ES Module、无显式 import/export 与依赖注入）、无打包/内容哈希；126 处行内 `style` 属性未迁 class（`style-src` 仍 `'unsafe-inline'`）；`index.html`（P1 旧版回落页）未动。
+
 ### 2026-12-17 · 第三十六轮：内容闸门补口——上传文件文本 / 反馈备注 / 记忆（列表·注入·写入）过闸门（D8-9 续，已修）
 - **问题核实**：D8-9 首版只盖住对话入口（send/stream/编辑重问/异步任务）与输出四通道；README/SECURITY 已如实标注三处缺口：① `read_uploaded_file` 把上传文件解析文本直接返回给模型与用户，PII/词表不过闸；② 反馈 `comment`/`reason_tag` 原文入库并在管理端/导出中回显；③ 记忆库历史（`/v1/memories` 返回值与 `format_memories` 注入提示词）与写入（`extract_memories`/`summarize_episode`/`reflect_episodes`）均不检测，历史记忆可能把 PII 再带回上下文。
 - **公共层**（`src/governance/content.py`）：新增 `gate_sync(text, direction, *, user_id, session_id)` —— 同步边界用（本地确定性规则 + 观测留痕，不调外部审核）；`BLOCKED_MEMORY_TEXT` 固定占位文案；`block_message(direction, res, label="输入")` 增 `label`，反馈场景以「反馈备注」为主语且不回显命中词。
