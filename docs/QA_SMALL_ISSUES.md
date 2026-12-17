@@ -4,6 +4,15 @@
 
 ## 已修复
 
+### 2026-12-17 · 第三十六轮：内容闸门补口——上传文件文本 / 反馈备注 / 记忆（列表·注入·写入）过闸门（D8-9 续，已修）
+- **问题核实**：D8-9 首版只盖住对话入口（send/stream/编辑重问/异步任务）与输出四通道；README/SECURITY 已如实标注三处缺口：① `read_uploaded_file` 把上传文件解析文本直接返回给模型与用户，PII/词表不过闸；② 反馈 `comment`/`reason_tag` 原文入库并在管理端/导出中回显；③ 记忆库历史（`/v1/memories` 返回值与 `format_memories` 注入提示词）与写入（`extract_memories`/`summarize_episode`/`reflect_episodes`）均不检测，历史记忆可能把 PII 再带回上下文。
+- **公共层**（`src/governance/content.py`）：新增 `gate_sync(text, direction, *, user_id, session_id)` —— 同步边界用（本地确定性规则 + 观测留痕，不调外部审核）；`BLOCKED_MEMORY_TEXT` 固定占位文案；`block_message(direction, res, label="输入")` 增 `label`，反馈场景以「反馈备注」为主语且不回显命中词。
+- **上传文件文本**（`src/capabilities/files.py`）：`read_uploaded_file` 截断后过 `gate_sync(..., "output")` —— `mask` 返回脱敏文本并加注「已按输出策略对文档中的敏感个人信息脱敏」；`block` 返回固定拦截提示、不返回正文；**磁盘原始文件不改写**（下载接口仍是原件），文档边界写明。
+- **反馈备注**（`src/services/sessions_service.py`）：`add_feedback` 改 `async`，对 `comment` 与 `reason_tag` 逐个过 `gate_input`（含外部审核）—— `mask` 后落库并回显，`block` → 400 且不落库；`server.py` 路由改 `await`；`tests/test_service_layer.py` 同步改异步调用。
+- **记忆**（`src/services/memories_service.py` + `src/agent/memory.py`）：列表返回值逐条过 `gate_sync`（`mask` 改写内容 + 单条 `safety` 摘要；`block` 用 `BLOCKED_MEMORY_TEXT` 占位、库内原文不删）；`format_memories` 注入提示词前同样处理（`block` 条直接跳过）；写入侧新增 `_gate_memory_text` 在三个写入点向量化/入库前执行（`mask` 脱敏后入库、`block` 跳过不写入）。
+- **测试**：`tests/test_content_gate.py` 11 → 14 条（反馈备注脱敏/词表拦截/PII=block 不落库；上传文件文本脱敏/词表拦截/PII=block/原件不改写；记忆列表脱敏与占位/库内不删/注入格式化/写入闸门）；相关 50 项通过；全量 **417 项**（本地 416 passed + 1 skipped）+ 13 脚本自检。
+- **诚实边界**：异步任务历史结果读取重放（`GET /v1/tasks/{id}`）、`/v1/me/export`（本人数据导出按原件语义返回）仍未过闸门；跨会话历史消息与 RAG 文档中既有 PII 不追溯清洗；同步边界（文件读取、记忆）只跑本地确定性规则，不调外部审核网关。
+
 ### 2026-12-17 · 第三十五轮：服务层拆分第四刀（收官）——文件 / 用量成本 / 长期记忆 / 审计查询 / 异步任务迁出 API，`server.py` 零 `repo` 直连（三笔债之一完成，已修）
 - **问题核实**：第三刀后 `server.py` 仍有 25 处 `repo.` 直连，且这些域同样把校验/异常映射/审计写在路由里：任务四个路由各自 `try/except repo.NotFound/Forbidden` + 状态冲突拼 409；文件上传把大小上限、路径穿越防护、落盘、记账写在一个路由；`/v1/cost` 的成本换算逻辑与 `orgs_service.org_usage` 重复；`/v1/audit` 的 `all=1` 权限判断与内容闸门审计查询散落在路由。
 - **新增五个服务模块**（均不 import fastapi/core 依赖，可脱离 HTTP 单测）：

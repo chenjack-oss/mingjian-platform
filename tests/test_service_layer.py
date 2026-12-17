@@ -490,19 +490,21 @@ def test_sessions_service_lifecycle_replay_and_feedback():
     with pytest.raises(NotFoundError):
         sessions_service.apply_replay(other_id, sid, m_user, "越权")
 
-    # 反馈：rating 校验 / 归属 / 存在性 / 裁剪 / 列表过滤
+    # 反馈：rating 校验 / 归属 / 存在性 / 裁剪 / 列表过滤（D8-9 补口后 add_feedback 为 async）
+    import asyncio
+    af = lambda *a, **k: asyncio.run(sessions_service.add_feedback(*a, **k))
     with pytest.raises(BadRequestError) as e6:
-        sessions_service.add_feedback(owner_id, m_user, 0)
+        af(owner_id, m_user, 0)
     assert e6.value.detail == "rating 必须是 1 或 -1"
     with pytest.raises(ForbiddenError) as e7:
-        sessions_service.add_feedback(other_id, m_user, 1, "越权")
+        af(other_id, m_user, 1, "越权")
     assert e7.value.detail == "无权评价该消息"
     with pytest.raises(NotFoundError):
-        sessions_service.add_feedback(owner_id, 999999, 1)
-    fb = sessions_service.add_feedback(owner_id, m_user, 1, "  很有用  ", " accurate ")
+        af(owner_id, 999999, 1)
+    fb = af(owner_id, m_user, 1, "  很有用  ", " accurate ")
     assert fb["feedback"]["rating"] == 1
     assert fb["feedback"]["comment"] == "很有用" and fb["feedback"]["reason_tag"] == "accurate"
-    upd_fb = sessions_service.add_feedback(owner_id, m_user, -1, "改主意了", "wrong")
+    upd_fb = af(owner_id, m_user, -1, "改主意了", "wrong")
     assert upd_fb["feedback"]["id"] == fb["feedback"]["id"]
     with pytest.raises(BadRequestError) as e8:
         sessions_service.list_feedback(limit=10, rating=2)
@@ -510,6 +512,7 @@ def test_sessions_service_lifecycle_replay_and_feedback():
     assert sessions_service.list_feedback(limit=10, rating=1)["count"] == 0
     lst = sessions_service.list_feedback(limit=9999, rating=-1)
     assert lst["count"] == 1 and lst["feedback"][0]["comment"] == "改主意了"
+
 
 def test_files_usage_memories_audit_services(tmp_path, monkeypatch):
     """第四刀四域：文件上传/下载定位、用量成本、记忆列表删除、审计权限与过滤。"""

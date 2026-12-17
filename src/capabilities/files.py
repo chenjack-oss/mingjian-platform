@@ -225,11 +225,23 @@ def read_uploaded_file(filename: str) -> str:
         return f"读取失败：{display}：{e}"
     if not text.strip():
         return f"文件 {display} 解析后没有可读文本（可能是扫描件或空文档）。"
+    note = ""
     if len(text) > MAX_READ_CHARS:
-        return (f"（文档 {display} 共约 {len(text)} 字，以下为前 {MAX_READ_CHARS} 字；"
-                f"内容已截断，如需完整内容请拆分文件或分段提问）\n\n"
-                + text[:MAX_READ_CHARS])
-    return text
+        note = (f"（文档 {display} 共约 {len(text)} 字，以下为前 {MAX_READ_CHARS} 字；"
+                f"内容已截断，如需完整内容请拆分文件或分段提问）\n\n")
+        text = text[:MAX_READ_CHARS]
+    # D8-9 补口：上传文件解析后的文本进模型上下文之前过输出闸门（本地确定性规则）——
+    # 原始文件本身保持原样（用户下载自己的原件不改写），只在「进上下文」这一层拦截/脱敏。
+    from src.governance import content as content_gate
+    res = content_gate.gate_sync(text, "output",
+                                 user_id=context.get_user_id() or "",
+                                 session_id=context.get_session_id() or "")
+    if res.action == "block":
+        return f"文件 {display} 未通过内容安全审核（命中禁止内容），已拦截，不返回正文。"
+    if res.action == "mask":
+        text = res.text
+        note = ("（内容安全：已按输出策略对文档中的敏感个人信息脱敏）\n" + note)
+    return note + text
 
 
 @tool

@@ -33,6 +33,21 @@ _SEARCH_TOP_K = 5
 _MAX_INJECT = 20
 
 
+def _gate_memory_text(content: str, user_id: str = "") -> Optional[str]:
+    """记忆写入前的输出闸门（本地确定性规则）：block → None（不存）；mask → 脱敏后的文本。
+
+    记忆来自模型提炼/摘要/反思，可能带出 PII 或命中词表内容；写库、向量化前先过闸门，
+    保证「已经进库的历史事实」本身不带可确认的敏感个人信息。
+    """
+    from src.governance import content as content_gate
+    res = content_gate.gate_sync(content, "output", user_id=user_id)
+    if res.action == "block":
+        return None
+    if res.action == "mask":
+        return res.text
+    return content
+
+
 async def _encode_both(text: str):
     """编码 dense + sparse，返回 (vec_json, sparse_json)。CPU 密集走 to_thread。"""
     vec = await asyncio.to_thread(embedding.encode_dense, text)
@@ -150,6 +165,10 @@ async def extract_memories(user_id: str, session_id: str) -> None:
                 continue
             imp = int(f.get("importance", 1) or 1)
             imp = max(1, min(5, imp))
+            content = _gate_memory_text(content, user_id)
+            if content is None:
+                logger.info("[memory] 提炼内容命中内容安全策略，已跳过写入")
+                continue
             # 向量化（BGE-M3 dense+sparse，CPU 密集 → to_thread 不阻塞事件循环）
             vec, svec = await _encode_both(content)
             mid = repo.upsert_memory(user_id, "user", kind, content,
@@ -197,6 +216,10 @@ async def summarize_episode(user_id: str, session_id: str) -> None:
 
         summary = await _llm_summarize(dialogue)
         if not summary:
+            return
+        summary = _gate_memory_text(summary, user_id)
+        if summary is None:
+            logger.info("[memory] episode 摘要命中内容安全策略，已跳过写入")
             return
         vec, svec = await _encode_both(summary)
         mid = repo.upsert_memory(user_id, "user", "episode", summary,
@@ -264,6 +287,9 @@ async def reflect_episodes(user_id: str, scope: str = "user") -> None:
                 continue
             imp = int(f.get("importance", 1) or 1)
             imp = max(1, min(5, imp))
+            content = _gate_memory_text(content, user_id)
+            if content is None:
+                continue
             vec, svec = await _encode_both(content)
             mid = repo.upsert_memory(user_id, scope, kind, content, importance=imp,
                                      vec=vec, sparse_vec=svec)
@@ -382,9 +408,17 @@ def format_memories(mems: List[Dict[str, Any]]) -> str:
         return ""
     lines = ["## 关于用户的已知信息（若与当前请求无关请忽略）"]
     _tag = {"fact": "事实", "preference": "偏好", "episode": "经历"}
+    from src.governance import content as content_gate
+    user_id = context.get_user_id() or ""
     for m in mems:
         tag = _tag.get(m.get("kind"), "事实")
-        lines.append(f"- [{tag}] {m.get('content', '')}")
+        text = str(m.get("content", "") or "")
+        # D8-9 补口：历史记忆可能写于闸门上线之前 —— 注入提示词前再判一次
+        res = content_gate.gate_sync(text, "output", user_id=user_id,
+                                     session_id=str(m.get("id") or ""))
+        if res.action == "block":
+            continue
+        lines.append(f"- [{tag}] {res.text if res.action == 'mask' else text}")
     return "\n".join(lines) + "\n"
 
 

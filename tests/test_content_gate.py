@@ -599,3 +599,142 @@ def test_external_moderation_flag_fail_open_and_closed(monkeypatch):
     assert C.parse_moderation({"results": [{"flagged": True,
                                             "categories": {"hate": True, "x": False}}]}) == (True, ["hate"])
     assert C.parse_moderation({"flagged": False, "categories": []}) == (False, [])
+
+# ---------------------------------------------------------------------------
+# D8-9 补口：上传文件文本 / 反馈备注 / 记忆（列表·注入·写入）
+# ---------------------------------------------------------------------------
+def test_feedback_comment_and_tag_go_through_input_gate(monkeypatch):
+    """反馈备注提交前过输入闸门：PII 默认脱敏后落库；词表/PII=block 拒绝且不回显命中项。"""
+    from fastapi.testclient import TestClient
+    from src.api.server import app
+    from src.config import settings
+    from src.db import repo
+
+    with TestClient(app) as client:
+        uid, h = _user(client, "反馈员工")
+        sid = repo.create_session(uid, "t")["id"]
+        mid = repo.add_message(sid, uid, "assistant", "回答", tier="direct")
+
+        # 默认 mask：手机号落库前脱敏，返回也是脱敏后的；reason_tag 原样保留
+        r = client.post(f"/v1/messages/{mid}/feedback", headers=h,
+                        json={"rating": 1, "comment": " 请联系13812345678 ", "reason_tag": "ok"})
+        assert r.status_code == 200, r.text
+        fb = r.json()["feedback"]
+        assert "13812345678" not in fb["comment"] and "[手机号已脱敏]" in fb["comment"]
+        assert fb["reason_tag"] == "ok" and fb["rating"] == 1
+        rows = repo.list_feedback(limit=10)
+        assert rows and "13812345678" not in rows[0]["comment"]
+
+        # 词表命中 → 400，文案指明「反馈备注」，不回显命中词
+        monkeypatch.setattr(settings, "content_blocklist", "违禁词甲")
+        r2 = client.post(f"/v1/messages/{mid}/feedback", headers=h,
+                         json={"rating": -1, "comment": "这里有违禁词甲"})
+        assert r2.status_code == 400, r2.text
+        detail = r2.json()["detail"]
+        assert "反馈备注" in detail and "违禁词甲" not in detail
+        # reason_tag 也受同一闸门约束
+        r3 = client.post(f"/v1/messages/{mid}/feedback", headers=h,
+                         json={"rating": -1, "reason_tag": "违禁词甲"})
+        assert r3.status_code == 400 and "反馈备注" in r3.json()["detail"]
+
+        # PII=input block：拒绝提交（不落库）
+        monkeypatch.setattr(settings, "content_blocklist", "")
+        monkeypatch.setattr(settings, "pii_input_action", "block")
+        before = len(repo.list_feedback(limit=50))
+        r4 = client.post(f"/v1/messages/{mid}/feedback", headers=h,
+                         json={"rating": 1, "comment": "电话13812345678"})
+        assert r4.status_code == 400, r4.text
+        d4 = r4.json()["detail"]
+        assert "反馈备注包含敏感个人信息" in d4 and "13812345678" not in d4
+        assert len(repo.list_feedback(limit=50)) == before
+
+
+def test_uploaded_file_text_goes_through_output_gate(monkeypatch):
+    """上传文件解析后的文本进上下文前过输出闸门；原始文件本身不改写、下载仍是原件。"""
+    from pathlib import Path
+
+    from src import context
+    from src.capabilities import files as F
+    from src.config import settings
+    from src.db import repo
+    from src.identity.namespace import storage_dir
+
+    u = repo.create_user("文件员工")["user"]
+    sid = repo.create_session(u["id"], "t")["id"]
+    d = Path(storage_dir(settings.storage_root, u["id"], sid))
+    d.mkdir(parents=True, exist_ok=True)
+
+    def _put(name, text):
+        stored = d / f"f_0123456789abcdef_{name}"
+        stored.write_text(text, encoding="utf-8")
+        repo.add_file(u["id"], sid, name, str(stored), len(text.encode("utf-8")))
+        return stored
+
+    p1 = _put("联系.txt", "客户电话 13812345678，请回电")
+    with context.bind(user_id=u["id"], session_id=sid):
+        txt = F.read_uploaded_file.func("联系.txt")
+    assert "13812345678" not in txt and "[手机号已脱敏]" in txt
+    assert "已按输出策略对文档中的敏感个人信息脱敏" in txt
+    # 原始文件仍在磁盘上保持原样（用户下载原件不应被改写）
+    assert "13812345678" in p1.read_text(encoding="utf-8")
+
+    # 输出词表拦截：不返回正文、不回显命中词
+    monkeypatch.setattr(settings, "content_blocklist", "内部机密")
+    _put("机密.txt", "这是内部机密 文档")
+    with context.bind(user_id=u["id"], session_id=sid):
+        txt2 = F.read_uploaded_file.func("机密.txt")
+    assert "内部机密" not in txt2 and "未通过内容安全审核" in txt2
+
+    # 输出 PII=block：整段拦截
+    monkeypatch.setattr(settings, "content_blocklist", "")
+    monkeypatch.setattr(settings, "pii_output_action", "block")
+    with context.bind(user_id=u["id"], session_id=sid):
+        txt3 = F.read_uploaded_file.func("联系.txt")
+    assert "13812345678" not in txt3 and "未通过内容安全审核" in txt3
+    with context.bind(user_id=u["id"], session_id=sid):
+        txt4 = F.read_uploaded_file.func("机密.txt")
+    assert "内部机密" in txt4, "策略切回 mask 后正常内容应放行"
+
+
+def test_memories_list_inject_and_write_gate(monkeypatch):
+    """/v1/memories 返回值、注入提示词、记忆写入三处过闸门；数据库原文不删。"""
+    from src.agent import memory as mem
+    from src.config import settings
+    from src.db import repo
+    from src.governance import content as C
+    from src.services import memories_service
+
+    u = repo.create_user("记忆员工")["user"]
+    uid = u["id"]
+    repo.upsert_memory(uid, "user", "fact", "我的手机是13812345678")
+    repo.upsert_memory(uid, "user", "preference", "喜欢简洁回答")
+    repo.upsert_memory(uid, "user", "fact", "持有违禁词条")
+
+    # 列表：PII 脱敏 + safety 摘要（不含原文）；正常记忆原样
+    lst = memories_service.list_memories(uid, "user", 50)
+    masked = next(m for m in lst["memories"] if "[手机号已脱敏]" in m["content"])
+    assert masked["safety"]["action"] == "mask" and masked["safety"]["hits"].get("mobile") == 1
+    assert "13812345678" not in json.dumps(lst, ensure_ascii=False, default=str)
+    assert any(m["content"] == "喜欢简洁回答" and "safety" not in m for m in lst["memories"])
+
+    # 词表输出拦截：单条替换固定占位文案，不删库
+    monkeypatch.setattr(settings, "content_blocklist", "违禁词条")
+    lst2 = memories_service.list_memories(uid, "user", 50)
+    blocked = next(m for m in lst2["memories"] if m["content"] == C.BLOCKED_MEMORY_TEXT)
+    assert blocked["safety"]["action"] == "block" and blocked["safety"]["reason"] == "blocklist"
+    assert "违禁词条" not in json.dumps(lst2, ensure_ascii=False, default=str)
+    raw = repo.list_memories(uid, "user", limit=50)
+    assert any("违禁词条" in m["content"] for m in raw), "库内原文不删除，仅返回时隐藏"
+
+    # 注入提示词（format_memories）：同样脱敏 / 跳过被拦截项
+    block = mem.format_memories(lst2["memories"])
+    assert "违禁词条" not in block and "13812345678" not in block
+    assert "[手机号已脱敏]" in block and "喜欢简洁回答" in block
+
+    # 写入侧闸门：_gate_memory_text（mask 脱敏 / block 返回 None 不写入）
+    monkeypatch.setattr(settings, "content_blocklist", "")
+    monkeypatch.setattr(settings, "pii_output_action", "mask")
+    assert mem._gate_memory_text("邮箱 a@b.com 是我的", uid) == "邮箱 [邮箱已脱敏] 是我的"
+    assert mem._gate_memory_text("喜欢简洁回答", uid) == "喜欢简洁回答"
+    monkeypatch.setattr(settings, "pii_output_action", "block")
+    assert mem._gate_memory_text("电话13812345678", uid) is None
