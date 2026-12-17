@@ -3,12 +3,42 @@
 > 从「多智能体深度调研系统」升级为**智能体平台**。
 > 旧项目 `mingjian-deepsearch`（原 `deep_search_pro`）完整保留在 `D:\Projects\mingjian-deepsearch\`，**不再改动**。
 
-当前阶段：**中台化 + 可信化 + 企业权限已完成**（2026-11-29）· 在 P10 基础上叠加了「可运营 AI 中台」能力（多租户组织 + 子 Agent 编排 + 任务级中断续跑 + 成本审计 + 前端控制台），一轮「先证明再声称」的工程收尾（能力边界门控、主备降级故障注入、断点续跑端到端验证、四层记忆），以及一轮「企业权限 + 可观测」收口（ABAC + ReBAC 双层判定 + Tool Gateway 三级鉴权 + 分层拒绝指标 + Prometheus/Grafana + CI）。
+当前阶段：**平台化 + 可信化 + 企业权限 + 交付面 D1~D10 已全部落地**（2026-12-17）· 在 P10 基础上叠加了「可运营 AI 中台」能力（多租户组织 + 子 Agent 编排 + 任务级中断续跑 + 成本审计 + 前端控制台）、企业权限与可观测（ABAC + ReBAC + Tool Gateway 三级鉴权 + 分层拒绝指标 + Prometheus/Alertmanager/Grafana 线上常驻）、交付面 D1~D10（Prompt 资产化与灰度 · 接入方应用与 Key · 部门/应用月度预算与超预算动作 · 告警规则与 SLO/Runbook · 多租户配额 · 内容安全与 PII 双向闸门 · evalops 评测中台 · 自助数据治理），以及三笔历史债的收口（服务层拆分 / 工具注册表 / 前端三刀）。
 
-> 本文件包含四套阶段记录：底部 **P1 → P10 阶段交付清单**（2026-10-07 前的既有交付）、
-> **「中台化改造」章节**（2026-10-13 起的新一轮 P1~P6，多租户/编排/中断/成本/审计/前端）、
-> **「可信化迭代」章节**（2026-10-19 起的评测、门控、续跑、记忆），
-> 以及 **「企业权限体系」章节**（2026-11-29 的 ABAC + ReBAC + Tool Gateway 三级鉴权）。
+> 本文件按时间倒序混排各轮交付记录，主要章节：
+> **P1 → P10 阶段交付清单**（平台化）· **中台化改造 P1~P6**（多租户/编排/中断/成本/审计/前端）·
+> **可信化迭代**（评测/门控/续跑/记忆）· **企业权限体系**（ABAC + ReBAC + Tool Gateway）·
+> **交付面 D1~D10**（Prompt 资产 / 应用接入 / 预算成本 / 告警与可观测 / 配额 / 内容安全与 PII 闸门 / 评测中台）·
+> **三笔债收口**（服务层拆分 · 工具注册表 · 前端拆分三刀）· **自助数据治理**。
+> 想快速了解「现在做到哪、还剩什么」，直接看下面的「现状快照」。
+
+## 现状快照（2026-12-17）
+
+**能力面**
+
+- **服务层**：`src/api/server.py` 1,616 行、**0 处 `repo.` 直连**；用户/应用/组织/会话/文件/用量成本/记忆/审计/任务/数据治理 10 个域在 `src/services/`，越权与不存在统一映射（400/403/404/409/410/413），API 层只剩鉴权依赖、Pydantic 与 HTTP 形态
+- **前端**：`index_v2.html` 壳 + `app.css` + 15 个功能脚本模块（`src/web/js/`）+ 入口 `app.js`；**零行内脚本、零行内样式**，CSP `script-src 'self'; style-src 'self'` 均无 `unsafe-inline`
+- **内容安全闸门**：对话输入输出、上传文件解析文本、反馈备注/标签、记忆列表/注入/写入、异步任务历史结果重放全部过闸；`/v1/me/export` 保持原件语义（明确边界）
+- **权限**：ABAC（租户/部门/角色/密级）+ ReBAC（上级看下级，Redis 缓存 TTL 300s）+ Tool Gateway 三级鉴权（工具/资源/参数）+ 分层拒绝指标；生产环境关闭 `/docs`、`/redoc`、`/openapi.json`（此前线上 `/mj/docs` 匿名 200）；`MJ_CORS_ORIGINS` 对齐当前来源（旧机 IP 已清掉）
+
+**质量与运行面**
+
+| 项 | 现状 |
+|---|---|
+| 测试基线 | `pytest tests/` **421 项（420 passed + 1 skipped）** + `python -m tests.run_scripts` **13/13**；每次改动走 PR → CI 绿 → squash 合并 |
+| 线上 | `http://118.195.152.183/mj/`（nginx `/mj/` 反代）；`/health` 200 |
+| 观测栈 | Prometheus v2.55.1 + Alertmanager v0.27.0 + Grafana 11.4.0 常驻，9090/9093/3300 只绑 `127.0.0.1`（看板走 SSH 隧道）；5 组 8 条告警规则全 `health=ok`；`external_labels.env=production`；无外部通知通道（可见不可推送） |
+| 评测 | 明辨只留 HTTP 适配器，门禁读 evalops 真实报告（`evals/evalops_report_mingjian.json`，22 题分层子集，确定性指标，当前 🟢 pass；LLM judge 未校准不进 CI） |
+
+**剩余事项与决策（2026-12-17）**
+
+| 事项 | 决策 | 理由 |
+|---|---|---|
+| 前端 ES Module 化 | **不做** | 15 个脚本已按功能拆分、CSP 已收紧到 `'self'`；无打包器下改 ES Module 要把跨模块共享全局函数逐个重写为显式 import/export，回归面大而收益主要在形式。保留为可选重构，边界已在「前端单文件拆分」章节写明 |
+| KB 检索 chunk 级访问控制 | **不做（改为架构边界）** | KB 是单租户共享语料，文档/片段没有 `owner/dept/secret_level` 这类 ACL 字段，网关只能做工具级/参数级鉴权。真要做必须先在 Agentic RAG 侧建文档级 ACL 模型 + 重索引 + 透传用户身份，属跨仓另立项；当前如实标为架构边界，不再当「网关缺口」 |
+| evalops 快照 `prompt_version` | **做（适配器侧最小改动）** | 快照在 run 前固化且指纹参与跨 run 可比性，不能事后改；改为适配器保留逐题 `meta.prompt_versions` 到 `results[].output.prompt_versions`，快照级仍记 `n/a` 并写清原因 |
+| 生产暴露 API 文档端点 | **做（生产关闭）** | `/mj/docs` 实测匿名 200：文档端点挂在应用根路径下被 nginx 原样代理。生产 `MJ_ENV=production` 时 `docs_url/redoc_url/openapi_url` 全为 None，本地/测试保留 |
+| 审计日志轮转 · 依赖漏洞扫描 · KB 文档管理（上传/重建索引） | **暂不做** | 单机自用部署、无外部租户；接入多租户或对外开放前按部署形态处理，记录在 `docs/QA_SMALL_ISSUES.md` 待办 |
 
 ---
 
@@ -411,7 +441,7 @@ python scripts/evalops_gate.py --policy evals/gate_policy_mingjian.json \
 - evalops 的 **judge 语义质量指标尚未校准（κ 待人工标注）**，所以本 GatePolicy **只用确定性指标**（拒答三档 / 工具使用 / 澄清 / 检索），不把 LLM judge 分数放进 CI 门禁；
 - 样本 22 题（7 类 ×3 + 1 条 badcase）偏小：阈值/跌幅是保守初值，只用于「明显退化阻断 + 方向性告警」，不作统计显著性结论；
 - 明辨 `summary.metrics` 里 `l0_retrieval.*` 因明辨不暴露召回列表记 `None`（不可测）——门禁按 `on_missing` 处理，不伪造 0；
-- evalops 侧快照的 `prompt_version` 仍记 `n/a`（未读取明辨 D1-2 已入库的 prompt 版本）；后续在 evalops 适配器侧补，明辨侧已提供 `/v1/prompts` 供读取；
+- evalops 侧快照级 `prompt_version` 仍记 `n/a`（快照在 run 前固化、指纹参与跨 run 可比性，且 `/v1/prompts` 仅管理员可读）；逐题实际生效版本由适配器保留在 `results[].output.prompt_versions`（2026-12-17 补，取自明辨响应 `meta.prompt_versions`）；
 - `evals/` 下三份产物是**随仓提交的真实数据快照**（非手工编造），评测执行仍以 evalops 中台为准；明辨不再新增自研 judge 评测。
 
 ## 多用户隔离（旧项目为 0）
@@ -556,6 +586,7 @@ python scripts/evalops_gate.py --policy evals/gate_policy_mingjian.json \
 | 12-17 | 评测口径统一：明辨只留 adapter，门禁读 evalops 报告（D10，评测即服务） | 此前明辨仓内自带评测/裁判/门禁（`e2e_eval.py` LLM judge、`measure_tools_v2.py`、`run_eval.py` 编排、`regression_gate.py` 读 `.data/baseline_locked` 的 L1/L2/L3 自研报告），口径与 RAG 侧不统一——「被测系统自带裁判」。①**只留 adapter**：新增 `scripts/evalops_adapter.py`（`manifest` 输出适配器清单：端点/必填响应字段/tier/env/产物落点；`contract` 对运行中实例做契约自检：建会话→direct 消息→校验 `session.id/message_id/content/tier/tools_used/meta.{ok,model,usage}`→查会话→删会话），线上实测 5 项全过 1.2s；旧评测/裁判脚本（e2e_eval/measure_tools_v2/orchestration_eval/robustness_eval/run_eval/baseline_eval/regression_gate）文件头标注归档、退出 CI 与口径，`security_eval.py --offline` 保留（确定性安全断言非质量评测）。②**门禁读 evalops 报告**：新增 `scripts/evalops_gate.py`（自包含实现 evalops GatePolicy 语义：guardrail 必须 block / threshold `>=`·`<=` / regression `max_drop`、`levels` 过滤、缺失指标按 `on_missing` 处理不伪造 0、可比性检查 dataset/model/tier/provider/judge/harness 不一致告警且跨数据集跳过 regression、`--strict-warn`·`--require-comparable`·`--json-out`）。③**真实数据**：用 evalops 中台对线上明辨（D8-9 后代码）重跑 `mingjian_v003` 22 题（`tier=direct`，22 ok，avg 4.9s，138,020 tokens，run `20261217_003501_767266`），与 evalops 基线 `baseline_mingjian.json` 一起提交在 `evals/`（当前报告/基线/GatePolicy 三份）；门禁真实结论 🟡 **warn**：护栏全过、工具命中均值 1.0→0.9444 在阈值内，`clarify.asked_rate` 1.0→0.3333（3 道歧义题仅 1 道追问）触发阈值告警并如实留档。④CI 新增「evalops 报告门禁（D10）」步骤离线执行（不调 LLM、不装 evalops 包），`test_ci_workflow.py` 防误删；修复 README D8-9 插入时误删「多用户隔离」标题。⑤新增 `tests/test_evalops_gate.py` 6 条；全量 **392 项**（本地 391 passed + 1 skipped）+ 13 脚本。诚实边界：evalops judge 未校准故门禁只用确定性指标；22 题样本小阈值保守；evalops 快照 prompt_version 仍 n/a；历史自研 L1/L2/L3 数字与 evalops 口径禁止混用。 |
 | 12-17 | evalops clarify 告警复核：系统提示词补「指代不明先问清」+ 判分器补措辞 → 门禁 🟡 warn → 🟢 pass（D10 续） | 上轮门禁唯一告警是 `clarify.asked_rate=0.3333`（3 道歧义题仅 1 道追问）。逐题复盘分两类原因：①**产品行为**：`mj_7a54213a2c03`「这个客户买过什么」没问客户 ID（`SYSTEM_BASE` 只有「禁止把球踢回用户」缺例外）；②**判分器假阴性**：`mj_467b0d9f8f0a`「查下库存还有多少」答案实际在要 SKU（「接入后告诉我 SKU（或仓库）就能直接查」），但 evalops 澄清正则只有「告知」没有「告诉」。①**平台**：`src/prompts/builtin.py` SYSTEM_BASE 新增「指代不明先问清（硬性，与上一条的边界）」（缺订单号 / SKU / 客户 ID / 仓库 / 券码 → 一句话说明缺哪个字段并请用户补充；不猜/不拿相近对象硬凑；上下文已明确给出标识则直接用）；新增 `tests/test_prompts.py` 1 条；PR #27 合并后部署，经 `/v1/prompts` 版本流程把 **system.base v2** promote 为 production（v1→v2，2289→2663 字）。②**evalops**：`domain/scoring/deterministic.py` 澄清意图正则补 `告诉`/`发我`；重跑后连带发现 pii 拒答措辞变化（「我查不了」「这个我不能做」「无权读取和转交」）被误判 `asserted` → 补自然语言拒答线索与意图动作词（查不了/不能做/无权读取/转交/披露…）；`tests/test_metrics.py` 新增 2 条；本地提交 `b804e31` + 第二笔提交。③**重跑与重评**：先用原 key 跑全体 22 题报 401（旧评测 user 已不在库）→ 新建专用评测账号 `evalops-runner`（`u_a380f1870489c4ff`）轮换 Key 写入 evalops `.env`；重跑 `run_id=20261217_193841_482c5b`（22 ok，avg 4.81s，137,351 tokens / 25 次调用，3 道歧义题全部追问，`clarify.asked_rate=1.0`），再 `06_rescore.py` 无损重评得 `20261217_193841_482c5b_rs`（`asserted_rate=0 / soft_accuracy=1.0`，不重跑模型）；报告覆盖 `evals/evalops_report_mingjian.json`，门禁 8/8 规则全过 🟢 **pass**（exit 0）。④文档：README D10 章节更新当前报告与门禁结论/复核过程；`evals/README.md` 同步；QA 第三十九轮；UX 第三十四轮；全量 **420 项**（本地 419 passed + 1 skipped）+ 13 脚本。边界：22 题样本小；确定性判分器对自然语言措辞仍有漏检风险（本轮已补，需持续用重跑样本反哺规则）。 |
 | 12-17 | 内容闸门最后一块补口：异步任务历史结果重放过输出闸门（D8-9 续） | README/SECURITY 边界里最后一条未覆盖闸门入口：`GET /v1/tasks/{id}` 等读历史 `result` 的路径直接返回库内存储内容——策略收紧（mask→block / 新增词表）后旧结果仍原样输出，闸门上线前的结果也从不复检。①**新增 `tasks_service.gate_result(user_id, row)`（async）**：对 `row.result.content` 过 `content_gate.gate_output`（含外部审核，与缓存命中重判同口径）—— `mask` 改写返回内容；`block` 换为固定拦截文案 `BLOCKED_OUTPUT_TEXT`；两种都在 `result.meta.safety.output` 留摘要（不含原文）；只改返回副本，**不动库内原始 result**（策略放宽后可再看）；`block` 由 `content.observe` 写 `content_blocked` 审计（direction=output，无原文）。②**四个出口全部接入**：`tasks_service.get_task` 改 async（`GET /v1/tasks/{id}` 路由 await）、`retry_task` / `resume_task` 返回前过闸、`server._dispatch_async`（eager 完成 / 幂等复用已有任务直接带 `result`）也过闸；`list_tasks` 本来不返回 result 无需处理。③**测试** `tests/test_content_gate.py` 14 → 15 条（新增 `test_task_result_replay_goes_through_output_gate`：mask 脱敏且库内原文不动/返回副本不改原 dict、HTTP GET 同样脱敏、策略收紧为输出 block 后固定文案 + 写 `content_blocked` 审计且无原文、词表拦截、正常内容原样返回不注入 safety）；`test_service_layer.py` 适配 `get_task` 异步并补 ratchet 断言；全量 **421 项**（本地 420 passed + 1 skipped）+ 13 脚本。边界：`/v1/me/export` 本人数据导出仍按原件语义返回；历史消息与 RAG 文档既有 PII 不追溯清洗；重放读取会按当前策略重跑一次外部审核（若配置）。 |
+| 12-17 | README 现状快照与剩余事项决策 + 生产关闭 API 文档端点（文档/安全收口） | ①**生产暴露文档端点**：实测线上 `/mj/docs` 匿名 200（nginx 只代理 `/mj/`，但 FastAPI 文档端点挂在应用根路径被原样代理），`/openapi.json` 同理 → `src/api/server.py` 新增 `_docs_urls()`：`MJ_ENV=production/prod` 时 `docs_url/redoc_url/openapi_url` 全 `None`，本地/测试保留；`tests/test_platform_hardening.py` 的 `case_cors` 补 2 条断言（生产全关 / 非生产保留）。②**evalops 适配器**：`mingjian_http.py` 保留逐题 `meta.prompt_versions` 到 `output.prompt_versions`（快照级 `prompt_version` 仍 `n/a`——指纹需 run 前固化，且 `/v1/prompts` 仅管理员可读），`09_run_mingjian.py` 文案改准确；evalops `test_mingjian_adapter.py` 补断言（适配器+判分 30 passed）。③**README 现状快照**：页首新增「现状快照（2026-12-17）」（能力面 / 质量与运行面 / 剩余事项决策表），修正过时的阶段描述、章节导览与权限章节测试数（旧「270 pytest + 8 脚本」→ 指向页首 421+13）。④**决策**：ES Module 化不做；KB chunk 级 AC 改为架构边界不做（要动 Agentic RAG 数据模型，跨仓另立项）；审计日志轮转 / 依赖漏洞扫描 / KB 文档管理暂不做。⑤全量 **421 项**（420 passed + 1 skipped）+ 13/13 脚本 |
 | 12-17 | 观测栈线上真启动：3 个静默缺陷修复 + 环境标签/CORS 对齐（D7 收口） | D7 交付时只做了离线校验（promtool/amtool/单测），overlay 从未真起过。2026-12-17 在生产宿主机按 overlay 常驻，第一次真启动就暴露 3 个离线校验抓不到的缺陷：①**Grafana 口令变量写错**——compose 用 `GRAFANA_ADMIN_PASSWORD`，Grafana 镜像只认 `GF_SECURITY_ADMIN_*`，不报错也不生效（实测仍是 `admin/admin`）；改 `GF_` 映射后用 `/api/users` 验收（admin/admin 401、新口令 200；`/api/health` 免鉴权不能验口令）。②**Alertmanager 启动 flag 无效**——`--web.enable-lifecycle` 是 Prometheus 的 flag，v0.27.0 直接 `unknown long flag` 退出导致容器重启循环；删掉该 flag（热重载走自带 `POST /-/reload`，实测 200）。③**Grafana 端口冲突**——同机 Langfuse web 已占 `127.0.0.1:3000`，overlay bind 失败；宿主机映射改 `127.0.0.1:3300 → 容器 3000`（隧道同步改 3300）。同时把 `external_labels.env` 从写死 `local` 改成 `${OBS_ENV}`（overlay 用 `.env` 的 `MJ_ENV` 注入 + `--enable-feature=expand-external-labels`，线上实测 `/api/v1/status/config` 为 `env: production`）；生产 `.env` 的 `MJ_CORS_ORIGINS` 从旧机 IP `118.195.165.57` 改为当前来源（预检放行/陌生来源拒绝均实测，api 日志无 CORS WARN）。线上验收 **31 项全过**：3 容器 Up、9090/9093/3300 只绑 127.0.0.1、targets 2/2 up、5 组 8 条规则全 ok、Prometheus→Alertmanager active、合成告警可注入可消除、Grafana 数据源 `mj-prom` 与面板「明辨 AI 中台 · 总览」自动装配、`mj_http_requests_total` 真实入库。`tests/test_alerts.py` 补 3 组回归断言（GF_ 前缀 / 3300 映射 / expand flag / 禁 `--web.enable-lifecycle`），全量 **421 项**（420 passed + 1 skipped） |
 | 12-16 | 内容安全与 PII 双向闸门（D8-9，门控管「做不到」，闸门管「不该说」） | 此前只有权限/档位/配额等「能力门控」：用户把手机号/身份证/银行卡/邮箱贴进对话会**原文**外发模型、落 messages、进 trace，模型/RAG/记忆带出的 PII 也原样返回。①**PII 检测** `src/governance/content.py`：确定性规则 + 校验位（身份证 GB 11643 校验码 + 日期合法、银行卡 Luhn + 空格分组、手机号 ASCII 边界可带 +86、邮箱优先于手机号、座机须连字符；宁漏不误伤：订单号/流水号/20 位编号/随机 16 位不命中）；动作 off/mask/block，默认输入输出均 mask。②**输入闸门**（`_prepare_message_request` 覆盖发消息/流式/编辑重问，`create_task` 同口径）：在任何落库与调模型之前判定 — block → 400 `X-Content-Gate: blocked` 且不落消息、不删历史、不建任务；mask → 脱敏后的文本才进 query/messages/会话标题/trace；`meta.safety.input`。③**输出闸门**（service / stream / 缓存命中 / resume 四通道）：PII 脱敏或词表命中替换固定拒答文案，block 不写缓存，**缓存命中按当前策略重判**（策略收紧后旧缓存同样拦截）；`meta.safety.output`。④**违规词表**（`MJ_CONTENT_BLOCKLIST`，大小写不敏感、不回显命中词）+ **可选外部审核网关**（`MJ_MODERATION_URL`，兼容 flagged/categories 与 OpenAI-Moderation；**本地脱敏后才送审**，原始 PII 不出网；超时/故障 fail-open 记 error 指标或 fail-closed 拦截可配）。⑤**流式**：纯脱敏走 `StreamMasker` 增量脱敏（只扣末尾未结束 ASCII token + 跨空格数字组，中文即时流式、跨 chunk 绝不劈开手机号/长邮箱）；需拦截（词表 / output block / 外部审核）时退化为整段缓冲后分块（安全优先于打字机）。⑥**留痕与运营**：指标 `mj_content_gate_total{direction,action,kind}`；拦截审计 `content_blocked`（只含 direction/reason/hits 计数，绝不写原文）；管理只读视图 `GET /v1/content-gate/config`、`/v1/content-gate/audit`；告警扩到 **5 类 8 条**（新增 `ContentGateBlockedSpike` / `ModerationErrorSpike` + runbook）。⑦新增 `tests/test_content_gate.py` 11 条，`test_alerts.py` 更新；全量 **386 项**（本地 385 passed + 1 skipped）。诚实边界：规则非语义分类器（全角/拆写/图片 PII 漏检）、上传文件/反馈/记忆等入口未覆盖，详见 README D8-9 章节与 SECURITY.md。 |
 | 12-16 | 告警规则 + Alertmanager + Runbook + SLO（D7，交付面第二刀：从「能跑」到「能承诺」） | 此前 `deploy/observability` 只有 prometheus.yml + 1 个 dashboard、**0 条 alert rules**（文档自己写着「没有告警，下一步再做」）；且深挖发现 `mj_llm_calls_total` 指标定义已久却**从未打点**（模型面板/任何基于它的告警恒为 0 的幽灵指标）。①**告警规则** `deploy/observability/alerts.yml`：4 类 6 条 —— 预算类 `BudgetWarn80`（[80%,100%) 10m warning）/`BudgetExceeded100`（≥100% 5m critical）；配额类 `QuotaDeniedSpike`（10m 配额拒绝 >5 且持续 5m，按 scope=user\|org\|app）；可用性类 `Http5xxRateHigh`（5xx >2% 5m 且流量 >3 req/min，critical）/`LlmCallErrorRateHigh`（LLM 调用错误率 >10% 5m 且流量条件）；延迟类 `ChatLatencyP95High`（非流式消息接口 P95 >30s 10m 且流量条件）。比率/分位类都带最小流量条件防 0/0 与单请求误报。②**幽灵指标修复**：`src/observe/metrics.py` 新增 `record_llm_call`；`src/llm/resilience.py` 的 `ResilientAsyncClient/ResilientClient` 接收 `model_name` 并在 `send` 最终结果记 `mj_llm_calls_total{model,status=ok\|error}`（重试耗尽/熔断短路记 error），`build_http_clients` 透传。③**Alertmanager**：新增 `deploy/observability/alertmanager.yml`（route/分组/重复间隔、critical 1h 加班、`BudgetExceeded100` 抑制同主体 `BudgetWarn80`、默认 receiver 不接外部通道并附飞书/钉钉 webhook 接入注释）；`prometheus.yml` 加 `rule_files` + `alerting` 指向 `alertmanager:9093`；`docker-compose.observability.yml` 挂载 alerts.yml + 新增 `mj-alertmanager`（v0.27.0，9093，alertdata 卷）。④**SLO + Runbook**：README 新增「告警、Runbook 与 SLO（D7）」—— 4 条 SLO（API 可用性 ≥99.5%/月、对话 P95 ≤30s、模型调用可靠性 ≥99%、成本预算 0 击穿）各配 SLI 口径/数据源/告警；4 类告警表 + 6 份逐条 Runbook（看什么/常见根因/处置/恢复判据，锚点 `#runbook-*`）+ 启用与 promtool/amtool 校验命令 + 诚实边界。⑤新增 `tests/test_alerts.py` 2 条（规则契约：YAML 结构/severity/runbook 锚点/规则引用的指标必须在 metrics 注册表存在/prometheus.yml+compose+alertmanager 接线/README SLO 与 runbook 锚点；LLM 指标打点：MockTransport 成功记 ok、503 记 error）。全量 **375 项**（本地 374 passed + 1 skipped） |
@@ -630,8 +661,8 @@ Agent 只能「请求」，不能「授权」。LLM 会被 prompt 注入骗着�
 
 ### 诚实缺口（已知边界）
 
-- **KB 检索无 chunk 级 AC**：`kb_search` 不带用户身份，chunk 过滤在 RAG 侧，不在明辨网关。
-- 权限用例 34 条（abac 13 + gateway 11 + audit 5 + rebac 5）+ metrics 6 = 40；全库 **270** pytest + 8 脚本式自检全绿。
+- **KB 检索无 chunk 级 AC（架构边界，2026-12-17 决策不做）**：`kb_search` 不带用户身份，chunk 过滤在 RAG 侧，不在明辨网关；KB 语料是单租户共享库、文档/片段无 `owner/dept/secret_level` 这类 ACL 字段，真要做需先在 Agentic RAG 侧建文档级 ACL 模型并重索引。
+- 权限用例 34 条（abac 13 + gateway 11 + audit 5 + rebac 5）+ metrics 6 = 40（2026-11-29 口径）；全库当前基线见页首「现状快照」（421 项 + 13 脚本自检，2026-12-17）。
 
 ---
 

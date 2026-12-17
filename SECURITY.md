@@ -43,11 +43,11 @@
 
 ## 5. 已知边界与未覆盖（诚实披露）
 
-- **知识库检索没有 chunk 级访问控制**：`kb_search` 等 RAG 工具未携带用户身份，文档级密级过滤尚未下沉到检索侧（最大缺口，见 `docs/QA_SMALL_ISSUES.md`）。
+- **知识库检索没有 chunk 级访问控制（架构边界，2026-12-17 决策不做）**：`kb_search` 等 RAG 工具未携带用户身份，文档级密级过滤尚未下沉到检索侧；KB 语料是单租户共享库、文档/片段没有 `owner/dept/secret_level` 这类 ACL 字段，网关层只能做工具级/参数级鉴权。要做必须先在 Agentic RAG 侧建文档级 ACL 模型 + 重索引 + 透传用户身份，属跨仓另立项（见 `docs/QA_SMALL_ISSUES.md`）。
 - **CSP `script-src` / `style-src` 均已收紧为 `'self'`（2026-12-17 前端三刀）**：前端已是 HTML 壳 + `/app.css` + 入口 `/app.js` + 15 个 `js/*.js` 功能模块；静态壳与 JS 生成 HTML 中的 `style="..."` 行内属性全部迁为 `app.css` 工具类/组件类，显隐统一 `hidden` 属性，动态宽高用 `data-w`/`data-h` + CSSOM 赋值，故 `style-src` 不再需要 `'unsafe-inline'`（`img-src`/`font-src` 仍允许 `data:` 给 favicon 内联 SVG）；CSSOM 逐属性赋值（如 `el.style.height`）不受 CSP `style-src` 限制，属浏览器规范行为。
 - **配额是「入口检查 + 完成记账」**：并发在途请求可能造成 ≤ 并发数量级的瞬时越界，不做分布式预占/令牌预留。
 - **应用 Key 以 owner 用户身份访问其工作区**：同一 owner 的多个应用共享 owner 的会话/文件/记忆数据域（应用级独立边界是凭证/scope/配额/用量/成本/审计，不是数据所有权隔离）；应用管理目前仅平台管理员（`X-Admin-Token`）可操作，未开放用户自助创建。
-- **`/docs`、`/openapi.json` 默认公开**：便于集成演示；对公网敏感部署建议在网关层限制访问。
+- **API 文档端点在非生产环境公开，生产环境关闭（2026-12-17）**：此前线上 `/mj/docs` 匿名 200（FastAPI 文档端点挂应用根路径，被 nginx 原样代理）——现在 `MJ_ENV=production/prod` 时 `docs_url`/`redoc_url`/`openapi_url` 全为 `None`（本地/测试保留便于开发）。未设 `MJ_ENV` 的部署仍默认开放，公网部署请确保设置 `MJ_ENV=production`。
 - **`/health` 公开组件状态与少量内部地址**（如内部 RAG 地址、模型供应商端点，不含任何密钥）：便于探活，但也暴露了拓扑轮廓；对公网敏感部署建议在网关层限制访问或后续拆分精简/管理员两套视图。
 - **审计日志暂无自动轮转/保留策略**：持续增长，生产需按合规要求配置归档与保留期。
 - **写操作确认 token 为进程内存储**：多 worker 部署下需 sticky session 或迁到 Redis（当前单机单 worker 形态可用）。

@@ -4,6 +4,14 @@
 
 ## 已修复
 
+### 2026-12-17 · 第四十二轮：README 现状快照 + 剩余事项决策 + 生产关闭 API 文档端点（文档/安全收口）
+- **问题核实**：GitHub README 页首阶段描述停留在 2026-11-29（缺 D1~D10 与三笔债收口）、章节导览只写「四套阶段记录」、权限章节测试数仍是旧「270 pytest + 8 脚本」；线上实测 `/mj/docs` 匿名返回 200（nginx 只代理 `/mj/`，但 FastAPI 文档端点挂在应用根路径被原样代理，`/openapi.json` 同理）——公网可读全部路由/参数 schema/枚举。
+- **文档**：README 页首新增「现状快照（2026-12-17）」：能力面（服务层 / 前端 / 内容闸门 / 权限与暴露面）+ 质量与运行面（测试基线 421 项 + 13/13 脚本、线上、观测栈、评测门禁）+ **剩余事项决策表**；修正阶段描述、章节导览、权限章节测试数、evalops `prompt_version` 口径。
+- **生产关闭文档端点**：`src/api/server.py` 新增 `_docs_urls()`（与 `_cors_policy` 同思路：抽纯函数可单测）：`MJ_ENV=production/prod` → `docs_url/redoc_url/openapi_url` 全 `None`，本地/测试保留；`tests/test_platform_hardening.py` `case_cors` 补 2 条断言（生产全关 / 非生产保留）。线上复验 `/mj/docs`、`/mj/openapi.json` 404。
+- **evalops 适配器**：`mingjian_http.py` 保留逐题 `meta.prompt_versions` → `output.prompt_versions`（快照级 `prompt_version` 仍 `n/a`：快照 run 前固化、指纹参与跨 run 可比性，且 `/v1/prompts` 仅管理员可读）；`09_run_mingjian.py` 文案改准确；evalops `test_mingjian_adapter.py` 补断言（适配器+判分 30 passed）。
+- **决策（做/不做）**：ES Module 化 **不做**；KB chunk 级 AC **不做**（改为架构边界：单租户共享语料无 ACL 字段，须在 Agentic RAG 侧建模并重索引，跨仓另立项）；审计日志轮转 / 依赖漏洞扫描流水线 / KB 文档管理 **暂不做**（单机自用部署，待多租户或对外开放前处理）。
+- **诚实边界**：未设 `MJ_ENV` 的部署文档端点仍开放（线上已设 `production`）；决策表是 2026-12-17 的静态判断，条件变化（对外多租户、公网开放注册）需重评。
+
 ### 2026-12-17 · 第四十轮：内容闸门补口（收尾）——异步任务历史结果重放过输出闸门（D8-9 续，已修）
 - **问题核实**：D8-9 边界里最后一条未覆盖入口——`GET /v1/tasks/{id}`（以及 `POST /v1/tasks/{id}/retry`、`/resume`、eager/幂等复用直接带 `result` 的 `POST /v1/tasks`）把库里存的历史 `result` 原样返回：策略收紧（输出 mask→block / 新增词表）后旧结果仍会泄漏，闸门上线前产生的结果也从不复检。
 - **实现**（`src/services/tasks_service.py`）：新增 `async gate_result(user_id, row)` —— 对 `row["result"]["content"]` 调 `content_gate.gate_output`（含外部审核，与缓存命中「按当前策略重判」同口径）：`mask` 改写返回内容；`block` 换为 `BLOCKED_OUTPUT_TEXT` 固定文案；两种都写 `result.meta.safety.output` 摘要（不含原文）；**只改返回副本，不动库内原始 result**（策略放宽后可再看）；`block` 由 `content.observe` 写 `content_blocked` 审计（direction=output，不含原文）。
@@ -206,7 +214,8 @@
 - **文档**：新增 `SECURITY.md`（安全模型、已实现控制、生产检查清单、已知边界/未覆盖）；README 安全对比表补安全响应头行；`.env.example` 修正 CORS 说明并注明 HSTS 依赖 `X-Forwarded-Proto`。
 - **CI 首跑抓出真实跨平台 bug**：接入的 `test_authz.py` 在 Linux runner 上失败——`_safe_filename("C:\\Windows\\System32\\x")` 在 Windows 得到 `x`，在 Linux 因 `os.path.basename` 不认反斜杠得到 `C_Windows_System32_x`；同一类问题还在上传文件名（`server.py`）与 `_resolve_uploaded`（`files.py`）各有一处。已三处统一先 `replace("\\", "/")` 再取 basename（跨平台行为一致，未改变清洗规则与穿越防护）。这正说明「幽灵自检接回 CI」的价值：本地 Windows 全绿、CI 一跑就暴露。
 - 测试：新增 `tests/test_security_headers.py` 4 条（纯函数策略 / 真实响应头与 401 也带 / HSTS 协议判定 / CORS 白名单 / 管理员令牌安全比较）；全量 **356 项**（本地 355 passed + 1 skipped，CI 356 passed）+ 13 脚本自检（CI 13/13）。
-- 未解决（留待后续）：KB chunk 级访问控制（最大缺口）、`/docs` 公网暴露、审计日志轮转、依赖漏洞扫描流水线。
+- `docs`/`openapi.json` 公网暴露已修（第四十二轮：生产 `MJ_ENV=production` 关闭文档端点，线上 `/mj/docs` 复验 404）。
+- 未解决（留待后续 / 已决策）：KB chunk 级访问控制（2026-12-17 决策改为架构边界、明辨侧不做）、审计日志轮转、依赖漏洞扫描流水线（单机自用部署暂不做）。
 
 ### 2026-12-16 · 第二十一轮：多租户配额（个人每日配额 + 租户共享池两层硬限流）（已修）
 - **问题核实**：README 口径写「多租户配额」，但源码只有按 `user_id` 的每日配额硬限流（`src/api/quota.py` + 全局 env `MJ_QUOTA_*`），组织（租户）只是成员集合 + 用量聚合，没有租户级配额、没有租户归属记账、也没有按租户的配置入口 —— 属于「口径大于实现」。
@@ -425,5 +434,7 @@
 - [x] P1 **部门/组织树管理**：已修（第十二轮，部门 CRUD/移动子树/成员归部门/审计 + 组织页部门树）。
 - [x] P1 **运营看板（数据总览升级）**：已修（第十三轮，`/v1/stats/overview` + 运营看板页：KPI/趋势/降级分布/档位/工具）。
 - [x] P1 **CORS 与安全头**：已修（安全响应头在安全加固轮上线；第四十一轮把生产 `MJ_CORS_ORIGINS` 从旧机 IP `118.195.165.57` 改为当前来源 `http://118.195.152.183,http://118.195.152.183:8080`，预检放行/陌生来源拒绝均实测，api 日志无 CORS WARN）。上传白名单复核仍见待办项。
-- [ ] P2 **知识库文档级权限 / 多租户隔离**：KB 检索路径尚未携带用户身份做 chunk 级过滤；组织目前是成员集合，不完全等于租户数据隔离。
+- [x] P2 **`/docs`、`/openapi.json` 公网暴露**：已修（第四十二轮，生产 `MJ_ENV=production` 时 `docs_url/redoc_url/openapi_url` 全 `None`、本地/测试保留；`tests/test_platform_hardening.py` 补断言，线上 `/mj/docs` 复验 404）。
+- [ ] P2 **知识库文档级权限 / 多租户隔离**：KB 检索路径尚未携带用户身份做 chunk 级过滤；组织目前是成员集合，不完全等于租户数据隔离。→ **2026-12-17 决策：明辨侧不做，改为架构边界**（单租户共享语料无 `owner/dept/secret_level` ACL 字段，须在 Agentic RAG 侧建文档级 ACL 模型 + 重索引 + 透传身份，跨仓另立项）。
+- [ ] P2 **审计日志轮转 / 依赖漏洞扫描流水线**：→ **2026-12-17 决策：暂不做**（单机自用部署、无外部租户；接入多租户或对外开放前按部署形态处理）。
 - [x] P2 **自助数据治理**：已修（第三十二轮，会话删除级联反馈/任务/派生记忆/磁盘目录/审计 + 文件删除审计 + `/v1/me/export` 导出 + `/v1/me/purge` 确认清空 + 个人空间面板；应用 Key 默认拒）。

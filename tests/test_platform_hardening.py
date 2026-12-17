@@ -317,6 +317,17 @@ def case_cors() -> None:
         check("非生产环境保持放行（不误伤开发）", origins == ["*"], str(origins))
         check("非生产环境仍留 warning", lvl == "warning", str(lvl))
 
+        # 文档端点：生产关闭（线上 /mj/docs 曾匿名 200）、非生产保留
+        os.environ["MJ_ENV"] = "production"
+        u_prod = srv._docs_urls()
+        check("生产关闭 /docs /redoc /openapi.json",
+              u_prod == {"docs_url": None, "redoc_url": None, "openapi_url": None}, str(u_prod))
+        os.environ["MJ_ENV"] = "dev"
+        u_dev = srv._docs_urls()
+        check("非生产保留文档端点（本地开发要看）",
+              u_dev == {"docs_url": "/docs", "redoc_url": "/redoc",
+                        "openapi_url": "/openapi.json"}, str(u_dev))
+
         settings.cors_origins = ["https://app.example.com"]
         origins, cred, lvl, _ = srv._cors_policy()
         check("显式配置时按配置走且允许 credentials",
