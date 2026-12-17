@@ -3,11 +3,11 @@
 
 背景：`src/api/server.py` 曾 2300+ 行、176 处 `repo.` 直接调用 —— 业务规则、校验、
 审计全写在路由里，接第二个业务域时权限/配额/审计只能复制粘贴。已拆出
-users / apps / orgs（组织·成员·租户配额·部门树）/ data 四个域 +
+users / apps / orgs（组织·成员·租户配额·部门树）/ sessions（会话·消息重放·反馈）/ data 五个域 +
 公共 errors/audit/common/validation/quota_service：
   - 路由只做 HTTP 关心的事（鉴权依赖 / Pydantic 出入参 / 响应透传）；
   - 服务层不 import fastapi，抛 ServiceError 子类，由 API 层异常处理器统一映射；
-  - `server.py` 的 repo 调用数设**只降不升**的天花板（61），新域必须写服务层。
+  - `server.py` 的 repo 调用数设**只降不升**的天花板（25），新域必须写服务层。
 """
 import ast
 import re
@@ -15,10 +15,12 @@ from pathlib import Path
 
 import pytest
 
+from src.identity.namespace import make_thread_id
+
 ROOT = Path(__file__).resolve().parents[1]
 SERVICES = ROOT / "src" / "services"
 SERVER_PY = ROOT / "src" / "api" / "server.py"
-REPO_CALL_CEILING = 61       # 2026-12-17 组织域迁出后 130 → 61；只能降不能升
+REPO_CALL_CEILING = 25       # 2026-12-17 会话/消息/反馈域迁出后 61 → 25；只能降不能升
 
 
 @pytest.fixture(autouse=True)
@@ -92,6 +94,13 @@ def test_api_repo_debt_ratchet_only_goes_down():
     for action in ("org_create", "org_quota_update", "dept_assign_member", "dept_update"):
         assert f'"{action}"' in orgs_src and f'"{action}"' not in src, action
     assert "仅 owner/admin 可管理部门" in orgs_src and "仅 owner/admin 可管理部门" not in src
+    sess_src = (SERVICES / "sessions_service.py").read_text(encoding="utf-8")
+    assert "repo.get_session(" in sess_src and "repo.delete_messages_after(" in sess_src
+    assert "repo.add_feedback(" in sess_src and "repo.list_feedback(" in sess_src
+    # 会话/消息/反馈的关键规则只在服务层（路由不再内联）
+    for phrase in ("无权访问该会话", "只能对用户消息重新生成或编辑重问",
+                   "原消息内容为空，无法重新生成", "无权评价该消息"):
+        assert phrase in sess_src and phrase not in src, phrase
 
 
 def test_users_service_validation_errors_and_last_admin_guard():
@@ -388,3 +397,97 @@ def test_orgs_service_isolation_quota_departments_and_audit():
     assert {"org_create", "org_add_member", "org_update_member", "org_quota_update",
             "dept_create", "dept_update", "dept_assign_member", "dept_remove_member",
             "dept_delete", "org_delete"} <= acts, acts
+
+def test_sessions_service_lifecycle_replay_and_feedback():
+    """会话/消息/反馈域迁入 sessions_service 后：归属 403/404、重放顺序、rating 校验与裁剪。"""
+    from src.db import repo
+    from src.services import sessions_service
+    from src.services.errors import BadRequestError, ForbiddenError, NotFoundError
+
+    owner = repo.create_user("会话 owner", "employee")["user"]
+    other = repo.create_user("其他人", "employee")["user"]
+    owner_id, other_id = owner["id"], other["id"]
+
+    # 创建：preferred_tier 校验（400）
+    with pytest.raises(BadRequestError) as e0:
+        sessions_service.create_session(owner_id, "x", "turbo")
+    assert "preferred_tier 必须是 auto 或" in e0.value.detail
+    created = sessions_service.create_session(owner_id, "原会话", "auto")
+    sid = created["session"]["id"]
+    assert created["thread_id"] == make_thread_id(owner_id, sid)
+    assert created["session"]["title"] == "原会话"
+
+    # 列表按用户隔离
+    assert [x["id"] for x in sessions_service.list_sessions(owner_id)["sessions"]] == [sid]
+    assert sessions_service.list_sessions(other_id)["sessions"] == []
+
+    # 详情 / 更新：越权 403、不存在 404（不泄漏）
+    detail = sessions_service.get_session_detail(owner_id, sid)
+    assert detail["session"]["id"] == sid and detail["messages"] == []
+    assert detail["thread_id"] == make_thread_id(owner_id, sid)
+    with pytest.raises(ForbiddenError) as e1:
+        sessions_service.get_session_detail(other_id, sid)
+    assert e1.value.detail == "无权访问该会话"
+    with pytest.raises(NotFoundError) as e2:
+        sessions_service.get_session_detail(owner_id, "s_missing")
+    assert e2.value.detail == "会话不存在"
+    upd = sessions_service.update_session(owner_id, sid, {"title": "新标题", "status": None})
+    assert upd["session"]["title"] == "新标题"
+    with pytest.raises(ForbiddenError):
+        sessions_service.update_session(other_id, sid, {"title": "越权"})
+    with pytest.raises(NotFoundError):
+        sessions_service.update_session(owner_id, "s_missing", {"title": "x"})
+
+    # 消息重放：角色 / 会话归属 / 内容校验（都在做破坏性变更之前）
+    m_user = repo.add_message(sid, owner_id, "user", "原始问题", tier="direct")
+    m_asst = repo.add_message(sid, owner_id, "assistant", "原始回答", tier="direct")
+    m_user2 = repo.add_message(sid, owner_id, "user", "第二轮问题", tier="direct")
+    with pytest.raises(ForbiddenError) as e3:
+        sessions_service.get_user_message(other_id, m_user)
+    assert e3.value.detail == "无权操作该消息"
+    with pytest.raises(NotFoundError):
+        sessions_service.get_user_message(owner_id, 999999)
+    with pytest.raises(NotFoundError):
+        sessions_service.resolve_replay(owner_id, "s_other", m_user, True, "x")
+    with pytest.raises(ForbiddenError):
+        sessions_service.resolve_replay(other_id, sid, m_user, True, "x")
+    with pytest.raises(BadRequestError) as e4:
+        sessions_service.resolve_replay(owner_id, sid, m_asst, False, None)
+    assert e4.value.detail == "只能对用户消息重新生成或编辑重问"
+    with pytest.raises(BadRequestError) as e5:
+        sessions_service.resolve_replay(owner_id, sid, m_user, True, "   ")
+    assert e5.value.detail == "编辑重问需要提供新的 content"
+    q, edit = sessions_service.resolve_replay(owner_id, sid, m_user, False, None)
+    assert q == "原始问题" and edit is None
+    q2, edit2 = sessions_service.resolve_replay(owner_id, sid, m_user, True, " 修改后的问题 ")
+    assert q2 == "修改后的问题" and edit2 == "修改后的问题"
+
+    # 编辑重问落库：改正文 + 截断其后消息（含后续轮次）；再对同 id 重放 → 仅剩该 user 消息
+    sessions_service.apply_replay(owner_id, sid, m_user, edit2)
+    msgs = repo.list_messages(owner_id, sid)
+    assert len(msgs) == 1 and msgs[0]["id"] == m_user and msgs[0]["content"] == "修改后的问题"
+    with pytest.raises(NotFoundError):
+        sessions_service.apply_replay(owner_id, sid, m_user2, None)
+    with pytest.raises(NotFoundError):
+        sessions_service.apply_replay(other_id, sid, m_user, "越权")
+
+    # 反馈：rating 校验 / 归属 / 存在性 / 裁剪 / 列表过滤
+    with pytest.raises(BadRequestError) as e6:
+        sessions_service.add_feedback(owner_id, m_user, 0)
+    assert e6.value.detail == "rating 必须是 1 或 -1"
+    with pytest.raises(ForbiddenError) as e7:
+        sessions_service.add_feedback(other_id, m_user, 1, "越权")
+    assert e7.value.detail == "无权评价该消息"
+    with pytest.raises(NotFoundError):
+        sessions_service.add_feedback(owner_id, 999999, 1)
+    fb = sessions_service.add_feedback(owner_id, m_user, 1, "  很有用  ", " accurate ")
+    assert fb["feedback"]["rating"] == 1
+    assert fb["feedback"]["comment"] == "很有用" and fb["feedback"]["reason_tag"] == "accurate"
+    upd_fb = sessions_service.add_feedback(owner_id, m_user, -1, "改主意了", "wrong")
+    assert upd_fb["feedback"]["id"] == fb["feedback"]["id"]
+    with pytest.raises(BadRequestError) as e8:
+        sessions_service.list_feedback(limit=10, rating=2)
+    assert e8.value.detail == "rating 只能是 1 / -1"
+    assert sessions_service.list_feedback(limit=10, rating=1)["count"] == 0
+    lst = sessions_service.list_feedback(limit=9999, rating=-1)
+    assert lst["count"] == 1 and lst["feedback"][0]["comment"] == "改主意了"
