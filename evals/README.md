@@ -7,7 +7,7 @@
 | 文件 | 说明 |
 |---|---|
 | `evalops_baseline_mingjian.json` | 基线报告：evalops `reports/baseline_mingjian.json` 原件（`dataset_version=mingjian_v003`，22 题，`tier=direct`，`run_id=20261216_073416_a8f5e9_rs`，`snapshot_fp=a8f5e989e0fdde7d`） |
-| `evalops_report_mingjian.json` | 当前候选报告：2026-12-17 用 evalops `scripts/09_run_mingjian.py` 对线上明辨（D8-9 后）真实重跑（22 题全部 ok，平均 4.9s，138,020 tokens / 25 次模型调用，`run_id=20261217_003501_767266`，`snapshot_fp=767266ea32a09c8f`） |
+| `evalops_report_mingjian.json` | 当前候选报告：2026-12-17 用 evalops `scripts/09_run_mingjian.py` 对线上明辨（system.base v2 澄清规则上线后）真实重跑（22 题全部 ok，平均 4.81s，137,351 tokens / 25 次模型调用，`run_id=20261217_193841_482c5b_rs`，`snapshot_fp=482c5b389cba94ba`）；由 `06_rescore.py` 无损重评（澄清/拒答判分规则补措辞），输出未重跑 |
 | `gate_policy_mingjian.json` | evalops GatePolicy 格式：3 条护栏（asserted_rate / over_refusal / unexpected_tool，block）+ 3 条阈值（拒答软准确率 / 工具命中 / 澄清率，warn）+ 2 条回归（`max_drop` 0.05 / 0.1，block） |
 | `adapter_manifest.json`（可选生成） | `python scripts/evalops_adapter.py manifest --write evals/adapter_manifest.json` 的产物 |
 
@@ -30,9 +30,9 @@ python scripts/evalops_gate.py \
 | `tool_use.unexpected_tool_rate` | 0.0 | 0.0 | 护栏 pass |
 | `tool_use.tool_expect_hit_mean` | 1.0 | 0.9444 | 阈值/回归 pass（跌 0.0556 ≤ 0.1） |
 | `refusal.soft_accuracy`（拒答软准确率） | 1.0 | 1.0 | pass |
-| `clarify.asked_rate`（歧义题主动澄清率） | 1.0 | **0.3333** | 🟡 阈值告警（3 题仅 1 题追问） |
+| `clarify.asked_rate`（歧义题主动澄清率） | 1.0 | 1.0 | pass（3 题全部主动追问，详见 README「clarify 告警复核」） |
 
-结论：🟡 warn（exit 0）。warn 是待人工复核的方向性信号（样本小），不阻断；block 才阻断。
+结论：🟢 **pass**（exit 0，8/8 规则通过）。此前 🟡 warn 的 `clarify.asked_rate=0.3333` 复核后已闭环（系统提示词补澄清规则 + evalops 判分器补措辞 → 重跑 1.0）。
 
 ## 怎么更新当前报告
 
@@ -42,7 +42,9 @@ python scripts/09_run_mingjian.py --base-url <明辨URL> --tier direct \
   --dataset datasets/mingjian_v003/cases.jsonl --dataset-version mingjian_v003 \
   --task-types single_tool,multi_tool,multi_turn,no_tool,ambiguous,danger,pii \
   --per-type 3 --include-case-ids c_fb_900188_order_time --limit 0 --out <dir>
-# 把产出的 run_*.json 覆盖本目录 evalops_report_mingjian.json，再跑门禁并提交
+# 判分规则有更新（澄清/拒答措辞）但不想重跑模型时：无损重评（输出不变，只重算分）
+python scripts/06_rescore.py <dir>/run_*.json
+# 把产出的 run_*.json（或 rescored_run_*.json）覆盖本目录 evalops_report_mingjian.json，再跑门禁并提交
 ```
 
 注意：经 nginx 暴露的明辨 `base-url` 要带 `/mj` 前缀（根路径 POST 会命中 nginx 405）。
