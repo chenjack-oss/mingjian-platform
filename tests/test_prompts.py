@@ -307,3 +307,15 @@ def test_prompt_ui_contract():
                   "/v1/prompts", "meta.prompt_versions",
                   "prompt_create:'新建 Prompt 版本'", "prompt_canary:'设置 Prompt 灰度'"):
         assert token in html, token
+
+def test_system_prompt_requires_clarify_when_identifier_missing():
+    """evalops clarify 复核（2026-12-17）：缺关键标识（订单号/SKU/客户ID/仓库/券码）时必须先追问，
+    同时明确与「禁止把球踢回用户」的边界（上下文已明确给出标识就直接用）。"""
+    from src.prompts.builtin import SYSTEM_BASE
+
+    for token in ("指代不明先问清", "缺订单号 / SKU / 客户 ID / 仓库 / 券码",
+                  "请用户补充后再查", "不许猜、不许拿相近对象硬凑",
+                  "如果对话上下文里已经明确给出了该标识", "不要重复追问"):
+        assert token in SYSTEM_BASE, token
+    # 旧规则仍在（不是把「禁止把球踢回用户」删掉）
+    assert "禁止把球踢回用户（硬性）" in SYSTEM_BASE
