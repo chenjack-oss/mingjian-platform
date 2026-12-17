@@ -21,7 +21,16 @@ def _sqlite_env(tmp_path, monkeypatch):
     # 确保 settings 用环境变量重载
     from src import config as _cfg
     monkeypatch.setattr(_cfg.settings, "db_url", f"sqlite:///{db_file}")
+    # 必须重建 engine：否则沿用前一个用例残留的 engine（指向别的库/真实本地库）→ 串库
+    from src.db import engine as _dbeng
+    from src.resume import idempotency as _idm
+    _dbeng._engine = None
+    _dbeng._initialized = False
+    _idm._ensured_engine = None
     yield
+    _dbeng._engine = None
+    _dbeng._initialized = False
+    _idm._ensured_engine = None
 
 
 def test_幂等键_同参数稳定():

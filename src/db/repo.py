@@ -222,12 +222,50 @@ def update_session(user_id: str, session_id: str, **fields) -> Dict[str, Any]:
     return get_session(user_id, session_id)
 
 
-def delete_session(user_id: str, session_id: str) -> None:
+def delete_session(user_id: str, session_id: str) -> Dict[str, int]:
+    """删除会话并级联清理全部派生数据（返回各类删除条数，供审计留痕）。
+
+    顺序与数据治理（2026-12-17）：
+      ① feedback 引用 messages.id（Postgres 外键）→ 必须先删，否则删消息 FK violation；
+      ② messages / files / tasks 引用 sessions.id → 先于会话删除；
+      ③ 记忆派生：source_session=本会话的 memories + memory_entities 关联 +
+         memory_extracts 进度 —— 会话删了但提炼出的「事实」还在被召回 = 隐私泄漏；
+      ④ sessions 本身。
+    SQLite 默认不启用外键级联，SQLite/Postgres 都靠这里的显式顺序保证一致。
+    磁盘文件/产物目录由服务层（data_service）负责清理。
+    """
     get_session(user_id, session_id)
-    # 显式删子表：SQLite 默认不开启外键级联，不能指望数据库帮我们清
-    db.execute(messages.delete().where(messages.c.session_id == session_id))
-    db.execute(files.delete().where(files.c.session_id == session_id))
+    msg_ids = [r["id"] for r in db.fetch_all(
+        messages.select().where(messages.c.session_id == session_id))]
+    fb_deleted = 0
+    if msg_ids:
+        res = db.execute(feedback.delete().where(
+            sa.or_(feedback.c.session_id == session_id,
+                   feedback.c.message_id.in_(msg_ids))))
+        fb_deleted = int(res.rowcount or 0)
+    else:
+        res = db.execute(feedback.delete().where(feedback.c.session_id == session_id))
+        fb_deleted = int(res.rowcount or 0)
+    res = db.execute(messages.delete().where(messages.c.session_id == session_id))
+    msg_deleted = int(res.rowcount or 0)
+    res = db.execute(files.delete().where(files.c.session_id == session_id))
+    file_deleted = int(res.rowcount or 0)
+    res = db.execute(tasks.delete().where(tasks.c.session_id == session_id))
+    task_deleted = int(res.rowcount or 0)
+
+    mem_ids = [r["id"] for r in db.fetch_all(
+        memories.select().where(memories.c.source_session == session_id))]
+    if mem_ids:
+        db.execute(memory_entities.delete().where(memory_entities.c.memory_id.in_(mem_ids)))
+        db.execute(memories.delete().where(memories.c.id.in_(mem_ids)))
+    res = db.execute(memory_extracts.delete().where(
+        memory_extracts.c.session_id == session_id))
+    extract_deleted = int(res.rowcount or 0)
+
     db.execute(sessions.delete().where(sessions.c.id == session_id))
+    return {"messages": msg_deleted, "files": file_deleted, "feedback": fb_deleted,
+            "tasks": task_deleted, "memories": len(mem_ids),
+            "memory_extracts": extract_deleted}
 
 
 def touch_session(session_id: str) -> None:
@@ -336,6 +374,62 @@ def list_feedback(limit: int = 100, rating: Optional[int] = None) -> List[Dict[s
     if rating in (1, -1):
         stmt = stmt.where(feedback.c.rating == rating)
     return db.fetch_all(stmt.order_by(feedback.c.id.desc()).limit(limit))
+
+
+def list_feedback_for_user(user_id: str, limit: int = 500) -> List[Dict[str, Any]]:
+    """某个用户自己的反馈（数据导出用），新→旧。"""
+    return db.fetch_all(
+        feedback.select().where(feedback.c.user_id == user_id)
+        .order_by(feedback.c.id.desc()).limit(max(1, min(limit, 5000))))
+
+
+def purge_user_data(user_id: str) -> Dict[str, int]:
+    """清空用户的个人工作区数据（一键清空/数据治理，返回各类删除条数）。
+
+    删除：会话/消息/反馈/上传文件记录/异步任务/个人记忆（scope=user）及其
+    实体关联/记忆提取进度。**保留**：用户账号与 Key（仍可登录）、用量账本
+    （计费/配额审计不可篡改）、审计日志（合规留痕）、组织与应用配置。
+    外键顺序：feedback → messages → files → tasks → sessions。
+    """
+    sids = [r["id"] for r in db.fetch_all(
+        sessions.select().where(sessions.c.user_id == user_id))]
+    msg_ids = []
+    if sids:
+        msg_ids = [r["id"] for r in db.fetch_all(
+            messages.select().where(messages.c.session_id.in_(sids)))]
+    fb_deleted = 0
+    if sids:
+        cond = sa.or_(feedback.c.user_id == user_id,
+                      feedback.c.session_id.in_(sids))
+        if msg_ids:
+            cond = sa.or_(cond, feedback.c.message_id.in_(msg_ids))
+        fb_deleted = int(db.execute(feedback.delete().where(cond)).rowcount or 0)
+    else:
+        fb_deleted = int(db.execute(
+            feedback.delete().where(feedback.c.user_id == user_id)).rowcount or 0)
+    msg_deleted = int(db.execute(
+        messages.delete().where(messages.c.user_id == user_id)).rowcount or 0)
+    file_deleted = int(db.execute(
+        files.delete().where(files.c.user_id == user_id)).rowcount or 0)
+    task_deleted = int(db.execute(
+        tasks.delete().where(tasks.c.user_id == user_id)).rowcount or 0)
+    mem_ids = [r["id"] for r in db.fetch_all(
+        memories.select().where(memories.c.owner_id == user_id,
+                                memories.c.scope == "user"))]
+    if mem_ids:
+        db.execute(memory_entities.delete().where(
+            memory_entities.c.memory_id.in_(mem_ids)))
+        db.execute(memories.delete().where(memories.c.id.in_(mem_ids)))
+    extract_deleted = 0
+    if sids:
+        extract_deleted = int(db.execute(
+            memory_extracts.delete().where(memory_extracts.c.session_id.in_(sids))
+        ).rowcount or 0)
+    sess_deleted = int(db.execute(
+        sessions.delete().where(sessions.c.user_id == user_id)).rowcount or 0)
+    return {"sessions": sess_deleted, "messages": msg_deleted, "feedback": fb_deleted,
+            "files": file_deleted, "tasks": task_deleted, "memories": len(mem_ids),
+            "memory_extracts": extract_deleted}
 
 
 def recent_turns(user_id: str, session_id: str, turns: int,

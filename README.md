@@ -471,6 +471,7 @@ python scripts/evalops_gate.py --policy evals/gate_policy_mingjian.json \
 | 12-17 | 前端单文件拆分：HTML 壳 + app.css/app.js 静态资源 + CSP script-src 收紧（三笔债之三） | `src/web/index_v2.html` 3,780 行单文件（CSS 320 + JS 2,930 + HTML 530 全内联，CSP script-src 只能带 unsafe-inline）。①**抽离**：`app.css`（321 行）/ `app.js`（2,932 行）静态文件，HTML 壳降到 531 行，只保留相对路径 `<link href="app.css">` + `<script src="app.js">`（`/` 与 nginx `/mj/` 前缀通用）。②**服务**：server 新增白名单静态资源路由 `/app.css` `/app.js`（不拼用户路径无穿越、正确 media_type、带全套安全头、未知路径 404）。③**CSP 收紧**：`script-src 'self'`（壳内无内联脚本/内联事件/`javascript:`，测试守卫）；`style-src` 因 126 处行内 style 属性仍保留 `'unsafe-inline'`（边界写入 security.py + SECURITY.md）。④**契约兼容**：新增 `tests/frontend_utils.py`（`frontend_source()` 合并三产物），15 个前端契约测试改统一入口（断言 token 而非文件位置）；新增 `tests/test_frontend_split.py` 3 条；全量 **405 项**（本地 404 passed + 1 skipped）+ 13 脚本。边界：无 bundler/无内容哈希；JS 仍单个 2,932 行全局脚本（按模块拆待后续）；行内 style 未迁 class。 |
 | 12-17 | 配置与代码解耦：工具注册表单一事实来源（三笔债之二） | 同一套工具清单散落 4 个文件（`business_server.py` CORE_TOOLS+注解、`authz/gateway.py` 白名单+写死参数规则、`resume/guard.py` WRITE_TOOLS、`subagents/registry.py` 下放归属），加工具改三四处。①**资产** `src/registry/tools.json` + `src/registry/tool_registry.py`：30 个工具（平台 12 + 业务 MCP 16 + 预留 2）声明 name/server/domain/roles/param_policy/read_only/non_idempotent/core/owner_subagent，加载期 schema 校验（重复/未声明角色/roles 含 admin/非法枚举 → ToolRegistryError）。②**全部消费方改派生**：网关 `TOOL_ROLE_ALLOW = tool_role_allow()`（employee 27/manager 28/hr 29/admin `{"*"}` 与拆分前逐一相等）+ 参数级 `is_self_only()`（替代写死 `"order" in tool_name`，目标键来自 `self_only_target_keys`）；业务 MCP `CORE_TOOLS = core_tool_names()` 且所有注解 `annotations(name)` 派生（未登记直接报错）；续跑 `WRITE_TOOLS = non_idempotent_tool_names()`；子智能体 `_DELEGATED_TOOL_NAMES = tools_by_owner()`（kb 仍按前缀）。③**契约测试** `tests/test_tool_registry.py` 5 条：schema/坏资产拒绝、四处消费方=注册表且源码无手写清单、业务 MCP 实际注册的工具集合与注解与注册表一致、网关角色/参数行为与旧版一致、只加一条 JSON 数据新工具即在网关/续跑/注解全生效；全量 **402 项**（本地 401 passed + 1 skipped）+ 13 脚本。边界：工具 description 仍来自 docstring 未强校验；前端状态标签独立；资源级/写确认属行为不进注册表；前端单文件与剩余 repo 直连待续。 |
 | 12-17 | 服务层拆分第一刀：用户 / 应用两域迁出 API + 公共层 + repo 调用天花板（三笔债之一） | 此前 `src/api/server.py` 2,356 行、176 处 `repo.` 直连，业务规则/校验/审计写在路由里，接第二个域只能复制粘贴。①**新增服务层** `src/services/`：`errors`（`ServiceError` 子类 + API 层 `@app.exception_handler(ServiceError)` 统一映射 HTTP，路由不再各自 try/except）、`audit`（`admin_audit`/`user_audit`）、`common`（序列化/`public_user`/`app_key_public`，哈希不外泄）、`validation`（预算/应用配额/Key 有效期校验共用）、`quota_service`（`quota_state`/`org_quota_state`/`app_quota_state` 从 `api/quota.py` 抽出，API 层 re-export 兼容）。②**users_service**：创建/列表/轮换 Key/字段更新（角色·状态·部门·密级·配额校验 + 最后活跃管理员保护 → 409 + 审计）。③**apps_service**：应用 CRUD / Key 签发·轮换·吊销 / 用量成本视图 / 配额预算字段 + `app_*` 审计。④**成效**：`server.py` 2,356→2,000 行（-356），`repo.` 直连 176→130（-46），用户/应用路由变薄。⑤**守卫** `tests/test_service_layer.py` 5 条：AST 禁止 services import fastapi/src.api、repo 调用天花板 130 只降不升、两域行为/审计/哈希脱敏、异常映射与 re-export 兼容；全量 **397 项**（本地 396 passed + 1 skipped）+ 13 脚本。边界：会话/消息/任务/文件/组织/记忆等域仍在 server.py 直连 repo（后续逐域迁移并下调天花板）；`check_quota` FastAPI 依赖保留 API 层。 |
+| 12-17 | 自助数据治理：会话/文件删除联动清理 + 个人数据导出 / 一键清空（P2） | 审查发现：`delete_session` 只删三张表，残留 `feedback`（`message_id` 外键）与 `tasks`（`session_id` 外键）——生产 Postgres 上带反馈/任务的会话直接 FK 失败删不掉；磁盘上传文件/产物目录不删；`memories(source_session)` 与 `memory_extracts` 不删（会话删了事实仍被召回）；删除无审计；缺自助导出/清空入口。①**服务层** 新增 `src/services/data_service.py`：`delete_session` 级联清理（feedback→messages→files→tasks→派生记忆+实体关联+提取进度→sessions，磁盘会话目录在 storage_root 内校验后删除，清 citation_guard，写 `session_delete` 审计含删除计数与 disk_removed）；`delete_file`（磁盘限存储根 + `file_delete` 审计，不记文件名）；`export_user_data`（`GET /v1/me/export`，`mingjian.user_export.v1`：用户公开档案/全部会话消息/文件清单剔除存储路径/反馈/个人记忆/用量汇总）；`purge_user_data`（`POST /v1/me/purge`，必须 `confirm=DELETE` 否则 400，级联清空个人工作区+用户存储目录，保留账号·Key·用量账本·审计日志·组织应用配置，写 `data_purge` 审计）。②**权限**：仅用户 Key；应用 Key 默认拒 403（不得导出/清空 owner 全部数据）。③**前端**：个人空间「我的数据（数据治理）」面板（导出 JSON 下载 / 清空需 prompt 输入 DELETE / 计数提示），审计补 3 个动作中文标签。④**测试隔离修复**：`resume/idempotency.ensure()` 缓存布尔改为缓存已建表 engine（切库后不再跳过建表串库），`test_idempotency` fixture 重置 engine。⑤新增 `tests/test_data_governance.py` 5 条（开启外键约束回归会话级联/文件审计与越权 404/导出脱敏与隔离/清空确认与保留项/前端契约+应用 Key 403）；全量 **410 项**全过（本地 410 passed）+ 13 脚本自检；隔离实例 + Edge 实测导出/清空成功、`/v1/sessions` 归零、无 console error。边界：清空不删账号/账本/审计/组织应用；语义缓存靠 TTL 过期不逐条失效；运行中任务行随会话删除。 |
 | 12-17 | 评测口径统一：明辨只留 adapter，门禁读 evalops 报告（D10，评测即服务） | 此前明辨仓内自带评测/裁判/门禁（`e2e_eval.py` LLM judge、`measure_tools_v2.py`、`run_eval.py` 编排、`regression_gate.py` 读 `.data/baseline_locked` 的 L1/L2/L3 自研报告），口径与 RAG 侧不统一——「被测系统自带裁判」。①**只留 adapter**：新增 `scripts/evalops_adapter.py`（`manifest` 输出适配器清单：端点/必填响应字段/tier/env/产物落点；`contract` 对运行中实例做契约自检：建会话→direct 消息→校验 `session.id/message_id/content/tier/tools_used/meta.{ok,model,usage}`→查会话→删会话），线上实测 5 项全过 1.2s；旧评测/裁判脚本（e2e_eval/measure_tools_v2/orchestration_eval/robustness_eval/run_eval/baseline_eval/regression_gate）文件头标注归档、退出 CI 与口径，`security_eval.py --offline` 保留（确定性安全断言非质量评测）。②**门禁读 evalops 报告**：新增 `scripts/evalops_gate.py`（自包含实现 evalops GatePolicy 语义：guardrail 必须 block / threshold `>=`·`<=` / regression `max_drop`、`levels` 过滤、缺失指标按 `on_missing` 处理不伪造 0、可比性检查 dataset/model/tier/provider/judge/harness 不一致告警且跨数据集跳过 regression、`--strict-warn`·`--require-comparable`·`--json-out`）。③**真实数据**：用 evalops 中台对线上明辨（D8-9 后代码）重跑 `mingjian_v003` 22 题（`tier=direct`，22 ok，avg 4.9s，138,020 tokens，run `20261217_003501_767266`），与 evalops 基线 `baseline_mingjian.json` 一起提交在 `evals/`（当前报告/基线/GatePolicy 三份）；门禁真实结论 🟡 **warn**：护栏全过、工具命中均值 1.0→0.9444 在阈值内，`clarify.asked_rate` 1.0→0.3333（3 道歧义题仅 1 道追问）触发阈值告警并如实留档。④CI 新增「evalops 报告门禁（D10）」步骤离线执行（不调 LLM、不装 evalops 包），`test_ci_workflow.py` 防误删；修复 README D8-9 插入时误删「多用户隔离」标题。⑤新增 `tests/test_evalops_gate.py` 6 条；全量 **392 项**（本地 391 passed + 1 skipped）+ 13 脚本。诚实边界：evalops judge 未校准故门禁只用确定性指标；22 题样本小阈值保守；evalops 快照 prompt_version 仍 n/a；历史自研 L1/L2/L3 数字与 evalops 口径禁止混用。 |
 | 12-16 | 内容安全与 PII 双向闸门（D8-9，门控管「做不到」，闸门管「不该说」） | 此前只有权限/档位/配额等「能力门控」：用户把手机号/身份证/银行卡/邮箱贴进对话会**原文**外发模型、落 messages、进 trace，模型/RAG/记忆带出的 PII 也原样返回。①**PII 检测** `src/governance/content.py`：确定性规则 + 校验位（身份证 GB 11643 校验码 + 日期合法、银行卡 Luhn + 空格分组、手机号 ASCII 边界可带 +86、邮箱优先于手机号、座机须连字符；宁漏不误伤：订单号/流水号/20 位编号/随机 16 位不命中）；动作 off/mask/block，默认输入输出均 mask。②**输入闸门**（`_prepare_message_request` 覆盖发消息/流式/编辑重问，`create_task` 同口径）：在任何落库与调模型之前判定 — block → 400 `X-Content-Gate: blocked` 且不落消息、不删历史、不建任务；mask → 脱敏后的文本才进 query/messages/会话标题/trace；`meta.safety.input`。③**输出闸门**（service / stream / 缓存命中 / resume 四通道）：PII 脱敏或词表命中替换固定拒答文案，block 不写缓存，**缓存命中按当前策略重判**（策略收紧后旧缓存同样拦截）；`meta.safety.output`。④**违规词表**（`MJ_CONTENT_BLOCKLIST`，大小写不敏感、不回显命中词）+ **可选外部审核网关**（`MJ_MODERATION_URL`，兼容 flagged/categories 与 OpenAI-Moderation；**本地脱敏后才送审**，原始 PII 不出网；超时/故障 fail-open 记 error 指标或 fail-closed 拦截可配）。⑤**流式**：纯脱敏走 `StreamMasker` 增量脱敏（只扣末尾未结束 ASCII token + 跨空格数字组，中文即时流式、跨 chunk 绝不劈开手机号/长邮箱）；需拦截（词表 / output block / 外部审核）时退化为整段缓冲后分块（安全优先于打字机）。⑥**留痕与运营**：指标 `mj_content_gate_total{direction,action,kind}`；拦截审计 `content_blocked`（只含 direction/reason/hits 计数，绝不写原文）；管理只读视图 `GET /v1/content-gate/config`、`/v1/content-gate/audit`；告警扩到 **5 类 8 条**（新增 `ContentGateBlockedSpike` / `ModerationErrorSpike` + runbook）。⑦新增 `tests/test_content_gate.py` 11 条，`test_alerts.py` 更新；全量 **386 项**（本地 385 passed + 1 skipped）。诚实边界：规则非语义分类器（全角/拆写/图片 PII 漏检）、上传文件/反馈/记忆等入口未覆盖，详见 README D8-9 章节与 SECURITY.md。 |
 | 12-16 | 告警规则 + Alertmanager + Runbook + SLO（D7，交付面第二刀：从「能跑」到「能承诺」） | 此前 `deploy/observability` 只有 prometheus.yml + 1 个 dashboard、**0 条 alert rules**（文档自己写着「没有告警，下一步再做」）；且深挖发现 `mj_llm_calls_total` 指标定义已久却**从未打点**（模型面板/任何基于它的告警恒为 0 的幽灵指标）。①**告警规则** `deploy/observability/alerts.yml`：4 类 6 条 —— 预算类 `BudgetWarn80`（[80%,100%) 10m warning）/`BudgetExceeded100`（≥100% 5m critical）；配额类 `QuotaDeniedSpike`（10m 配额拒绝 >5 且持续 5m，按 scope=user\|org\|app）；可用性类 `Http5xxRateHigh`（5xx >2% 5m 且流量 >3 req/min，critical）/`LlmCallErrorRateHigh`（LLM 调用错误率 >10% 5m 且流量条件）；延迟类 `ChatLatencyP95High`（非流式消息接口 P95 >30s 10m 且流量条件）。比率/分位类都带最小流量条件防 0/0 与单请求误报。②**幽灵指标修复**：`src/observe/metrics.py` 新增 `record_llm_call`；`src/llm/resilience.py` 的 `ResilientAsyncClient/ResilientClient` 接收 `model_name` 并在 `send` 最终结果记 `mj_llm_calls_total{model,status=ok\|error}`（重试耗尽/熔断短路记 error），`build_http_clients` 透传。③**Alertmanager**：新增 `deploy/observability/alertmanager.yml`（route/分组/重复间隔、critical 1h 加班、`BudgetExceeded100` 抑制同主体 `BudgetWarn80`、默认 receiver 不接外部通道并附飞书/钉钉 webhook 接入注释）；`prometheus.yml` 加 `rule_files` + `alerting` 指向 `alertmanager:9093`；`docker-compose.observability.yml` 挂载 alerts.yml + 新增 `mj-alertmanager`（v0.27.0，9093，alertdata 卷）。④**SLO + Runbook**：README 新增「告警、Runbook 与 SLO（D7）」—— 4 条 SLO（API 可用性 ≥99.5%/月、对话 P95 ≤30s、模型调用可靠性 ≥99%、成本预算 0 击穿）各配 SLI 口径/数据源/告警；4 类告警表 + 6 份逐条 Runbook（看什么/常见根因/处置/恢复判据，锚点 `#runbook-*`）+ 启用与 promtool/amtool 校验命令 + 诚实边界。⑤新增 `tests/test_alerts.py` 2 条（规则契约：YAML 结构/severity/runbook 锚点/规则引用的指标必须在 metrics 注册表存在/prometheus.yml+compose+alertmanager 接线/README SLO 与 runbook 锚点；LLM 指标打点：MockTransport 成功记 ok、503 记 error）。全量 **375 项**（本地 374 passed + 1 skipped） |
@@ -485,7 +486,7 @@ python scripts/evalops_gate.py --policy evals/gate_policy_mingjian.json \
 
 - **`/metrics`**（Prometheus exposition）：HTTP 请求数/延迟、工具 allow-deny、分层拒绝、配额拒绝、预算使用率、内容安全闸门动作、记忆注入模式、LLM 调用。label 只放可枚举维度，`user_id`/`query`/`doc_id` 绝不进 label。
 - **Grafana 面板**：`docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d` → http://localhost:3000。面板 JSON 在仓库里，容器重建不丢。详见 [`deploy/observability/README.md`](deploy/observability/README.md)。
-- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 13 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（405 项）+ `python -m tests.run_scripts`（13 文件，含 5 个此前未被执行的脚本式自检共 147 条断言：权限 18 / 密钥过期 23 / 熔断 46 / 平台加固 43 / Agentic RAG 桥 17）。
+- **CI**：测试分两类，`tests/conftest.py` 用 `collect_ignore` 把 13 个「脚本式自检」（模块顶层即断言 + `sys.exit()`）挡在 pytest 之外——否则它们 import 时抛 `SystemExit` 会让 pytest 直接 `INTERNALERROR`。CI 两条命令都跑：`pytest tests/`（410 项）+ `python -m tests.run_scripts`（13 文件，含 5 个此前未被执行的脚本式自检共 147 条断言：权限 18 / 密钥过期 23 / 熔断 46 / 平台加固 43 / Agentic RAG 桥 17）。
 
 三条贯穿始终的取舍：
 
@@ -712,6 +713,48 @@ docker run --rm -v "$PWD/deploy/observability/alertmanager.yml:/cfg.yml:ro" prom
 - **`mj_llm_calls_total` 口径**：每次模型 HTTP 调用最终结果一次（重试后成功记 ok；重试耗尽/熔断短路记 error），不是每 token/每轮；
 - **告警阈值是保守初值**：比率/分位类都带最小流量条件防误报，生产按实际流量在 `alerts.yml` 调参并回归测试；
 - **预算指标是「最近一次评估/查询」的值**（请求入口或运营查询时刷新 Gauge），不是后台定时扫描 —— 完全无流量的主体使用率不会自动更新（但无流量也不会涨）。
+
+## 自助数据治理：删除联动清理 + 个人数据导出 / 一键清空（2026-12-17）
+
+> 隐私合规的基本能力不是「能删一条会话」，而是「删了就是真的删干净了」。
+
+### 审查发现的真实缺口
+
+| 位置 | 问题 |
+|---|---|
+| `repo.delete_session` | 只删 `messages/files/sessions` 三张表：残留 `feedback`（`message_id` 外键）与 `tasks`（`session_id` 外键）——**生产 Postgres 上带反馈/任务的会话会直接 FK violation 删不掉**；磁盘上传文件与生成产物目录不删（孤儿占盘）；从会话提炼的长期记忆（`memories.source_session`）与 `memory_extracts` 不删（会话删了事实仍被召回注入）；无审计 |
+| `DELETE /v1/files/{id}` | 删库 + 删盘但不写审计 |
+| 用户侧 | 没有自助导出 / 清空个人数据的入口 |
+
+### 本轮落地
+
+- **删除联动**（`src/services/data_service.py` + `repo.delete_session` 级联）：
+  - 删库顺序：`feedback → messages → files → tasks → memories(source_session) → memory_entities 关联 → memory_extracts → sessions`（SQLite/Postgres 一致，开启外键约束回归验证）；
+  - 删磁盘：会话目录（上传文件 + `write_document` 产物）整目录清理，路径严格校验在 `storage_root` 之内；
+  - 清理 `citation_guard` 引用注册表；写 `session_delete` 审计（各类删除条数 + `disk_removed`）。
+- **文件删除**：`DELETE /v1/files/{id}` 走服务层，磁盘删除限 `storage_root` 内，写 `file_delete` 审计（只记 `size`/是否删盘，不把文件名写进审计）。
+- **导出** `GET /v1/me/export`：返回 `mingjian.user_export.v1` JSON（用户公开档案 + 全部会话及消息 + 文件清单（**剔除 `storage_path`**）+ 反馈 + 个人记忆 + 用量汇总 + counts）；不含 API Key 哈希、不含服务器路径、只含本人数据。
+- **一键清空** `POST /v1/me/purge`：必须传 `{"confirm": "DELETE"}`（否则 400 不删任何数据）；级联删除会话/消息/反馈/上传文件（含磁盘用户目录）/异步任务/个人记忆/提取进度，写 `data_purge` 审计；**保留**账号与 API Key（仍可继续用）、用量账本（计费不可篡改）、审计日志、组织与应用配置。
+- **权限边界**：两个接口仅用户 Key 可用；应用 Key（`mj_app_`）走默认拒（403）——第三方应用不得导出/清空 owner 的全部个人数据。
+- **前端**：个人空间新增「我的数据（数据治理）」面板（导出 JSON 下载、清空需在 `prompt` 输入 `DELETE` 二次确认、结果计数提示），审计页补 `session_delete / file_delete / data_purge` 中文标签。
+
+### 顺手修掉的测试隔离 bug
+
+`src/resume/idempotency.py` 的 `_ensured` 是布尔全局缓存：测试切换 DB URL 重建 engine 后 `ensure()` 直接跳过建表，读到前一个库的 `tool_invocations` 数据（本机全套跑第二遍时 `test_idempotency` 3 条失败的真实根因）。改为缓存「已建表的 engine 实例」；`tests/test_idempotency.py` fixture 显式重置 engine，不再串库。
+
+### 测试与实测
+
+- 新增 `tests/test_data_governance.py` 5 条：外键开启下会话删除全链路级联（含磁盘/记忆/审计 + 他人数据隔离 + 403/404）、文件删除磁盘+审计+越权 404、导出形状/脱敏/隔离、清空确认校验/全清/保留账号账本审计、前端契约 + 应用 Key 403。
+- 全量 **410 项**（本地 410 passed）+ 13 脚本自检；本地隔离实例 + Edge headless 实测：导出下载 `明辨_我的数据_20261217.json`（`counts.sessions=1`，含 user）、清空后提示「已清空：会话 1 · 消息 0 …（账号与 Key、用量账本、审计日志保留）」、`/v1/sessions` 剩 0 条、无 console error。
+
+### 诚实边界
+
+- 清空只针对个人工作区；账号/Key、用量账本、审计日志、组织/应用配置保留（账本与合规留痕不随之删除）。
+- 语义缓存（Redis）按 user+query 键控、不随会话逐条失效（TTL 到期自动过期）；已有缓存命中仍会按当前策略重判。
+- 若所属会话存在运行中的异步任务，任务行随会话删除，worker 后续落库会失败并留日志（极端并发窗口）。
+- `memory_extracts` 按会话清理；`entities` 实体表保留（name 去重登记，单独治理未做）。
+
+---
 
 ## 快速开始
 

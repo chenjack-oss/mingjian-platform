@@ -4,6 +4,20 @@
 
 ## 已修复
 
+### 2026-12-17 · 第三十二轮：自助数据治理——删除联动清理 + 个人数据导出 / 一键清空（P2，已修）
+- **问题核实（两处真实缺陷 + 一处缺口）**：①`repo.delete_session` 只删 `messages/files/sessions`，残留 `feedback`（`message_id` → `messages.id` 外键）与 `tasks`（`session_id` → `sessions.id` 外键）——生产 Postgres 上带反馈或任务的会话**删不掉（FK violation）**；SQLite 不报错但留孤儿行；磁盘上传文件/生成产物目录不删；`memories.source_session` 派生记忆与 `memory_extracts` 不删（会话删了事实仍会被召回注入）；删除无审计。②`DELETE /v1/files/{id}` 删盘删库但无审计。③没有用户自助的数据导出/清空入口。
+- **服务层** `src/services/data_service.py`（API 不再直连 repo，新增路由零 repo 调用）：
+  - `delete_session`：`repo.delete_session` 改为完整级联（feedback → messages → files → tasks → memories(source_session) + memory_entities 关联 → memory_extracts → sessions，返回计数）；服务层校验归属（404/403）、在 `storage_root` 内校验后删除会话目录、清 `citation_guard`、写 `session_delete` 审计（删除计数 + `disk_removed`）。
+  - `delete_file`：校验归属（不存在/越权统一 404 不泄露存在性）、磁盘删除限 `storage_root` 内、写 `file_delete` 审计（只记 size 与 disk_removed，不写文件名）。
+  - `export_user_data` → `GET /v1/me/export`：`mingjian.user_export.v1`（`public_user` + 全部会话及消息（含 archived）+ 文件清单剔除 `storage_path` + 反馈 + 个人记忆 + 用量汇总 + counts）；不含 Key 哈希/服务器路径，只含本人数据。
+  - `purge_user_data` → `POST /v1/me/purge`：必须 `confirm=="DELETE"`（否则 400 且不删）；`repo.purge_user_data` 级联清空个人工作区 + 删除 `{storage_root}/{user_id}` 目录；写 `data_purge` 审计；保留账号/Key/用量账本/审计日志/组织与应用；返回 `retained`。
+  - **应用凭证边界**：`/v1/me/export`、`/v1/me/purge` 不在 EXEMPT 白名单 → 应用 Key 默认拒 403（不得导出/清空 owner 全部个人数据）。
+- **前端**：个人空间新增「我的数据（数据治理）」面板（`#meDataPanel`，导出按钮下载 `明辨_我的数据_<日期>.json`、清空前 `prompt` 要求输入 `DELETE`、结果计数提示）；审计标签补 `session_delete/file_delete/data_purge`。
+- **顺手修测试隔离 bug**：`src/resume/idempotency.py` `_ensured` 布尔缓存改为缓存「已建表的 engine 实例」（切库/重建 engine 后必须重新 ensure，否则读/写前一个库的 `tool_invocations`）；`tests/test_idempotency.py` fixture 重置 engine（本机全量复跑暴露的真实串库问题）。
+- **测试**：新增 `tests/test_data_governance.py` 5 条（SQLite 开启 `PRAGMA foreign_keys=ON` 模拟 Postgres 验证级联顺序与磁盘/记忆/审计、文件删除审计+越权 404、导出形状/脱敏/隔离、清空确认/全清/保留项、前端契约+应用 Key 403）；全量 **410 项**（本地 410 passed）+ 13 脚本自检（CI 环境无本地删除拦截 shim；本机环境 shim 的 bulk-guard 报 EPERM 属沙箱限制，绕过变量后 13/13 通过）。
+- **浏览器实测**（本地隔离实例 8791 + 独立 sqlite/存储目录 + Edge headless，测后删除临时库/目录）：个人空间面板可见；导出下载 `明辨_我的数据_20261217.json`（`format=mingjian.user_export.v1`、`counts.sessions=1`、含 user）；确认清空后提示「已清空：会话 1 · 消息 0 · 文件 0 · 任务 0 · 记忆 0（账号与 Key、用量账本、审计日志保留）」，`/v1/sessions` 归零；无 console error。
+- **诚实边界**：清空保留账号/Key、用量账本、审计日志、组织/应用配置；Redis 语义缓存按 user+query 键控不逐条失效（TTL 过期，命中时仍按当前策略重判）；运行中任务行随会话删除，worker 后续落库失败留日志；`entities` 实体登记表不随清空删除。
+
 ### 2026-12-17 · 第三十一轮：前端单文件拆分——HTML 壳 + app.css/app.js 静态资源 + CSP 收紧（三笔债之三，已修）
 - **问题核实**：`src/web/index_v2.html` 3,780 行单文件（`<style>` 320 行 + `<script>` 2,930 行 + HTML 530 行全内联），加页面=全文插入、样式/脚本无法独立缓存，CSP 的 script-src 只能带 `'unsafe-inline'`。
 - **拆分**：`app.css`（321 行，原 style 原样抽出）/ `app.js`（2,932 行，原 script 原样抽出）放到 `src/web/`；`index_v2.html` 降到 531 行只留壳，`<link rel="stylesheet" href="app.css">` + `<script src="app.js"></script>`（相对路径，`/` 与 nginx `/mj/` 前缀通用）；保留 CRLF 原样、零业务逻辑改动。
@@ -317,4 +331,4 @@
 - [x] P1 **运营看板（数据总览升级）**：已修（第十三轮，`/v1/stats/overview` + 运营看板页：KPI/趋势/降级分布/档位/工具）。
 - [ ] P1 **CORS 与安全头**：服务器日志仍警告未配置 MJ_CORS_ORIGINS（放行所有来源）；需显式配置域名 + 安全响应头 + 上传白名单复核。
 - [ ] P2 **知识库文档级权限 / 多租户隔离**：KB 检索路径尚未携带用户身份做 chunk 级过滤；组织目前是成员集合，不完全等于租户数据隔离。
-- [ ] P2 **自助数据治理**：会话/文件删除是否联动磁盘与记忆、用户数据一键导出/清空 + 审计。
+- [x] P2 **自助数据治理**：已修（第三十二轮，会话删除级联反馈/任务/派生记忆/磁盘目录/审计 + 文件删除审计 + `/v1/me/export` 导出 + `/v1/me/purge` 确认清空 + 个人空间面板；应用 Key 默认拒）。

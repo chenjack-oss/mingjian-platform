@@ -82,16 +82,21 @@ tool_invocations = sa.Table(
               server_default=sa.func.now(), nullable=False),
 )
 
-_ensured = False
+_ensured_engine = None
 
 
 def ensure() -> None:
-    """建表（幂等）。worker 与 API 进程都要各自调一次。"""
-    global _ensured
-    if _ensured:
+    """建表（幂等）。worker 与 API 进程都要各自调一次。
+
+    缓存的是「已建表的 engine 实例」而不是一个布尔值：测试/重载会切换 DB URL
+    并重建 engine，布尔缓存会让新库漏建表（跨测试幂等表不存在/串库，2026-12-17 实测踩到）。
+    """
+    global _ensured_engine
+    eng = db.get_engine()
+    if _ensured_engine is eng:
         return
-    tool_invocations.create(db.get_engine(), checkfirst=True)
-    _ensured = True
+    tool_invocations.create(eng, checkfirst=True)
+    _ensured_engine = eng
 
 
 def _canonical_args(args: Dict[str, Any]) -> str:

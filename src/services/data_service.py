@@ -1,0 +1,175 @@
+# -*- coding: utf-8 -*-
+"""数据治理服务：会话/文件删除联动清理 + 个人数据导出/一键清空（P2 自助数据治理）。
+
+## 解决的真实缺口（2026-12-17 审查）
+
+1. `DELETE /v1/sessions/{sid}` 只删了 messages/files/sessions 三张表的行：
+   - 残留 feedback 行（Postgres 上 feedback.message_id 有外键，删 messages 直接 FK violation）；
+   - 残留 tasks 行（tasks.session_id 有外键，删 sessions 直接 FK violation）→ 带任务/反馈的
+     会话在生产 Postgres 上**删不掉**；
+   - 磁盘上的上传文件与生成产物目录不删（孤儿文件永久占盘）；
+   - 从该会话提炼的长期记忆（`memories.source_session`）不删 → 会话删了事实仍被召回注入；
+   - 没有审计留痕。
+2. `DELETE /v1/files/{id}` 只删库与文件，不写审计。
+3. 没有用户自助的数据导出/清空入口（隐私合规基本能力）。
+
+## 边界（诚实）
+
+- 清空/删除只处理**个人工作区**数据；账号与 API Key、用量账本（计费）、审计日志、
+  组织/应用配置**保留**（账本与合规留痕不可篡改）。
+- 语义缓存（Redis）按 user_id 隔离、按 query 键控，不随会话删除逐条失效（TTL 到期自动过期）。
+- 运行中的异步任务若所属会话被删，任务行一并删除，worker 后续落库会失败（日志可见）。
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import shutil
+from pathlib import Path
+from typing import Any, Dict
+
+from src.config import settings
+from src.db import repo
+from src.identity.namespace import make_thread_id, storage_dir
+from src.services.audit import user_audit
+from src.services.common import (public_user, serialize_row, serialize_rows)
+from src.services.errors import (BadRequestError, ForbiddenError, NotFoundError)
+
+
+def _inside(root: Path, target: Path) -> bool:
+    """target 必须严格位于 root 之下（防止误删整个存储根/越界路径）。"""
+    try:
+        rp, tp = root.resolve(), target.resolve()
+    except OSError:
+        return False
+    return tp != rp and rp in tp.parents
+
+
+def _rmtree_within(root: str, target: Path) -> bool:
+    """在 root 之内递归删除目录；越界/不存在返回 False（不抛）。"""
+    root_p = Path(root)
+    if not _inside(root_p, target):
+        return False
+    if not target.exists():
+        return False
+    shutil.rmtree(target, ignore_errors=True)
+    return not target.exists()
+
+
+def _unlink_within(root: str, file_path: str) -> bool:
+    """只删除 storage_root 之内的文件（防御性：库里路径异常也删不到系统文件）。"""
+    if not file_path:
+        return False
+    p = Path(file_path)
+    if not _inside(Path(root), p):
+        return False
+    try:
+        p.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
+
+
+def delete_session(user_id: str, session_id: str) -> Dict[str, Any]:
+    """删除会话：库内级联（含反馈/任务/派生记忆）+ 磁盘目录 + 引用注册表 + 审计。"""
+    try:
+        repo.get_session(user_id, session_id)
+    except repo.NotFound:
+        raise NotFoundError("会话不存在")
+    except repo.Forbidden:
+        raise ForbiddenError("无权访问该会话")
+
+    counts = repo.delete_session(user_id, session_id)
+    disk_removed = _rmtree_within(
+        settings.storage_root,
+        Path(storage_dir(settings.storage_root, user_id, session_id)))
+    try:
+        from src.capabilities import citation_guard
+        citation_guard.clear(make_thread_id(user_id, session_id))
+    except Exception:               # noqa: BLE001 清理失败不影响删除主流程
+        pass
+    user_audit(user_id, "session_delete", target=session_id,
+               detail=json.dumps({**counts, "disk_removed": disk_removed},
+                                 ensure_ascii=False))
+    return {"status": "deleted", "session_id": session_id, "deleted": counts}
+
+
+def delete_file(user_id: str, file_id: str) -> Dict[str, Any]:
+    """删除上传文件记录 + 磁盘文件 + `file_delete` 审计（不存在/越权统一 404）。"""
+    try:
+        rec = repo.get_file(user_id, file_id)
+    except (repo.NotFound, repo.Forbidden):
+        raise NotFoundError("文件不存在")
+    disk_removed = _unlink_within(settings.storage_root, rec.get("storage_path") or "")
+    repo.delete_file(user_id, file_id)
+    user_audit(user_id, "file_delete", target=file_id,
+               detail=f"size={rec.get('size', 0)}; disk_removed={disk_removed}")
+    return {"status": "deleted", "file_id": file_id}
+
+
+def export_user_data(user_id: str) -> Dict[str, Any]:
+    """导出当前用户全部个人工作区数据（JSON 可序列化；不含任何密钥/哈希/服务器路径）。"""
+    user = repo.get_user_by_id(user_id)
+    if user is None:
+        raise NotFoundError("用户不存在")
+
+    sessions_out = []
+    for s in repo.list_sessions(user_id, status=None):
+        msgs = repo.list_messages(user_id, s["id"], limit=0)
+        sessions_out.append({
+            "session": serialize_row(s),
+            "messages": serialize_rows(msgs),
+        })
+
+    files_out = []
+    for f in repo.list_files(user_id):
+        row = serialize_row(f) or {}
+        row.pop("storage_path", None)       # 不外泄服务器路径
+        files_out.append(row)
+
+    feedback_out = serialize_rows(repo.list_feedback_for_user(user_id))
+    return {
+        "format": "mingjian.user_export.v1",
+        "exported_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "user": public_user(user),
+        "sessions": sessions_out,
+        "files": files_out,
+        "feedback": feedback_out,
+        "memories": serialize_rows(
+            repo.list_memories(user_id, scope="user", limit=1000)),
+        "usage": repo.usage_summary(user_id),
+        "counts": {
+            "sessions": len(sessions_out),
+            "messages": sum(len(x["messages"]) for x in sessions_out),
+            "files": len(files_out),
+            "feedback": len(feedback_out),
+        },
+        "note": "仅含当前用户个人工作区数据；不含 API Key（系统只存哈希）、"
+                "不含服务器存储路径、不含组织/应用共享配置",
+    }
+
+
+def purge_user_data(user_id: str, confirm: str) -> Dict[str, Any]:
+    """一键清空个人工作区数据（需 confirm == "DELETE" 防误触）。
+
+    删除：会话/消息/反馈/上传文件（记录+磁盘目录）/异步任务/个人长期记忆与
+    记忆提取进度；保留账号与 Key、用量账本、审计日志、组织与应用配置。
+    """
+    if (confirm or "").strip() != "DELETE":
+        raise BadRequestError('清空操作不可恢复：请在请求体传 {"confirm": "DELETE"} 确认')
+    if repo.get_user_by_id(user_id) is None:
+        raise NotFoundError("用户不存在")
+
+    counts = repo.purge_user_data(user_id)
+    disk_removed = _rmtree_within(
+        settings.storage_root, Path(settings.storage_root) / user_id)
+    user_audit(user_id, "data_purge", target=user_id,
+               detail=json.dumps({**counts, "disk_removed": disk_removed},
+                                 ensure_ascii=False))
+    return {
+        "status": "purged",
+        "deleted": counts,
+        "disk_removed": disk_removed,
+        "retained": ["account", "api_key", "usage", "audit", "orgs", "apps"],
+        "note": "已清空个人工作区数据；账号/Key、用量账本、审计日志、组织与应用配置保留",
+    }

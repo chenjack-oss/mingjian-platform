@@ -24,6 +24,7 @@
 | 配额与限流 | 令牌桶速率限流（按 user，Redis 缺席时有界本地桶兜底）；两层每日配额硬限流（个人配额 + 组织共享池，UTC 日界，429 带 `Retry-After` 与分层 `X-Quota-*` / `X-Org-Quota-*` 头）；拒绝按 `scope × dimension` 记 Prometheus `mj_quota_exceeded_total` |
 | 传输与浏览器侧 | CORS 可配置（`MJ_ENV=production` 且未配 `MJ_CORS_ORIGINS` 时 fail-closed；跨源方法与请求头白名单收敛）；安全响应头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、CSP（`script-src 'self'`（无 unsafe-inline）/ `style-src 'self' 'unsafe-inline'`（行内 style 属性边界）/ `frame-ancestors 'none'` / `object-src 'none'` / `base-uri 'self'` / `connect-src 'self'`）、`Referrer-Policy: no-referrer`、`Permissions-Policy` 关闭传感器/支付、`Cross-Origin-Opener-Policy: same-origin`；前端拆为 HTML 壳 + 白名单静态资源 `/app.css` `/app.js`（不拼用户路径，无路径穿越）；`/v1/*` 响应 `Cache-Control: no-store`；HTTPS 请求（含反代 `X-Forwarded-Proto: https`）下发 HSTS |
 | 输入与文件 | 上传大小上限（`MJ_MAX_UPLOAD_MB`）；文件名净化 + 产物下载路径穿越校验 + 会话归属校验；下载/产物不返回服务器绝对路径；Markdown 渲染前端转义（防 XSS） |
+| 数据治理与隐私 | 会话删除级联清理消息/反馈/上传文件/异步任务/派生长期记忆/记忆提取进度 + 磁盘会话目录 + 引用注册表，写 `session_delete` 审计；文件删除限存储根内并写 `file_delete` 审计；用户自助导出 `GET /v1/me/export`（不含 Key 哈希与服务器路径、只含本人数据）与一键清空 `POST /v1/me/purge`（必须 `confirm=DELETE`，清个人工作区，保留账号/Key/用量账本/审计日志），写 `data_purge` 审计；两接口仅用户 Key 可用，应用凭证 403 |
 | 内容安全与 PII（D8-9） | 输入/输出双向闸门：PII（手机号/身份证/银行卡/邮箱/座机）规则检测 + 校验位（GB 11643 / Luhn / 日期合法性），默认 `mask` 占位符脱敏（原文不进模型、不进 messages、不进 trace/标题；输出侧同步/流式/缓存命中/续跑全通道脱敏）；`block` 时输入 400 不落库不删历史、输出替换固定文案且不写缓存；违规词表（`MJ_CONTENT_BLOCKLIST`）与可选外部审核网关（`MJ_MODERATION_URL`，**送审前先本地脱敏**，原始 PII 不出网；故障 fail-open/fail-closed 可配）；流式输出用 `StreamMasker` 跨 chunk 脱敏防拆分泄漏；拦截审计 `content_blocked` 只记 direction/reason/hits 计数，绝不写原文或命中词；指标 `mj_content_gate_total{direction,action,kind}`；管理只读视图 `/v1/content-gate/config`、`/v1/content-gate/audit` |
 | 审计与留痕 | `audit`（业务操作：建用户/改用户/轮换 Key/任务/组织/部门/配额等）+ `audit_logs`（权限决策 allow/deny 含原因）；管理员审计需显式 `all=1`，普通用户传 `all=1` 返回 403 不静默降级 |
 | 可观测 | Prometheus `/metrics`（HTTP、工具 allow/deny、四层权限拒绝、配额拒绝、预算使用率、内容闸门动作、记忆注入、LLM、预检索冗余）；Langfuse 全链路 trace（缺 Key 自动 no-op + 本地 JSONL 兜底）；`/health` 如实上报各组件 on/off/down |
@@ -54,4 +55,5 @@
 - **闸门尚未覆盖的入口**：上传文件解析后进入上下文的文本（`/v1/files`）、反馈备注、记忆库历史/写入、异步任务已有结果重放、`/v1/memories` 返回值目前不过内容闸门；跨会话历史/记忆/RAG 文档中既有的 PII 也不会被追溯清洗。
 - **外部审核网关故障降级**：默认 `MJ_MODERATION_FAIL_OPEN=1`（可用性优先，此时内容审核实际失效但会记 `mj_content_gate_total{action="error",kind="moderation"}` 并配 `ModerationErrorSpike` 告警）；合规严格场景应设为 `0`（fail-closed，故障时拒绝请求）。无独立熔断/半开，只有超时（默认 3s）。
 - **异步任务（Celery worker）不携带输入闸门摘要**：输入在派发时已脱敏并写入任务记录，worker 只做输出闸门，`meta.safety.input` 只在同步/流式响应的 `meta` 中出现。
+- **数据清除范围边界**：一键清空只删个人工作区（会话/消息/反馈/上传文件/任务/个人记忆/记忆提取进度）及用户存储目录；账号与 API Key、用量账本、审计日志、组织/应用配置、实体登记表保留；Redis 语义缓存靠 TTL 过期不逐条失效；运行中异步任务行随会话删除，worker 后续落库失败留日志。
 - **没有独立的安全扫描/依赖漏洞扫描流水线**（除密钥形态扫描外），依赖升级靠人工评审。

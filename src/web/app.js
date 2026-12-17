@@ -1468,6 +1468,44 @@ async function renderMe(){
 function tierRoleLabel(r){
   return ({employee:'员工',manager:'主管',hr:'人事',admin:'管理员'})[r] || (r||'-');
 }
+/* ---------- 自助数据治理：导出 / 一键清空 ---------- */
+async function meExport(){
+  const msg = $('meDataMsg');
+  if(msg) msg.textContent = '正在导出…';
+  try{
+    const r = await api('/v1/me/export');
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    const d = await r.json();
+    const stamp = new Date().toISOString().slice(0,10).replace(/-/g,'');
+    downloadText('明辨_我的数据_'+stamp+'.json', JSON.stringify(d, null, 2));
+    const c = d.counts || {};
+    if(msg) msg.textContent = '已导出：会话 '+(c.sessions||0)+' · 消息 '+(c.messages||0)
+      +' · 文件 '+(c.files||0)+' · 反馈 '+(c.feedback||0)+'（JSON 文件已下载）';
+  }catch(e){
+    if(msg) msg.textContent = '导出失败：'+(e && e.message ? e.message : String(e));
+  }
+}
+async function mePurge(){
+  const msg = $('meDataMsg');
+  const typed = window.prompt('此操作不可恢复：将清空你的会话/消息/上传文件/反馈/异步任务/个人记忆。\n请输入 DELETE 确认：');
+  if(typed !== 'DELETE'){
+    if(msg) msg.textContent = '未确认，已取消清空。';
+    return;
+  }
+  if(msg) msg.textContent = '正在清空…';
+  try{
+    const r = await api('/v1/me/purge', {method:'POST', body:JSON.stringify({confirm:'DELETE'})});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || ('HTTP '+r.status));
+    const x = d.deleted || {};
+    if(msg) msg.textContent = '已清空：会话 '+esc(String(x.sessions||0))+' · 消息 '+esc(String(x.messages||0))
+      +' · 文件 '+esc(String(x.files||0))+' · 任务 '+esc(String(x.tasks||0))+' · 记忆 '+esc(String(x.memories||0))
+      +'（账号与 Key、用量账本、审计日志保留）';
+    try{ await refreshList(); }catch(_e){}
+  }catch(e){
+    if(msg) msg.textContent = '清空失败：'+(e && e.message ? e.message : String(e));
+  }
+}
 async function renderKbStatus(){
   const box = $('kbStatus'); if(!box) return;
   box.innerHTML = '<div class="panel"><h3>知识库（RAG）</h3><p>正在探活…（首次约 1~2 秒）</p></div>';
@@ -1496,7 +1534,7 @@ async function renderKbStatus(){
 /* ---------- 审计日志（P-4） ---------- */
 const AUDIT_LABEL = {
   user_create:'创建用户', user_update:'修改用户', user_rotate_key:'轮换 Key', task_cancel:'取消任务', task_resume:'续跑任务',
-  memory_delete:'删除记忆',
+  memory_delete:'删除记忆', session_delete:'删除会话', file_delete:'删除文件', data_purge:'清空我的数据',
   org_create:'创建组织', org_delete:'删除组织',
   org_add_member:'添加组织成员', org_update_member:'修改成员角色',
   org_remove_member:'移除组织成员', org_quota_update:'修改组织配额',
@@ -2892,6 +2930,8 @@ if($('admClear')) $('admClear').onclick = ()=>{
   admCloseApp();
   $('admMsg').textContent = '';
 };
+if($('meExportBtn')) $('meExportBtn').onclick = meExport;
+if($('mePurgeBtn')) $('mePurgeBtn').onclick = mePurge;
 if($('admCreate')) $('admCreate').onclick = admCreateUser;
 if($('admSave')) $('admSave').onclick = admSaveUser;
 if($('admCancel')) $('admCancel').onclick = admCancelEdit;
