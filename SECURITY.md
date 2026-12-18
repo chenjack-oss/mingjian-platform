@@ -27,7 +27,7 @@
 | 数据治理与隐私 | 会话删除级联清理消息/反馈/上传文件/异步任务/派生长期记忆/记忆提取进度 + 磁盘会话目录 + 引用注册表，写 `session_delete` 审计；文件删除限存储根内并写 `file_delete` 审计；用户自助导出 `GET /v1/me/export`（不含 Key 哈希与服务器路径、只含本人数据）与一键清空 `POST /v1/me/purge`（必须 `confirm=DELETE`，清个人工作区，保留账号/Key/用量账本/审计日志），写 `data_purge` 审计；两接口仅用户 Key 可用，应用凭证 403 |
 | 内容安全与 PII（D8-9） | 输入/输出双向闸门：PII（手机号/身份证/银行卡/邮箱/座机）规则检测 + 校验位（GB 11643 / Luhn / 日期合法性），默认 `mask` 占位符脱敏（原文不进模型、不进 messages、不进 trace/标题；输出侧同步/流式/缓存命中/续跑全通道脱敏）；`block` 时输入 400 不落库不删历史、输出替换固定文案且不写缓存；违规词表（`MJ_CONTENT_BLOCKLIST`）与可选外部审核网关（`MJ_MODERATION_URL`，**送审前先本地脱敏**，原始 PII 不出网；故障 fail-open/fail-closed 可配）；流式输出用 `StreamMasker` 跨 chunk 脱敏防拆分泄漏；拦截审计 `content_blocked` 只记 direction/reason/hits 计数，绝不写原文或命中词；指标 `mj_content_gate_total{direction,action,kind}`；管理只读视图 `/v1/content-gate/config`、`/v1/content-gate/audit` |
 | 审计与留痕 | `audit`（业务操作：建用户/改用户/轮换 Key/任务/组织/部门/配额等）+ `audit_logs`（权限决策 allow/deny 含原因）；管理员审计需显式 `all=1`，普通用户传 `all=1` 返回 403 不静默降级 |
-| 可观测 | Prometheus `/metrics`（HTTP、工具 allow/deny、四层权限拒绝、配额拒绝、预算使用率、内容闸门动作、记忆注入、LLM、预检索冗余）；Langfuse 全链路 trace（缺 Key 自动 no-op + 本地 JSONL 兜底）；`/health` 如实上报各组件 on/off/down |
+| 可观测 | Prometheus `/metrics`（HTTP、工具 allow/deny、四层权限拒绝、配额拒绝、预算使用率、内容闸门动作、记忆注入、LLM、预检索冗余）；Langfuse 全链路 trace（缺 Key 自动 no-op + 本地 JSONL 兜底）；`/health` 如实上报各组件 on/off/down。**`/metrics` 生产访问控制（2026-12-18）**：`MJ_ENV=production/prod` 时仅放行「容器内直连抓取（私网/回环来源且无 `X-Forwarded-For`/`X-Real-IP`/`X-Forwarded-Proto` 转发头）」或「正确管理员令牌（`X-Admin-Token` / `Authorization: Bearer`，常量时间比较）」，经 nginx 的 `/mj/metrics` 匿名访问 403，非生产保持开放 | |
 | CI 保障 | `pytest tests/` + `python -m tests.run_scripts`（13 个脚本式自检，含权限/熔断/密钥过期/平台加固/Agentic RAG 桥）+ `scripts/security_eval.py --offline`（危险能力门控 + 权限白名单回归）+ 密钥形态扫描（`sk-...` / `AKIA...` 不得进仓 ） |
 
 ## 4. 生产部署检查清单

@@ -15,7 +15,7 @@
     "judge_version": "none",
     "harness": "mingjian_http",
     "extra": {
-      "base_url": "http://118.195.152.183/mj"
+      "base_url": "http://<mingjian-host>/mj"
     }
   },
   "snapshot_fp": "482c5b389cba94ba",

@@ -17,7 +17,8 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
+from fastapi import (Depends, FastAPI, File, Form, HTTPException, Request,
+                     UploadFile, status)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (FileResponse, JSONResponse, Response,
                                StreamingResponse)
@@ -26,7 +27,8 @@ from pydantic import BaseModel, Field
 from src import __version__
 from src.api.ratelimit import rate_limit
 from src.api.quota import check_quota
-from src.api.security import build_security_headers, is_https_request
+from src.api.security import (build_security_headers, is_https_request,
+                              metrics_access_allowed)
 from src.api.tenant import tenant_scope
 from src.cache import health as cache_health
 from src.cache import rate_remaining
@@ -84,7 +86,19 @@ async def _service_error_handler(request, exc: ServiceError):
 # Prometheus 监控（P5）：/metrics 供抓取 + HTTP 指标中间件
 # ---------------------------------------------------------------------------
 @app.get("/metrics", include_in_schema=False)
-def metrics_endpoint():
+def metrics_endpoint(request: Request):
+    """Prometheus 指标端点。
+
+    生产环境拒绝公网匿名访问：线上 `/mj/metrics` 经 nginx 反代可被任意人读到内部路由/流量/模型/
+    配额预算指标（2026-12-18 实测匿名 200）。只允许容器内直连抓取（Prometheus → api:8000，
+    无私网外的转发头）或带正确管理员令牌的运维访问；判定逻辑见 `security.metrics_access_allowed`。
+    """
+    prod = (os.getenv("MJ_ENV") or "").strip().lower() in ("prod", "production")
+    client_host = request.client.host if request.client else ""
+    if not metrics_access_allowed(client_host, dict(request.headers),
+                                  prod=prod, admin_token=settings.admin_token):
+        raise HTTPException(status.HTTP_403_FORBIDDEN,
+                            "指标端点仅限内网抓取或管理员令牌访问")
     from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 

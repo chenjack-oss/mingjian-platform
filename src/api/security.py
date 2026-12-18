@@ -36,7 +36,9 @@
 """
 from __future__ import annotations
 
-from typing import Dict
+import hmac
+import ipaddress
+from typing import Dict, Optional
 
 # CSP：前端资源全部同源（无外链 CDN/字体），所以默认只允许 'self'；
 # data: 只给 img/font（favicon 是 data:image/svg+xml 内联）。
@@ -91,3 +93,54 @@ def build_security_headers(path: str = "", *, https: bool = False) -> Dict[str, 
     if https:
         headers["Strict-Transport-Security"] = HSTS_VALUE
     return headers
+
+
+def _is_internal_host(host: str) -> bool:
+    """是否私网/回环地址（容器内直连抓取或本机访问）。"""
+    h = (host or "").strip()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private
+
+
+def _admin_token_matches(provided: str, expected: str) -> bool:
+    """常量时间比较管理员令牌（非 ASCII / 空值一律不匹配，不抛异常）。"""
+    if not provided or not expected:
+        return False
+    try:
+        return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def metrics_access_allowed(client_host: str = "", headers: Optional[Dict[str, str]] = None,
+                           *, prod: bool = False, admin_token: str = "") -> bool:
+    """/metrics 访问决策（纯函数，可离线单测）。
+
+    为什么需要它：`/metrics` 挂在应用根路径，被 nginx 的 `/mj/` 原样代理到公网 ——
+    2026-12-18 实测线上 `GET /mj/metrics` 匿名 200、27KB，暴露内部路由清单/流量计数/
+    模型调用/配额预算标签与主机 Python 统计。指标是运维数据，不该对公网匿名开放。
+
+    生产环境（`MJ_ENV=production/prod`）只放行两条路：
+      1. 容器内直连抓取（Prometheus → api:8000）：来源是私网/回环地址，且请求未经反代
+         （nginx 转发会带 `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Proto`）；
+      2. 带正确管理员令牌的运维访问（`X-Admin-Token` 或 `Authorization: Bearer`）。
+    非生产环境保持开放（本地开发/测试便利）。
+    """
+    if not prod:
+        return True
+    hdrs = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    tok = (hdrs.get("x-admin-token") or "").strip()
+    if not tok:
+        authz = (hdrs.get("authorization") or "").strip()
+        if authz.lower().startswith("bearer "):
+            tok = authz[7:].strip()
+    if tok and _admin_token_matches(tok, admin_token or ""):
+        return True
+    if any(hdrs.get(h) for h in ("x-forwarded-for", "x-real-ip", "x-forwarded-proto")):
+        return False
+    return _is_internal_host(client_host)
