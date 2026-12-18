@@ -128,7 +128,7 @@ D7 交付时只做了离线校验（`promtool` / `amtool` / 单测），overlay 
 同时修正两处「写着和生产不一致」的配置：`external_labels.env` 原来写死 `local`，改为 `${OBS_ENV}`
 （overlay 用 `.env` 的 `MJ_ENV` 注入 + `--enable-feature=expand-external-labels`），线上实测
 `/api/v1/status/config` 里就是 `env: production`；宿主机 `.env` 的 `MJ_CORS_ORIGINS` 还指着上一台机器的
-旧 IP（`118.195.165.57`），改为当前来源 `http://118.195.152.183,http://118.195.152.183:8080`。
+旧 IP（`<old-server-ip>`），改为当前来源 `http://<server-ip>,http://<server-ip>:8080`。
 
 ### 线上验收清单（31 项全过）
 
@@ -144,7 +144,7 @@ D7 交付时只做了离线校验（`promtool` / `amtool` / 单测），overlay 
 | Grafana 口令 | `/api/users`：`admin/admin` → 401；`.env` 新口令 → 200（`/api/health` 免鉴权，不能用来验口令） |
 | Grafana 装配 | `/api/datasources`：`mj-prom` → `http://prometheus:9090`；`/api/search`：「明辨 AI 中台 · 总览」 |
 | 指标链路 | 打 `/mj/health` 几次后 `mj_http_requests_total` 在 Prometheus 查到 2 条序列 |
-| CORS | 预检 `Origin: http://118.195.152.183` → 200 + 回显 ACAO；陌生来源 → 400 且无 ACAO；api 日志无 CORS WARN |
+| CORS | 预检 `Origin: http://<server-ip>` → 200 + 回显 ACAO；陌生来源 → 400 且无 ACAO；api 日志无 CORS WARN |
 
 > 线上监控仍只绑回环，访问走 SSH 隧道；仍**没有外部通知通道**（默认 receiver 空，告警可见不可推送）。
 

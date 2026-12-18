@@ -2,7 +2,7 @@ name: CD Deploy (manual)
 
 # 手动触发：workflow_dispatch → 备份 → 同步代码 → 重建镜像 → 重启 → 健康检查。
 # 需要的仓库 Secrets（Settings → Secrets and variables → Actions）：
-#   DEPLOY_HOST  服务器 IP/域名（例：118.195.152.183）
+#   DEPLOY_HOST  服务器 IP/域名（例：<server-ip>）
 #   DEPLOY_USER  SSH 用户（ubuntu）
 #   DEPLOY_SSH_KEY  SSH 私钥（对应服务器 authorized_keys）
 #   DEPLOY_DIR   服务器项目目录（可选，默认 /home/ubuntu/mingjian-platform）

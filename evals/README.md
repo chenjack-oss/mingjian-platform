@@ -55,3 +55,4 @@ python scripts/06_rescore.py <dir>/run_*.json
   judge 报告（`.data/baseline_locked/eval_l1|l2|l3_*.json`，如 89.78%）**不是同一口径，禁止混用/比较**；
 - evalops judge 语义质量指标尚未校准（κ 待人工标注），不进 CI 门禁；
 - 指标缺失（如明辨不暴露召回列表 → `l0_retrieval.* = null`）按 `on_missing` 处理，不伪造 0。
+- 仓库内评测快照的环境字段已脱敏：`extra.base_url` 用 `<mingjian-host>` 占位（真实地址只存在于服务器/本地运行环境）；`run_id` / `snapshot_fp` 保留原运行值，指标数据未改动。

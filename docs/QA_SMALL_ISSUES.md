@@ -4,6 +4,14 @@
 
 ## 已修复
 
+### 2026-12-18 · 第四十四轮：脱敏同步 + `/metrics` 生产访问控制 + 服务器与仓库对齐（安全/运维，已修）
+- **问题核实（两处）**：① GitHub 公开仓库残留两台服务器真实公网 IP（当前机与旧机），分布在 `.github/workflows/deploy.yml`、`deploy/observability/README.md`、`docs/DELIVERY_LOG.md`、`docs/QA_SMALL_ISSUES.md`、`evals/evalops_report_mingjian.json`（`snapshot.extra.base_url`）；② `/metrics` 挂在应用根路径被 nginx `/mj/` 原样代理到公网——实测 `GET /mj/metrics` 匿名 200（约 12KB，暴露内部路由/流量/模型/配额预算指标与主机 Python 统计）。
+- **脱敏处理**：真实 IP 全仓替换为占位符（`<server-ip>` / `<old-server-ip>` / `<mingjian-host>`）；`evals/README.md` 注明环境字段已脱敏、`run_id`/`snapshot_fp` 保留原运行值、指标未动；脱敏只动文档/示例/报告环境字段，不动部署必需配置（`docker-compose.yml` 等）。
+- **`/metrics` 访问控制**（`src/api/security.py` + `src/api/server.py`）：新增纯函数 `metrics_access_allowed(client_host, headers, *, prod, admin_token)`；生产（`MJ_ENV=production/prod`）只放行两类访问——容器内直连抓取（私网/回环 IP 且无 `X-Forwarded-For`/`X-Real-IP`/`X-Forwarded-Proto` 转发头 → Prometheus 抓取不受影响）或带正确管理员令牌（`X-Admin-Token` / `Authorization: Bearer`，`hmac.compare_digest` 常量时间比较，空令牌 fail-closed）；经 nginx 的匿名请求返回 403 且响应不含指标；非生产保持开放。
+- **其余扫描（无残留）**：仓库跟踪文件无 API Key / 管理员令牌 / 个人邮箱 / 手机号 / 真实姓名 / `.env`；`.env` 只在服务器与本地且已被 `.gitignore` 排除，服务器真实配置（CORS 来源、Grafana 口令等）不入库。
+- **测试**：新增 `tests/test_metrics_auth.py` 3 条（策略纯函数：非生产开放 / 生产私网直连放行 / 公网与反代拒绝 / 管理员令牌放行 / 非 ASCII 与空令牌 fail-closed；TestClient：生产匿名 403、正确令牌 200；ASGITransport 模拟 `172.18.0.5` 直连抓取 200、公网 403）；全量 **426 项**（收集 426 条；本地 venv 缺 `openpyxl` 时该条用例跳过）。
+- **同步**：PR 合并后按最新 `git archive HEAD` 部署到服务器（含 `/metrics` 访问控制代码），复验：`/mj/metrics` 匿名 403、带管理员令牌 200、容器内直连（Prometheus target）仍 up、`/health` 200。
+
 ### 2026-12-17 · 第四十三轮：再审查查漏补缺——产物输出闸门补口 + 上传白名单与分块限流 + 下载强制附件（D8-9/安全，已修）
 - **问题核实（三处）**：
   1. **生成产物未过闸门**：`write_document` 把模型/RAG 正文直接落盘、`GET /v1/sessions/{id}/artifacts/{name}` 原样返回，不在 D8-9 已覆盖入口清单里（只覆盖了对话/任务/文件文本/记忆/反馈/任务重放）——PII 与违规词可经产物文件绕过闸门；
@@ -31,12 +39,12 @@
 - **诚实边界**：`/v1/me/export` 本人数据导出仍按原件语义返回；跨会话历史消息与 RAG 文档既有 PII 不追溯清洗；重放读取在配置了外部审核时每次会重跑一次审核（延迟叠加同聊天输出）。
 
 ### 2026-12-17 · 第四十一轮：观测栈线上真启动 + 3 个静默缺陷修复 + 环境标签/CORS 对齐（D7 收口，已修）
-- **问题核实**：D7 的告警规则/Alertmanager/面板交付时只做过离线校验（promtool/amtool/单测），overlay **从未真起过**；生产 `.env` 的 `MJ_CORS_ORIGINS` 还指着上一台机器的旧 IP `118.195.165.57`；`prometheus.yml` 的 `external_labels.env` 写死 `local`（与「多环境混看能区分」的注释自相矛盾）。
+- **问题核实**：D7 的告警规则/Alertmanager/面板交付时只做过离线校验（promtool/amtool/单测），overlay **从未真起过**；生产 `.env` 的 `MJ_CORS_ORIGINS` 还指着上一台机器的旧 IP `<old-server-ip>`；`prometheus.yml` 的 `external_labels.env` 写死 `local`（与「多环境混看能区分」的注释自相矛盾）。
 - **首次真启动暴露的 3 个静默缺陷**（离线校验全抓不到）：
   1. **Grafana 口令变量写错**：compose 传 `GRAFANA_ADMIN_PASSWORD`，Grafana 镜像只认 `GF_SECURITY_ADMIN_USER/PASSWORD` —— 写错不报错、也不生效，容器里仍是 `admin/admin`。→ 改映射 `GF_SECURITY_ADMIN_*`（`.env` 键名不变）；验收必须打需鉴权的 `/api/users`（`/api/health` 免鉴权，拿它验口令会假通过：实测 admin/admin 也 200）。
   2. **Alertmanager 启动 flag 无效**：`--web.enable-lifecycle` 是 Prometheus 的 flag，Alertmanager v0.27.0 直接 `error: unknown long flag '--web.enable-lifecycle'` 退出 → 容器 restart 循环、`mj-alertmanager` 起不来、Prometheus 无 AM 可连。→ 删除该 flag；热重载走 Alertmanager 自带 `POST /-/reload`（实测 200）。
   3. **Grafana 端口冲突**：同机 Langfuse web 已占 `127.0.0.1:3000`，overlay 的 `127.0.0.1:3000:3000` 无法 bind，整个监控栈起不来。→ 宿主机映射改 `127.0.0.1:3300:3000`，SSH 隧道示例同步改 3300。
-- **配置对齐**：`external_labels.env: ${OBS_ENV}` + overlay 注入 `OBS_ENV: ${MJ_ENV:-local}` + prometheus 启动带 `--enable-feature=expand-external-labels`（线上实测 `/api/v1/status/config` 为 `env: production`，本机默认 `local`）；生产 `.env` 备份为 `.env.bak_r41`，`MJ_CORS_ORIGINS` 改为 `http://118.195.152.183,http://118.195.152.183:8080`，`GRAFANA_ADMIN_PASSWORD` 生成随机口令（保存于宿主机 `.env`，不进仓库）。
+- **配置对齐**：`external_labels.env: ${OBS_ENV}` + overlay 注入 `OBS_ENV: ${MJ_ENV:-local}` + prometheus 启动带 `--enable-feature=expand-external-labels`（线上实测 `/api/v1/status/config` 为 `env: production`，本机默认 `local`）；生产 `.env` 备份为 `.env.bak_r41`，`MJ_CORS_ORIGINS` 改为 `http://<server-ip>,http://<server-ip>:8080`，`GRAFANA_ADMIN_PASSWORD` 生成随机口令（保存于宿主机 `.env`，不进仓库）。
 - **线上验收**（stdlib 脚本 31 项 ALL_OK）：3 容器 Up；`ss` 9090/9093/3300 只监听 127.0.0.1；targets `mingjian-api`/`prometheus` 2/2 up；`/api/v1/rules` 5 组 8 条全 `health=ok`；`/api/v1/alertmanagers` active `alertmanager:9093`；合成告警 POST→可读→发过去 `endsAt` 后清零；Grafana `admin/admin` 401、新口令 200、数据源 `mj-prom`、面板「明辨 AI 中台 · 总览」自动装配；打 `/mj/health` 后 `mj_http_requests_total` 查到 2 条序列；CORS 预检放行当前来源、陌生来源 400 且无 ACAO、api 日志无 CORS WARN。
 - **测试**：`tests/test_alerts.py` 的规则契约测试扩充回归断言（Grafana 必须 `GF_SECURITY_ADMIN_*`、Grafana 端口 `127.0.0.1:3300:3000`、compose 带 expand-external-labels 与 `OBS_ENV`、`prometheus.yml` 用 `env: ${OBS_ENV}`、Alertmanager command 禁止 `--web.enable-lifecycle`）；用例数不变，全量 **421 项**（420 passed + 1 skipped）。
 - **诚实边界**：线上仍无外部通知通道（默认 receiver 空，告警可见不可推送）；监控三端口只绑回环，看面板需 SSH 隧道；Grafana 口令只存在宿主机 `.env` 与容器环境变量，未进仓库。
@@ -444,7 +452,7 @@
 - [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。
 - [x] P1 **部门/组织树管理**：已修（第十二轮，部门 CRUD/移动子树/成员归部门/审计 + 组织页部门树）。
 - [x] P1 **运营看板（数据总览升级）**：已修（第十三轮，`/v1/stats/overview` + 运营看板页：KPI/趋势/降级分布/档位/工具）。
-- [x] P1 **CORS 与安全头**：已修（安全响应头在安全加固轮上线；第四十一轮把生产 `MJ_CORS_ORIGINS` 从旧机 IP `118.195.165.57` 改为当前来源 `http://118.195.152.183,http://118.195.152.183:8080`，预检放行/陌生来源拒绝均实测，api 日志无 CORS WARN）。上传白名单复核仍见待办项。
+- [x] P1 **CORS 与安全头**：已修（安全响应头在安全加固轮上线；第四十一轮把生产 `MJ_CORS_ORIGINS` 从旧机 IP `<old-server-ip>` 改为当前来源 `http://<server-ip>,http://<server-ip>:8080`，预检放行/陌生来源拒绝均实测，api 日志无 CORS WARN）。上传白名单复核仍见待办项。
 - [x] P2 **`/docs`、`/openapi.json` 公网暴露**：已修（第四十二轮，生产 `MJ_ENV=production` 时 `docs_url/redoc_url/openapi_url` 全 `None`、本地/测试保留；`tests/test_platform_hardening.py` 补断言，线上 `/mj/docs` 复验 404）。
 - [x] P2 **上传白名单 / 产物输出闸门 / 原下载附件化**：已修（第四十三轮：上传类型白名单 400 不落盘 + 1MB 分块读超限即 413；`write_document` 写入前 `gate_sync` block 不落盘/mask 脱敏，历史产物下载 `gate_output` 重判 block 451；上传原件下载固定 `application/octet-stream` + attachment）。
 - [ ] P2 **知识库文档级权限 / 多租户隔离**：KB 检索路径尚未携带用户身份做 chunk 级过滤；组织目前是成员集合，不完全等于租户数据隔离。→ **2026-12-17 决策：明辨侧不做，改为架构边界**（单租户共享语料无 `owner/dept/secret_level` ACL 字段，须在 Agentic RAG 侧建文档级 ACL 模型 + 重索引 + 透传身份，跨仓另立项）。
