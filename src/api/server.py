@@ -46,7 +46,7 @@ from src.services import (apps_service, audit_service, data_service,
                           users_service)
 from src.services.audit import admin_audit as _admin_audit
 from src.services.common import public_user as _public_user
-from src.services.errors import ServiceError
+from src.services.errors import ServiceError, PayloadTooLargeError
 
 from src.observe.logging_setup import configure_logging, get_logger
 from src.observe import metrics as _metrics
@@ -1291,7 +1291,20 @@ async def resume_task(task_id: str, body: ResumeTaskIn,
 async def upload_file(session_id: str, file: UploadFile = File(...),
                       user: Dict = Depends(rate_limit),
                       _tenant: Dict = Depends(tenant_scope)):
-    data = await file.read()
+    # 分块读并在超限时立刻中止：此前 `await file.read()` 会先把整个请求体读进内存再判大小，
+    # 恶意超大上传可以绕过「50MB 上限」的意图先打爆进程内存。按 chunk 累加，超限即 413。
+    max_bytes = settings.max_upload_mb * 1024 * 1024
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        buf = await file.read(1024 * 1024)
+        if not buf:
+            break
+        total += len(buf)
+        if total > max_bytes:
+            raise PayloadTooLargeError(f"文件超过 {settings.max_upload_mb}MB 上限")
+        chunks.append(buf)
+    data = b"".join(chunks)
     return files_service.upload_file(user["id"], session_id, file.filename, data)
 
 
@@ -1304,9 +1317,14 @@ async def list_files(session_id: Optional[str] = None,
 
 @app.get("/v1/files/{file_id}/download")
 async def download_file(file_id: str, user: Dict = Depends(auth.current_user)):
-    """下载上传文件（不存在/越权统一 404；磁盘丢失 410 由 files_service 抛出）。"""
+    """下载上传文件（不存在/越权统一 404；磁盘丢失 410 由 files_service 抛出）。
+
+    固定 `application/octet-stream` + attachment：上传原件可能是 .html/.svg 等会被浏览器
+    当页面渲染的类型，不能让它在同源路径下内联打开（配合 nosniff 做纵深防御）。
+    """
     rec = files_service.get_file_for_download(user["id"], file_id)
-    return FileResponse(Path(rec["storage_path"]), filename=rec["filename"])
+    return FileResponse(Path(rec["storage_path"]), filename=rec["filename"],
+                        media_type="application/octet-stream")
 
 
 @app.get("/v1/sessions/{session_id}/artifacts/{filename}")
@@ -1331,7 +1349,24 @@ async def download_artifact(session_id: str, filename: str,
     p = (directory / name).resolve()
     if p.parent != directory or not p.is_file():
         raise HTTPException(status.HTTP_404_NOT_FOUND, "产物不存在")
-    return FileResponse(p, filename=name, media_type="text/markdown; charset=utf-8")
+    # D8-9 补口：产物下载是「历史输出重放」——按当前策略重过输出闸门（与任务结果重放同口径）：
+    # 策略收紧后（PII=mask→block、新增词表）旧产物不能原样吐出去；
+    # 命中 mask 返回脱敏文本、block 返回 451 固定提示；磁盘原件不改写（保留原件可追溯）。
+    try:
+        raw = p.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "产物不存在")
+    from src.governance import content as content_gate
+    gate = await content_gate.gate_output(raw, user_id=user["id"], session_id=session_id)
+    if gate.action == "block":
+        raise HTTPException(status.HTTP_451_UNAVAILABLE_FOR_LEGAL_REASONS,
+                            "该产物未通过内容安全审核，无法下载")
+    body = gate.text if gate.action == "mask" else raw
+    from urllib.parse import quote as _urlquote
+    disposition = "attachment; filename*=utf-8''" + _urlquote(name)
+    return Response(content=body.encode("utf-8"),
+                    media_type="text/markdown; charset=utf-8",
+                    headers={"Content-Disposition": disposition})
 
 
 @app.delete("/v1/files/{file_id}")

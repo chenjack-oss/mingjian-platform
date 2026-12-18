@@ -39,6 +39,11 @@ _TEXT_EXTS = {
     ".py", ".js", ".ts", ".java", ".sql", ".sh",
 }
 
+# 上传入口白名单：与 extract_text 支持的文本/办公文档类型对齐（.xls 旧格式本身不支持解析，
+# 但允许上传后在 read_uploaded_file 得到「请另存为 .xlsx」的明确提示，故单列）。
+# 上传 API 在入口用它做 400 校验，避免任意二进制/可执行文件进存储、下载时按后缀猜 Content-Type。
+SUPPORTED_UPLOAD_EXTS = frozenset(_TEXT_EXTS | {".pdf", ".docx", ".xlsx", ".xlsm", ".xls"})
+
 _SAFE_NAME = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff._-]+")
 # 上传文件落盘名 = f_<16位hex>_<原文件名>（见 api/server.py upload_file）。
 # 产物扫描/下载接口必须用它把「用户上传的 .md」排除掉，否则会被当成系统生成的文档。
@@ -280,6 +285,27 @@ def write_document(filename: str, title: str, content: str) -> Dict[str, Any]:
         full = body + audit
     else:
         full = f"# {title}\n\n{body}" + audit
+
+    # D8-9 补口：生成产物（write_document 落盘的 Markdown）过输出闸门 ——
+    # 此前只闸了聊天回答 / 任务结果，产物正文（来自 RAG 文档、记忆、模型生成）原样落盘可下载。
+    # 写入是同步边界（工具函数），走 gate_sync：本地确定性规则（PII / 词表）+ 留痕；
+    # block 不落盘（返回明确错误给模型），mask 脱敏后再写。历史产物下载时再按当前策略重判。
+    from src.governance import content as content_gate
+    gate = content_gate.gate_sync(full, "output",
+                                  user_id=context.get_user_id() or "",
+                                  session_id=context.get_session_id() or "")
+    if gate.action == "block":
+        return {
+            "ok": False,
+            "blocked": True,
+            "filename": name,
+            "error": "内容未通过内容安全审核（命中禁止内容），未写入文件",
+            "safety": gate.to_meta(),
+        }
+    safety = gate.to_meta()
+    if gate.action == "mask":
+        full = gate.text
+
     d = _session_dir()
     # 同名产物不覆盖：同一会话里第二次写 report.md 时改为 report_v2.md，
     # 旧版本保留可下载（否则「重新生成/再写一版」会把上一版悄悄吃掉）。
@@ -301,7 +327,7 @@ def write_document(filename: str, title: str, content: str) -> Dict[str, Any]:
         pass
 
     # 不返回服务器绝对路径：工具结果会进模型上下文与 trace，属于内部路径泄露。
-    return {
+    out = {
         "ok": True,
         "filename": final_name,
         "requested_filename": name,
@@ -313,3 +339,6 @@ def write_document(filename: str, title: str, content: str) -> Dict[str, Any]:
         "coverage": result["coverage"],
         "unverified": result["unverified"],
     }
+    if safety:
+        out["safety"] = safety
+    return out

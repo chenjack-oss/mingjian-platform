@@ -806,3 +806,74 @@ def test_task_result_replay_goes_through_output_gate(monkeypatch):
     row4 = asyncio.run(tasks_service.get_task(uid, tid))
     assert row4["result"]["content"] == "订单 SO-900188 已发货"
     assert "safety" not in (row4["result"].get("meta") or {})
+
+
+def test_artifact_write_and_download_go_through_output_gate(monkeypatch):
+    """D8-9 产物（write_document）补口：写入过输出闸门、下载按当前策略重判。
+
+    - 写入 mask：落盘内容是脱敏后的（原文不进磁盘文件），返回带 safety；
+    - 写入 block（输出 PII=block）：不落盘，返回 ok=False/blocked=True；
+    - 历史产物（闸门上线前落盘的原文）下载时重判：mask → 返回脱敏文本；
+      block（词表收紧）→ 451 且响应不含原文；
+    - 磁盘原件不改写（保留可追溯性）。
+    """
+    import pathlib
+
+    from fastapi.testclient import TestClient
+    from src import context
+    from src.api.server import app
+    from src.capabilities.files import write_document
+    from src.config import settings
+    from src.db import repo
+    from src.identity.namespace import storage_dir
+
+    created = repo.create_user("产物闸门员工", "employee")
+    uid = created["user"]["id"]
+    api_key = created["api_key"]
+    sid = repo.create_session(uid, "t")["id"]
+    room = pathlib.Path(storage_dir(settings.storage_root, uid, sid))
+
+    # 1) 写入默认 mask：文件里只出现脱敏占位符，原文不落盘
+    with context.bind(user_id=uid, session_id=sid):
+        out = write_document.func("report.md", "客户回访", "客户电话 13812345678 请回电")
+    assert out["ok"] is True
+    assert out["safety"]["action"] == "mask"
+    assert out["safety"]["hits"].get("mobile") == 1
+    txt = (room / out["filename"]).read_text(encoding="utf-8")
+    assert "13812345678" not in txt and "[手机号已脱敏]" in txt
+
+    # 2) 策略收紧为输出 PII=block：写入被拦截、不落盘
+    monkeypatch.setattr(settings, "pii_output_action", "block")
+    with context.bind(user_id=uid, session_id=sid):
+        out2 = write_document.func("report2.md", "t", "电话 13812345678")
+    assert out2["ok"] is False and out2.get("blocked") is True
+    assert "13812345678" not in json.dumps(out2, ensure_ascii=False, default=str)
+    assert not (room / "report2.md").exists()
+    monkeypatch.setattr(settings, "pii_output_action", "mask")
+
+    # 3) 历史产物（闸门上线前写入的原文）：下载时按当前策略重判为脱敏；磁盘原件不动
+    legacy = room / "legacy.md"
+    legacy.write_text("# 旧产物\n\n身份证 11010519491231002X\n", encoding="utf-8")
+    with TestClient(app) as client:
+        h = {"X-API-Key": api_key}
+        r = client.get(f"/v1/sessions/{sid}/artifacts/legacy.md", headers=h)
+        assert r.status_code == 200, r.text
+        assert "11010519491231002X" not in r.text
+        assert "[身份证号已脱敏]" in r.text
+        assert "text/markdown" in r.headers.get("content-type", "")
+        assert "attachment" in r.headers.get("content-disposition", "")
+        assert "11010519491231002X" in legacy.read_text(encoding="utf-8")
+
+        # 4) 词表收紧 → 下载 451 固定提示，响应不含命中词
+        (room / "bad.md").write_text("# 含内部机密字样", encoding="utf-8")
+        monkeypatch.setattr(settings, "content_blocklist", "内部机密")
+        r2 = client.get(f"/v1/sessions/{sid}/artifacts/bad.md", headers=h)
+        assert r2.status_code == 451
+        assert "内部机密" not in r2.text
+        monkeypatch.setattr(settings, "content_blocklist", "")
+
+        # 5) 正常内容原样下载、不带 safety 副作用
+        (room / "plain.md").write_text("# 正常文档\n\n订单 SO-900188 已发货\n", encoding="utf-8")
+        r3 = client.get(f"/v1/sessions/{sid}/artifacts/plain.md", headers=h)
+        assert r3.status_code == 200
+        assert "订单 SO-900188 已发货" in r3.text

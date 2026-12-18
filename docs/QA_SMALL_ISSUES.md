@@ -4,6 +4,17 @@
 
 ## 已修复
 
+### 2026-12-17 · 第四十三轮：再审查查漏补缺——产物输出闸门补口 + 上传白名单与分块限流 + 下载强制附件（D8-9/安全，已修）
+- **问题核实（三处）**：
+  1. **生成产物未过闸门**：`write_document` 把模型/RAG 正文直接落盘、`GET /v1/sessions/{id}/artifacts/{name}` 原样返回，不在 D8-9 已覆盖入口清单里（只覆盖了对话/任务/文件文本/记忆/反馈/任务重放）——PII 与违规词可经产物文件绕过闸门；
+  2. **上传先整包读内存再判大小**：`await file.read()` 后才在服务层比 `max_upload_mb`，超大请求体在 413 之前就已占满进程内存；且**无类型白名单**（任意后缀可落盘，下载按后缀猜 Content-Type）；
+  3. **上传原件下载按扩展名推断媒体类型**：`.html`/`.svg` 可能被浏览器同源内联渲染。
+- **修复**：
+  - 产物：`src/capabilities/files.py` `write_document` 落盘前 `content_gate.gate_sync(full, "output")` —— block 不落盘并返回 `ok=False/blocked=True/safety`（不回显原文）；mask 脱敏后再写、结果带 `safety`；`src/api/server.py` `download_artifact` 改为读文本后 `gate_output`（含外部审核，与任务结果重放同口径）：mask 返回脱敏文本、block 返回 451「该产物未通过内容安全审核，无法下载」，响应改为显式 `Content-Disposition: attachment`；磁盘原件不改写。
+  - 上传：`src/capabilities/files.py` 导出 `SUPPORTED_UPLOAD_EXTS`（与 `extract_text` 支持类型对齐，含 .xls 以便提示另存 .xlsx）；`files_service.upload_file` 增加类型白名单校验（400，不落盘，大小 413 仍在前）；`server.upload_file` 改 1MB 分块读，累计超限立刻 413（内存上界 ≈ 上限 + 1 chunk）；`download_file` 固定 `application/octet-stream` + attachment。
+- **测试**：`tests/test_content_gate.py` +1（`test_artifact_write_and_download_go_through_output_gate`：写入 mask/block、历史产物下载重判脱敏、词表收紧 451 不含原文、磁盘原件不动、正常产物原样下载）；`tests/test_files_upload.py` +1（白名单 400 不落盘 + .txt 正常 + 下载 `application/octet-stream/attachment` + 2MB 超限 413 不产生记录）。
+- **诚实边界**：产物写入为同步边界 `gate_sync`，**不调外部审核网关**（下载重放调 `gate_output` 含外部审核）；历史上传原件下载保持原件语义不二次脱敏；上传白名单允许 `.html/.htm` 等文本格式（下载已强制附件 + nosniff，不再内联渲染）。
+
 ### 2026-12-17 · 第四十二轮：README 现状快照 + 剩余事项决策 + 生产关闭 API 文档端点（文档/安全收口）
 - **问题核实**：GitHub README 页首阶段描述停留在 2026-11-29（缺 D1~D10 与三笔债收口）、章节导览只写「四套阶段记录」、权限章节测试数仍是旧「270 pytest + 8 脚本」；线上实测 `/mj/docs` 匿名返回 200（nginx 只代理 `/mj/`，但 FastAPI 文档端点挂在应用根路径被原样代理，`/openapi.json` 同理）——公网可读全部路由/参数 schema/枚举。
 - **文档**：README 页首新增「现状快照（2026-12-17）」：能力面（服务层 / 前端 / 内容闸门 / 权限与暴露面）+ 质量与运行面（测试基线 421 项 + 13/13 脚本、线上、观测栈、评测门禁）+ **剩余事项决策表**；修正阶段描述、章节导览、权限章节测试数、evalops `prompt_version` 口径。
@@ -435,6 +446,7 @@
 - [x] P1 **运营看板（数据总览升级）**：已修（第十三轮，`/v1/stats/overview` + 运营看板页：KPI/趋势/降级分布/档位/工具）。
 - [x] P1 **CORS 与安全头**：已修（安全响应头在安全加固轮上线；第四十一轮把生产 `MJ_CORS_ORIGINS` 从旧机 IP `118.195.165.57` 改为当前来源 `http://118.195.152.183,http://118.195.152.183:8080`，预检放行/陌生来源拒绝均实测，api 日志无 CORS WARN）。上传白名单复核仍见待办项。
 - [x] P2 **`/docs`、`/openapi.json` 公网暴露**：已修（第四十二轮，生产 `MJ_ENV=production` 时 `docs_url/redoc_url/openapi_url` 全 `None`、本地/测试保留；`tests/test_platform_hardening.py` 补断言，线上 `/mj/docs` 复验 404）。
+- [x] P2 **上传白名单 / 产物输出闸门 / 原下载附件化**：已修（第四十三轮：上传类型白名单 400 不落盘 + 1MB 分块读超限即 413；`write_document` 写入前 `gate_sync` block 不落盘/mask 脱敏，历史产物下载 `gate_output` 重判 block 451；上传原件下载固定 `application/octet-stream` + attachment）。
 - [ ] P2 **知识库文档级权限 / 多租户隔离**：KB 检索路径尚未携带用户身份做 chunk 级过滤；组织目前是成员集合，不完全等于租户数据隔离。→ **2026-12-17 决策：明辨侧不做，改为架构边界**（单租户共享语料无 `owner/dept/secret_level` ACL 字段，须在 Agentic RAG 侧建文档级 ACL 模型 + 重索引 + 透传身份，跨仓另立项）。
 - [ ] P2 **审计日志轮转 / 依赖漏洞扫描流水线**：→ **2026-12-17 决策：暂不做**（单机自用部署、无外部租户；接入多租户或对外开放前按部署形态处理）。
 - [x] P2 **自助数据治理**：已修（第三十二轮，会话删除级联反馈/任务/派生记忆/磁盘目录/审计 + 文件删除审计 + `/v1/me/export` 导出 + `/v1/me/purge` 确认清空 + 个人空间面板；应用 Key 默认拒）。
