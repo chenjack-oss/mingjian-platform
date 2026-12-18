@@ -149,3 +149,52 @@ def test_pdf_extraction():
     txt = _call_with_ctx(u["id"], sid, F.read_uploaded_file.func, "manual.pdf")
     assert "Hello PDF 123" in txt
     assert "第 1 页" in txt
+
+
+def test_upload_rejects_unsupported_extension_and_caps_stream_size(monkeypatch):
+    """上传入口两道校验：类型白名单（400、不落盘）+ 分块读上限（超限 413、不留半截文件）。"""
+    from fastapi.testclient import TestClient
+    from src import config as _cfg
+    from src.api.server import app
+    from src.db import repo
+
+    for k, v in (("admin_token", "adm-test-token"), ("cache_enabled", False),
+                 ("rate_enabled", False), ("allow_anonymous", False),
+                 ("redis_url", ""), ("max_upload_mb", 50)):
+        monkeypatch.setattr(_cfg.settings, k, v)
+
+    u = repo.create_user("上传校验员工", "employee")
+    uid, api_key = u["user"]["id"], u["api_key"]
+    sid = repo.create_session(uid, "t")["id"]
+    h = {"X-API-Key": api_key}
+
+    with TestClient(app) as client:
+        # 白名单外的类型：400、不落盘
+        r = client.post(f"/v1/sessions/{sid}/files", headers=h,
+                        files={"file": ("evil.exe", b"MZ\x90\x00", "application/octet-stream")})
+        assert r.status_code == 400, r.text
+        assert "不支持的文件类型" in r.text
+        assert repo.list_files(uid, sid) == []
+
+        # 支持的类型正常落盘
+        r2 = client.post(f"/v1/sessions/{sid}/files", headers=h,
+                         files={"file": ("notes.txt", "你好".encode("utf-8"), "text/plain")})
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["file"]["filename"] == "notes.txt"
+
+        # 下载原件：固定二进制流 + attachment（不按后缀猜 text/html 内联渲染）
+        fid = r2.json()["file"]["id"]
+        rd = client.get(f"/v1/files/{fid}/download", headers=h)
+        assert rd.status_code == 200
+        assert rd.headers.get("content-type", "").startswith("application/octet-stream")
+        assert "attachment" in rd.headers.get("content-disposition", "")
+        assert rd.content == "你好".encode("utf-8")
+
+        # 上限收到 1MB 后上传 2MB：分块累加超限即 413，且不产生第二条文件记录
+        monkeypatch.setattr(_cfg.settings, "max_upload_mb", 1)
+        big = b"a" * (2 * 1024 * 1024)
+        r3 = client.post(f"/v1/sessions/{sid}/files", headers=h,
+                         files={"file": ("big.txt", big, "text/plain")})
+        assert r3.status_code == 413, r3.text
+        assert "上限" in r3.text
+        assert [f["filename"] for f in repo.list_files(uid, sid)] == ["notes.txt"]

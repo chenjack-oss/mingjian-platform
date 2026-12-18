@@ -8,7 +8,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white&style=flat-square)](#)
 [![LangGraph](https://img.shields.io/badge/LangGraph-1.x-1C3C3C?style=flat-square)](#)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white&style=flat-square)](#)
-[![Tests](https://img.shields.io/badge/tests-421%20passed-2ea44f?style=flat-square)](#质量与评测)
+[![Tests](https://img.shields.io/badge/tests-422%20passed-2ea44f?style=flat-square)](#质量与评测)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 [快速开始](#快速开始) · [架构](#架构) · [核心特性](#核心特性) · [可观测性与告警](#可观测性与告警) · [质量与评测](#质量与评测) · [已知边界与决策](#已知边界与决策) · [交付记录](docs/DELIVERY_LOG.md)
@@ -30,7 +30,7 @@
 | **四层记忆** | 语义 / 情节 / 反思 / 实体图；BGE-M3 稀疏 + 稠密检索；写入前过闸门 |
 | **租户与权限** | 组织 / 部门 / 成员 / 角色；ABAC（租户·部门·角色·密级）+ ReBAC（上级看下级）+ Tool Gateway 三级鉴权（工具 / 资源 / 参数）；三层配额（用户 / 组织 / 应用）；部门与应用月度预算 + 超预算动作（alert / downgrade / block） |
 | **Prompt 资产化** | 7 个 prompt 资产生命周期管理：草稿 → 灰度（按用户分桶）→ 生产 → 回滚，`meta.prompt_versions` 逐轮留痕 |
-| **内容安全** | 手机号 / 身份证 / 银行卡 / 邮箱 / 座机 + 词表双向闸门（mask / block），覆盖对话输入输出、上传文件文本、记忆读写、反馈备注、异步任务结果重放 |
+| **内容安全** | 手机号 / 身份证 / 银行卡 / 邮箱 / 座机 + 词表双向闸门（mask / block），覆盖对话输入输出、上传文件文本、记忆读写、反馈备注、异步任务结果重放、生成产物写入与下载 |
 | **可观测性** | Prometheus 指标 + Grafana 面板 + 8 条告警规则 + Alertmanager + 4 条 SLO + 逐条 Runbook |
 | **评测闭环** | evalops 中台 HTTP 适配器零侵入接入；22 题分层子集；确定性指标门禁进入 CI |
 | **数据治理** | 会话 / 文件删除级联清理（库 + 盘 + 记忆 + 审计）、个人数据导出 `/v1/me/export`、一键清空 `/v1/me/purge` |
@@ -138,7 +138,8 @@ curl -s -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
 - **ReBAC**：上级看下级（`is_manager_of`），下级集合缓存 TTL 300s，BFS 深度上限 6；Redis 挂掉回退实时遍历不降级
 - **Tool Gateway 三级**：工具白名单 → 资源级 `doc_id` 校验 → 参数级（只能查自己的数据）；拒绝不抛异常，返回 `denied` 让模型收敛；分层拒绝指标 `mj_authz_denied_total{level}`
 - **Web 安全**：CSP（`script-src 'self'; style-src 'self'`，无 `unsafe-inline`）、nosniff、X-Frame-Options、Referrer-Policy、Permissions-Policy、COOP；CORS 生产 fail-closed；密钥形态扫描进 CI
-- **内容闸门**：输入 / 输出双向，PII 与违规词命中按动作 mask / block，外部审核网关失败可配 fail-open / fail-closed，审计不含原文
+- **内容闸门**：输入 / 输出双向，PII 与违规词命中按动作 mask / block，外部审核网关失败可配 fail-open / fail-closed，审计不含原文；生成产物 `write_document` 写入前过同步闸门、历史产物下载按当前策略重判（block 返回 451）
+- **文件与产物**：上传类型白名单（只收解析支持的文本/办公文档）+ 分块读超限即 413；上传原件下载固定 `application/octet-stream` 附件；产物下载强制 attachment
 
 完整安全模型、加固清单与披露边界见 [SECURITY.md](SECURITY.md)。
 
@@ -245,7 +246,7 @@ docker run --rm -v "$PWD/deploy/observability/alertmanager.yml:/cfg.yml:ro" prom
 
 | 维度 | 现状 |
 |---|---|
-| 自动化测试 | **421 项**（420 passed + 1 skipped）+ **13** 个脚本式自检（`python -m tests.run_scripts`） |
+| 自动化测试 | **423 项**（422 passed + 1 skipped）+ **13** 个脚本式自检（`python -m tests.run_scripts`） |
 | CI | pytest + 脚本自检 + compileall + 密钥形态扫描；PR → CI 绿 → squash 合并 |
 | 评测门禁 | evalops 中台 HTTP 适配器接入；22 题分层子集；确定性指标（拒答三档 / 工具使用 / 澄清 / 检索），当前 🟢 pass（avg 4.81s） |
 | 故障注入 A/B | 主备降级：仅主供应商 100% 失败时成功率 0/30 → 加入备用链 30/30 |
@@ -285,7 +286,7 @@ src/
 ├── observe/        # 指标、日志、告警规则
 ├── db/             # 引擎、表结构、repo
 └── web/            # 控制台（HTML 壳 + app.css + app.js + 15 个 js 模块）
-tests/              # 87 个测试文件：pytest 421 项 + 13 个脚本式自检
+tests/              # 87 个测试文件：pytest 423 项 + 13 个脚本式自检
 scripts/            # bootstrap / smoke / 评测适配与门禁 / 运维探针
 deploy/             # 部署文档、nginx 配置、observability（prometheus / alerts / alertmanager / grafana）
 evals/              # evalops 报告、基线与门禁策略
