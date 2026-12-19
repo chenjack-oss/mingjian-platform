@@ -4,6 +4,18 @@
 
 ## 已修复
 
+### 2026-12-19 · 第四十五轮：数据治理对称性补全——导出补任务/实体 + 实体图谱随记忆回收（P2，已修）
+- **问题核实（三处不对称）**：
+  1. `/v1/me/export` 不导出异步任务（`tasks`：用户提交的调研提问/结果/错误）与实体图谱（`entities`：从对话提炼的人名/客户名/项目名），而 `/v1/me/purge` 会删除它们 → 「导出里没有、清空时被删」；
+  2. `repo.purge_user_data` 只删 `memories` 与 `memory_entities` 关联，**不删 `entities` 行** → 一键清空后实体名仍残留；
+  3. `repo.delete_session` 删派生记忆后孤实体同样残留；`repo.delete_memory` 只删 `memories` 行，不删 `memory_entities` 关联也不回收孤实体 → 悬空关联 + 孤儿名。
+- **修复**：
+  - `src/db/repo.py`：新增 `list_entities(owner_id, limit)` 与 `_prune_orphan_entities(owner_id)`（相关 `EXISTS` 子查询，跨 SQLite/Postgres 一致，**只回收不再被任何记忆引用的实体**，仍被其他记忆引用的共享实体保留）；`delete_memory` 删记忆后清关联 + 回收孤实体；`delete_session` / `purge_user_data` 返回新增 `entities` 计数。
+  - `src/services/data_service.py`：`export_user_data` 增加 `tasks`（序列化后剥掉 `celery_id`/`dedupe_key` 内部字段）与 `entities`，`counts` 增加 `tasks`/`entities`，`note` 同步；`format` 保持 `mingjian.user_export.v1`（纯增量字段）。
+  - 前端：`index_v2.html` 数据面板说明、`js/account.js` 导出/清空结果文案补「任务/实体」。
+- **测试**：`tests/test_data_governance.py` 4 条既有用例补断言（导出含任务/实体且无内部字段/不串他人；清空删除实体并保留他人实体；会话删除回收孤实体；前端契约 token），新增 `test_delete_memory_unlinks_entities_and_prunes_only_orphans`（共享实体保留、孤实体回收）；全量 **427 passed** + 13/13 脚本。
+- **诚实边界**：只回收无引用的孤实体（共享的保留）；Neo4j 图关系不在明辨库内；导出按原件语义返回（不过输出闸门）；每用户导出任务/实体分别上限 1000/2000 条。
+
 ### 2026-12-18 · 第四十四轮：脱敏同步 + `/metrics` 生产访问控制 + 服务器与仓库对齐（安全/运维，已修）
 - **问题核实（两处）**：① GitHub 公开仓库残留两台服务器真实公网 IP（当前机与旧机），分布在 `.github/workflows/deploy.yml`、`deploy/observability/README.md`、`docs/DELIVERY_LOG.md`、`docs/QA_SMALL_ISSUES.md`、`evals/evalops_report_mingjian.json`（`snapshot.extra.base_url`）；② `/metrics` 挂在应用根路径被 nginx `/mj/` 原样代理到公网——实测 `GET /mj/metrics` 匿名 200（约 12KB，暴露内部路由/流量/模型/配额预算指标与主机 Python 统计）。
 - **脱敏处理**：真实 IP 全仓替换为占位符（`<server-ip>` / `<old-server-ip>` / `<mingjian-host>`）；`evals/README.md` 注明环境字段已脱敏、`run_id`/`snapshot_fp` 保留原运行值、指标未动；脱敏只动文档/示例/报告环境字段，不动部署必需配置（`docker-compose.yml` 等）。
@@ -457,4 +469,5 @@
 - [x] P2 **上传白名单 / 产物输出闸门 / 原下载附件化**：已修（第四十三轮：上传类型白名单 400 不落盘 + 1MB 分块读超限即 413；`write_document` 写入前 `gate_sync` block 不落盘/mask 脱敏，历史产物下载 `gate_output` 重判 block 451；上传原件下载固定 `application/octet-stream` + attachment）。
 - [ ] P2 **知识库文档级权限 / 多租户隔离**：KB 检索路径尚未携带用户身份做 chunk 级过滤；组织目前是成员集合，不完全等于租户数据隔离。→ **2026-12-17 决策：明辨侧不做，改为架构边界**（单租户共享语料无 `owner/dept/secret_level` ACL 字段，须在 Agentic RAG 侧建文档级 ACL 模型 + 重索引 + 透传身份，跨仓另立项）。
 - [ ] P2 **审计日志轮转 / 依赖漏洞扫描流水线**：→ **2026-12-17 决策：暂不做**（单机自用部署、无外部租户；接入多租户或对外开放前按部署形态处理）。
-- [x] P2 **自助数据治理**：已修（第三十二轮，会话删除级联反馈/任务/派生记忆/磁盘目录/审计 + 文件删除审计 + `/v1/me/export` 导出 + `/v1/me/purge` 确认清空 + 个人空间面板；应用 Key 默认拒）。
+- [x] P2 **自助数据治理**：已修（第三十二轮，会话删除级联反馈/任务/派生记忆/磁盘目录/审计 + 文件删除审计 + `/v1/me/export` 导出 + `/v1/me/purge` 确认清空 + 个人空间面板；应用 Key 默认拒）。**第四十五轮补对称性**：导出补异步任务与实体图谱（剥离 `celery_id`/`dedupe_key`）、清空/会话删除/记忆删除均回收不再被引用的孤实体并返回 `entities` 计数、`delete_memory` 清理 `memory_entities` 悬空关联。
+- [ ] P2 **实体图谱治理（续）**：本轮只做 SQLite/Postgres 实体表回收；Neo4j 侧实体/关系随记忆删除同步、实体合并/改名策略未做（依赖外部 Neo4j，按需另立）。

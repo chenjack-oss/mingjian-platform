@@ -14,14 +14,15 @@ async function meExport(){
     downloadText('明辨_我的数据_'+stamp+'.json', JSON.stringify(d, null, 2));
     const c = d.counts || {};
     if(msg) msg.textContent = '已导出：会话 '+(c.sessions||0)+' · 消息 '+(c.messages||0)
-      +' · 文件 '+(c.files||0)+' · 反馈 '+(c.feedback||0)+'（JSON 文件已下载）';
+      +' · 文件 '+(c.files||0)+' · 反馈 '+(c.feedback||0)+' · 任务 '+(c.tasks||0)
+      +' · 实体 '+(c.entities||0)+'（JSON 文件已下载）';
   }catch(e){
     if(msg) msg.textContent = '导出失败：'+(e && e.message ? e.message : String(e));
   }
 }
 async function mePurge(){
   const msg = $('meDataMsg');
-  const typed = window.prompt('此操作不可恢复：将清空你的会话/消息/上传文件/反馈/异步任务/个人记忆。\n请输入 DELETE 确认：');
+  const typed = window.prompt('此操作不可恢复：将清空你的会话/消息/上传文件/反馈/异步任务/个人记忆与实体图谱。\n请输入 DELETE 确认：');
   if(typed !== 'DELETE'){
     if(msg) msg.textContent = '未确认，已取消清空。';
     return;
@@ -34,7 +35,7 @@ async function mePurge(){
     const x = d.deleted || {};
     if(msg) msg.textContent = '已清空：会话 '+esc(String(x.sessions||0))+' · 消息 '+esc(String(x.messages||0))
       +' · 文件 '+esc(String(x.files||0))+' · 任务 '+esc(String(x.tasks||0))+' · 记忆 '+esc(String(x.memories||0))
-      +'（账号与 Key、用量账本、审计日志保留）';
+      +' · 实体 '+esc(String(x.entities||0))+'（账号与 Key、用量账本、审计日志保留）';
     try{ await refreshList(); }catch(_e){}
   }catch(e){
     if(msg) msg.textContent = '清空失败：'+(e && e.message ? e.message : String(e));
