@@ -482,7 +482,7 @@ async def me(user: Dict = Depends(auth.current_user)):
 # ---------------------------------------------------------------------------
 @app.get("/v1/me/export")
 async def me_export(user: Dict = Depends(auth.current_user)):
-    """导出当前用户全部个人工作区数据（会话/消息/文件清单/反馈/记忆/用量汇总）。"""
+    """导出当前用户全部个人工作区数据（会话/消息/文件清单/反馈/记忆/任务/实体/用量汇总）。"""
     return data_service.export_user_data(user["id"])
 
 

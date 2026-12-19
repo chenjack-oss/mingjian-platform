@@ -261,11 +261,13 @@ def delete_session(user_id: str, session_id: str) -> Dict[str, int]:
     res = db.execute(memory_extracts.delete().where(
         memory_extracts.c.session_id == session_id))
     extract_deleted = int(res.rowcount or 0)
+    # 派生记忆删掉后，不再被任何记忆引用的实体一并清理（实体名也是可识别信息）
+    entity_deleted = _prune_orphan_entities(user_id)
 
     db.execute(sessions.delete().where(sessions.c.id == session_id))
     return {"messages": msg_deleted, "files": file_deleted, "feedback": fb_deleted,
             "tasks": task_deleted, "memories": len(mem_ids),
-            "memory_extracts": extract_deleted}
+            "memory_extracts": extract_deleted, "entities": entity_deleted}
 
 
 def touch_session(session_id: str) -> None:
@@ -425,11 +427,13 @@ def purge_user_data(user_id: str) -> Dict[str, int]:
         extract_deleted = int(db.execute(
             memory_extracts.delete().where(memory_extracts.c.session_id.in_(sids))
         ).rowcount or 0)
+    # 记忆清空后回收不再被引用的实体（此前 purge 后 entities 里仍残留人名/客户名）
+    entity_deleted = _prune_orphan_entities(user_id)
     sess_deleted = int(db.execute(
         sessions.delete().where(sessions.c.user_id == user_id)).rowcount or 0)
     return {"sessions": sess_deleted, "messages": msg_deleted, "feedback": fb_deleted,
             "files": file_deleted, "tasks": task_deleted, "memories": len(mem_ids),
-            "memory_extracts": extract_deleted}
+            "memory_extracts": extract_deleted, "entities": entity_deleted}
 
 
 def recent_turns(user_id: str, session_id: str, turns: int,
@@ -1230,12 +1234,41 @@ def get_memory_entity_names(memory_ids: List[str]) -> Dict[str, List[str]]:
     return out
 
 
+def list_entities(owner_id: str, limit: int = 1000) -> List[Dict[str, Any]]:
+    """列出一个 owner 名下的实体（数据导出用）。按创建时间正序、名称升序。"""
+    return db.fetch_all(
+        entities.select().where(entities.c.owner_id == owner_id)
+        .order_by(entities.c.created_at.asc(), entities.c.name.asc())
+        .limit(max(1, min(limit, 5000))))
+
+
+def _prune_orphan_entities(owner_id: str) -> int:
+    """删除 owner 名下不再被任何记忆引用的实体（派生残留治理）。
+
+    实体由对话提炼并挂在 memory_entities 上；记忆被删/清空后，实体名（人名/客户名/
+    项目名等）仍是可识别信息，必须一并清理。仍被其他记忆引用的实体保留。
+    用相关 EXISTS 而不是 NOT IN 子查询：避免 entity_id 为 NULL 时 NOT IN 整体不生效。
+    """
+    linked = sa.exists().where(memory_entities.c.entity_id == entities.c.id)
+    res = db.execute(entities.delete().where(
+        entities.c.owner_id == owner_id, ~linked))
+    return int(res.rowcount or 0)
+
+
 def delete_memory(owner_id: str, memory_id: str) -> bool:
-    """删除一条记忆（仅 owner 可删）。返回是否删到。"""
+    """删除一条记忆（仅 owner 可删）：同时清掉实体关联并回收孤实体。
+
+    返回是否删到。此前只删 memories 行，memory_entities 留悬空关联、entities 留孤儿名。
+    """
     res = db.execute(memories.delete()
                      .where(memories.c.id == memory_id)
                      .where(memories.c.owner_id == owner_id))
-    return bool(res.rowcount)
+    if not res.rowcount:
+        return False
+    db.execute(memory_entities.delete()
+               .where(memory_entities.c.memory_id == memory_id))
+    _prune_orphan_entities(owner_id)
+    return True
 
 
 def get_memory_extract(session_id: str) -> int:

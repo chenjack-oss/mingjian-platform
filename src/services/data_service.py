@@ -16,7 +16,8 @@
 ## 边界（诚实）
 
 - 清空/删除只处理**个人工作区**数据；账号与 API Key、用量账本（计费）、审计日志、
-  组织/应用配置**保留**（账本与合规留痕不可篡改）。
+  组织/应用配置**保留**（账本与合规留痕不可篡改）。实体图谱（entities）归个人工作区，
+  随派生记忆清理：记忆删除/会话删除/清空后，不再被任何记忆引用的实体一并回收。
 - 语义缓存（Redis）按 user_id 隔离、按 query 键控，不随会话删除逐条失效（TTL 到期自动过期）。
 - 运行中的异步任务若所属会话被删，任务行一并删除，worker 后续落库会失败（日志可见）。
 """
@@ -108,7 +109,12 @@ def delete_file(user_id: str, file_id: str) -> Dict[str, Any]:
 
 
 def export_user_data(user_id: str) -> Dict[str, Any]:
-    """导出当前用户全部个人工作区数据（JSON 可序列化；不含任何密钥/哈希/服务器路径）。"""
+    """导出当前用户全部个人工作区数据（JSON 可序列化；不含任何密钥/哈希/服务器路径）。
+
+    2026-12-19 补对称性：此前漏了异步任务（tasks：用户提交的调研提问/结果/错误）与
+    实体图谱（entities：从对话提炼的人名/项目名等），而 purge 会删它们 ——
+    「导出里没有、清空时被删」对不上账。内部字段（celery_id / dedupe_key）不外泄。
+    """
     user = repo.get_user_by_id(user_id)
     if user is None:
         raise NotFoundError("用户不存在")
@@ -127,7 +133,17 @@ def export_user_data(user_id: str) -> Dict[str, Any]:
         row.pop("storage_path", None)       # 不外泄服务器路径
         files_out.append(row)
 
+    tasks_out = []
+    for t in repo.list_tasks(user_id, limit=1000):
+        row = serialize_row(t) or {}
+        row.pop("celery_id", None)          # 内部执行句柄
+        row.pop("dedupe_key", None)         # 内部幂等键
+        tasks_out.append(row)
+
+    entities_out = serialize_rows(repo.list_entities(user_id, limit=2000))
     feedback_out = serialize_rows(repo.list_feedback_for_user(user_id))
+    memories_out = serialize_rows(
+        repo.list_memories(user_id, scope="user", limit=1000))
     return {
         "format": "mingjian.user_export.v1",
         "exported_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -135,17 +151,20 @@ def export_user_data(user_id: str) -> Dict[str, Any]:
         "sessions": sessions_out,
         "files": files_out,
         "feedback": feedback_out,
-        "memories": serialize_rows(
-            repo.list_memories(user_id, scope="user", limit=1000)),
+        "memories": memories_out,
+        "tasks": tasks_out,
+        "entities": entities_out,
         "usage": repo.usage_summary(user_id),
         "counts": {
             "sessions": len(sessions_out),
             "messages": sum(len(x["messages"]) for x in sessions_out),
             "files": len(files_out),
             "feedback": len(feedback_out),
+            "tasks": len(tasks_out),
+            "entities": len(entities_out),
         },
         "note": "仅含当前用户个人工作区数据；不含 API Key（系统只存哈希）、"
-                "不含服务器存储路径、不含组织/应用共享配置",
+                "不含服务器存储路径、不含内部任务句柄/幂等键、不含组织/应用共享配置",
     }
 
 
@@ -153,7 +172,7 @@ def purge_user_data(user_id: str, confirm: str) -> Dict[str, Any]:
     """一键清空个人工作区数据（需 confirm == "DELETE" 防误触）。
 
     删除：会话/消息/反馈/上传文件（记录+磁盘目录）/异步任务/个人长期记忆与
-    记忆提取进度；保留账号与 Key、用量账本、审计日志、组织与应用配置。
+    记忆提取进度/不再被引用的实体；保留账号与 Key、用量账本、审计日志、组织与应用配置。
     """
     if (confirm or "").strip() != "DELETE":
         raise BadRequestError('清空操作不可恢复：请在请求体传 {"confirm": "DELETE"} 确认')

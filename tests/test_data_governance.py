@@ -81,8 +81,8 @@ def test_delete_session_cascades_fk_safe_disk_memories_and_audit():
     from src.api.server import app
     from src.config import settings
     from src.db import repo
-    from src.db.engine import (files, memories, memory_entities, memory_extracts,
-                               messages, feedback, sessions, tasks)
+    from src.db.engine import (entities, files, memories, memory_entities,
+                               memory_extracts, messages, feedback, sessions, tasks)
     from src.identity.namespace import storage_dir
 
     with TestClient(app) as client:
@@ -107,6 +107,7 @@ def test_delete_session_cascades_fk_safe_disk_memories_and_audit():
         repo.set_memory_extract(sid, 2)
         # 乙的会话数据（不应被误删）
         mb = repo.add_message(sid_b, uid_b, "user", "乙的问题")
+        ent_b = repo.upsert_entity(uid_b, "乙的实体")
         db_dir_b = Path(storage_dir(settings.storage_root, uid_b, sid_b))
         db_dir_b.mkdir(parents=True, exist_ok=True)
         (db_dir_b / "keep.txt").write_text("keep", encoding="utf-8")
@@ -125,6 +126,7 @@ def test_delete_session_cascades_fk_safe_disk_memories_and_audit():
         assert body["deleted"]["tasks"] == 1
         assert body["deleted"]["memories"] == 1
         assert body["deleted"]["memory_extracts"] == 1
+        assert body["deleted"]["entities"] == 1, "派生记忆删掉后孤实体一并回收"
 
         assert _count(sessions, id=sid) == 0
         assert _count(messages, session_id=sid) == 0
@@ -134,11 +136,13 @@ def test_delete_session_cascades_fk_safe_disk_memories_and_audit():
         assert _count(memories, id=mem_id) == 0
         assert _count(memory_entities, memory_id=mem_id) == 0
         assert _count(memory_extracts, session_id=sid) == 0
+        assert _count(entities, id=ent_id) == 0, "孤儿实体名（人名/项目名）不得残留"
         assert not d.exists(), "会话磁盘目录（上传文件+产物）必须一并清理"
 
         # 乙的数据原样保留
         assert _count(sessions, id=sid_b) == 1
         assert _count(messages, id=mb) == 1
+        assert _count(entities, id=ent_b) == 1
         assert db_dir_b.exists()
 
         acts = repo.list_audit(user_id=uid, action="session_delete")
@@ -196,11 +200,16 @@ def test_me_export_contains_only_own_data_without_secrets_or_paths():
         fp = d / "f_0123456789abcdef_y.txt"
         fp.write_text("x", encoding="utf-8")
         repo.add_file(uid, sid, "y.txt", str(fp), 1)
-        repo.upsert_memory(uid, "user", "preference", "偏好简洁", source_session=sid)
+        mem_id = repo.upsert_memory(uid, "user", "preference", "偏好简洁", source_session=sid)
+        ent_id = repo.upsert_entity(uid, "导出实体甲")
+        repo.link_memory_entity(mem_id, ent_id)
+        repo.create_task(uid, sid, "research", "甲的调研问题", dedupe_key="dk-export-a")
         repo.add_usage(uid, "message", 1, session_id=sid)
 
         sid_b = _seed_session(client, key_b, uid_b, "乙会话")
         repo.add_message(sid_b, uid_b, "user", "乙的秘密问题")
+        repo.upsert_entity(uid_b, "乙的秘密实体")
+        repo.create_task(uid_b, sid_b, "research", "乙的调研问题", dedupe_key="dk-export-b")
 
         # 未认证拒绝
         assert client.get("/v1/me/export").status_code == 401
@@ -210,7 +219,8 @@ def test_me_export_contains_only_own_data_without_secrets_or_paths():
         assert data["format"] == "mingjian.user_export.v1"
         assert data["user"]["id"] == uid
         assert "api_key_hash" not in data["user"] and "prev_key_hash" not in data["user"]
-        assert data["counts"] == {"sessions": 1, "messages": 2, "files": 1, "feedback": 1}
+        assert data["counts"] == {"sessions": 1, "messages": 2, "files": 1,
+                                  "feedback": 1, "tasks": 1, "entities": 1}
         assert len(data["sessions"]) == 1 and data["sessions"][0]["session"]["id"] == sid
         contents = [mm["content"] for mm in data["sessions"][0]["messages"]]
         assert contents == ["甲的问题", "甲的回答"]
@@ -219,10 +229,15 @@ def test_me_export_contains_only_own_data_without_secrets_or_paths():
         assert str(settings.storage_root) not in json.dumps(data, ensure_ascii=False)
         assert data["feedback"][0]["rating"] == -1
         assert len(data["memories"]) == 1 and data["memories"][0]["content"] == "偏好简洁"
+        assert len(data["tasks"]) == 1 and data["tasks"][0]["query"] == "甲的调研问题"
+        # 内部字段不外泄：执行句柄 / 幂等键
+        assert "celery_id" not in data["tasks"][0] and "dedupe_key" not in data["tasks"][0]
+        assert [e["name"] for e in data["entities"]] == ["导出实体甲"]
         assert data["usage"].get("message") == 1
         # 他人数据不得出现
-        assert "乙的秘密问题" not in json.dumps(data, ensure_ascii=False)
-        assert sid_b not in json.dumps(data, ensure_ascii=False)
+        dumped = json.dumps(data, ensure_ascii=False)
+        for secret in ("乙的秘密问题", "乙的调研问题", "乙的秘密实体", sid_b):
+            assert secret not in dumped
 
 
 def test_me_purge_requires_confirm_clears_all_and_keeps_account_ledger_audit():
@@ -230,8 +245,8 @@ def test_me_purge_requires_confirm_clears_all_and_keeps_account_ledger_audit():
     from src.api.server import app
     from src.config import settings
     from src.db import repo
-    from src.db.engine import (files, memories, messages, feedback, sessions, tasks,
-                               usage, users)
+    from src.db.engine import (entities, files, memories, memory_entities, messages,
+                               feedback, sessions, tasks, usage, users)
     from src.identity.namespace import storage_dir
 
     with TestClient(app) as client:
@@ -246,13 +261,16 @@ def test_me_purge_requires_confirm_clears_all_and_keeps_account_ledger_audit():
         (d / "a.txt").write_text("a", encoding="utf-8")
         repo.add_file(uid, sid, "a.txt", str(d / "a.txt"), 1)
         repo.create_task(uid, sid, "research", "调研")
-        repo.upsert_memory(uid, "user", "fact", "会记住的事", source_session=sid)
+        mem_id = repo.upsert_memory(uid, "user", "fact", "会记住的事", source_session=sid)
+        ent_id = repo.upsert_entity(uid, "清空实体甲")
+        repo.link_memory_entity(mem_id, ent_id)
         repo.set_memory_extract(sid, 2)
         repo.add_usage(uid, "message", 1, session_id=sid)
         user_dir = Path(settings.storage_root) / uid
 
         sid_b = _seed_session(client, key_b, uid_b)
         repo.add_message(sid_b, uid_b, "user", "乙保留")
+        ent_b = repo.upsert_entity(uid_b, "清空保留乙实体")
         repo.add_usage(uid_b, "message", 1, session_id=sid_b)
 
         # 未确认 → 400 且什么都不删
@@ -271,6 +289,7 @@ def test_me_purge_requires_confirm_clears_all_and_keeps_account_ledger_audit():
         assert body["deleted"]["tasks"] == 1
         assert body["deleted"]["memories"] == 1
         assert body["deleted"]["feedback"] == 1
+        assert body["deleted"]["entities"] == 1
         assert body["disk_removed"] is True
         assert set(body["retained"]) >= {"account", "api_key", "usage", "audit"}
 
@@ -280,6 +299,8 @@ def test_me_purge_requires_confirm_clears_all_and_keeps_account_ledger_audit():
         assert _count(tasks, user_id=uid) == 0
         assert _count(feedback, user_id=uid) == 0
         assert _count(memories, owner_id=uid) == 0
+        assert _count(memory_entities, memory_id=mem_id) == 0
+        assert _count(entities, owner_id=uid) == 0, "清空后实体名不得残留"
         assert not user_dir.exists(), "用户存储目录应整体删除"
 
         # 保留：账号/Key 仍可用、用量账本、审计日志
@@ -295,6 +316,7 @@ def test_me_purge_requires_confirm_clears_all_and_keeps_account_ledger_audit():
         assert _count(sessions, user_id=uid_b) == 1
         assert _count(messages, user_id=uid_b) == 1
         assert _count(usage, user_id=uid_b) == 1
+        assert _count(entities, id=ent_b) == 1
 
 
 def test_data_governance_ui_contract_and_app_key_denied():
@@ -305,7 +327,8 @@ def test_data_governance_ui_contract_and_app_key_denied():
     src = frontend_source()
     for token in ("meDataPanel", "meExportBtn", "mePurgeBtn", "meDataMsg",
                   "meExport", "mePurge", "/v1/me/export", "/v1/me/purge",
-                  "session_delete", "file_delete", "data_purge"):
+                  "session_delete", "file_delete", "data_purge",
+                  "实体图谱", "c.tasks", "c.entities", "x.entities"):
         assert token in src, f"前端缺少数据治理契约: {token}"
 
     with TestClient(app) as client:
@@ -325,3 +348,32 @@ def test_data_governance_ui_contract_and_app_key_denied():
         # 用户 Key 正常
         assert client.get("/v1/me/export", headers=user_hdr).status_code == 200
         assert repo.get_app(app_id) is not None
+
+
+def test_delete_memory_unlinks_entities_and_prunes_only_orphans():
+    """删一条记忆：清掉它的实体关联；仍被其他记忆引用的实体保留，孤实体回收。"""
+    from fastapi.testclient import TestClient
+    from src.api.server import app
+    from src.db import repo
+    from src.db.engine import entities, memory_entities
+
+    with TestClient(app) as client:
+        uid, key = _user(client, "记忆实体甲")
+        m1 = repo.upsert_memory(uid, "user", "fact", "事实一")
+        m2 = repo.upsert_memory(uid, "user", "fact", "事实二")
+        shared = repo.upsert_entity(uid, "共享实体")
+        solo = repo.upsert_entity(uid, "独有实体")
+        repo.link_memory_entity(m1, shared)
+        repo.link_memory_entity(m2, shared)
+        repo.link_memory_entity(m1, solo)
+        assert _count(memory_entities, memory_id=m1) == 2
+
+        r = client.delete(f"/v1/memories/{m1}", headers=key)
+        assert r.status_code == 200, r.text
+        assert _count(memory_entities, memory_id=m1) == 0, "被删记忆的实体关联不得悬空"
+        assert _count(entities, id=solo) == 0, "只挂在该记忆上的实体应回收"
+        assert _count(entities, id=shared) == 1, "仍被其他记忆引用的实体必须保留"
+
+        assert client.delete(f"/v1/memories/{m2}", headers=key).status_code == 200
+        assert _count(entities, id=shared) == 0, "最后一个引用删除后实体也应回收"
+        assert _count(memory_entities, memory_id=m2) == 0
