@@ -847,9 +847,12 @@ async def _prepare_message_request(user: Dict, session_id: str, body: SendMessag
     """校验会话归属 → 解析实际提问（普通/重新生成/编辑重问）→ 校验档位模型 →
     输入闸门（D8-9：PII 脱敏 / 违规词表 / 外部审核）→ 落库变更。
 
-    顺序很重要：档位/effort/model 校验与内容闸门必须在删除旧消息之前完成，
-    否则一个非法档位名或一条会被拦截的输入会把用户的历史回答删掉再报错。
-    返回 (sess, tier, query, effort, model, replay_message_id, gate_in)。
+    顺序很重要：档位/effort/model 校验、内容闸门与预算判定都必须在删除旧消息之前完成，
+    否则一个非法档位名 / 一条会被拦截的输入 / 一次超预算 429 会把用户的历史回答删掉再报错。
+    本函数只做**非破坏性校验**，不写库；破坏性的 `apply_replay` 由调用方在 `_apply_budget`
+    之后通过 `_commit_replay` 提交（2026-12-20 第四十六轮修复：此前 apply_replay 写在预算
+    判定之前，超预算 block 返回 429 时旧回答与后续轮次已被截断/改写）。
+    返回 (sess, tier, query, effort, model, replay_message_id, edit_content, gate_in)。
     replay_message_id 为 None 表示普通发送；否则表示复用该 user 消息（不重复落库）。
     """
     sess = sessions_service.require_session(user["id"], session_id)
@@ -894,11 +897,19 @@ async def _prepare_message_request(user: Dict, session_id: str, body: SendMessag
         if edit_content is not None:
             edit_content = query
 
-    # 校验全部通过后才做破坏性变更（编辑正文 + 截断旧回答/后续轮次）—— 在 sessions_service
+    # 非破坏性校验全部通过；破坏性变更（编辑正文 + 截断旧回答/后续轮次）由调用方在预算
+    # 判定之后调用 `_commit_replay` 提交，避免 429 等入口拒绝时先把历史删掉。
+    return sess, tier, query, effort, model, replay_id, edit_content, gate_in
+
+
+def _commit_replay(user: Dict, session_id: str, replay_id: Optional[int],
+                   edit_content: Optional[str]) -> None:
+    """重新生成 / 编辑重问的落库提交（破坏性：改正文 + 截断其后轮次）。
+
+    🔴 必须在全部入口拒绝条件（档位/模型/输入闸门/预算）都通过之后再调用。
+    """
     if replay_id is not None:
         sessions_service.apply_replay(user["id"], session_id, replay_id, edit_content)
-
-    return sess, tier, query, effort, model, replay_id, gate_in
 
 
 def _apply_budget(user: Dict, tier: str, model: str, effort: str):
@@ -1014,10 +1025,12 @@ async def send_message(session_id: str, body: SendMessageIn,
                        user: Dict = Depends(rate_limit),
                        tenant: Dict = Depends(tenant_scope),
                        _quota: Dict = Depends(check_quota)):
-    (sess, tier, query, effort, model, replay_id, gate_in
+    (sess, tier, query, effort, model, replay_id, edit_content, gate_in
      ) = await _prepare_message_request(user, session_id, body)
     # D5-6 成本中心：预算守卫（block → 429；downgrade → 强制 direct + 廉价模型）
     tier, model, effort, _bdec = _apply_budget(user, tier, model, effort)
+    # 全部入口拒绝条件已通过，才提交破坏性的编辑/截断（429 时历史保持原样）
+    _commit_replay(user, session_id, replay_id, edit_content)
     requested_tier = "direct" if _bdec.get("downgrade") else body.tier
     org_id = tenant.get("org_id") or ""
     app_id = (user.get("_app") or {}).get("id") or ""
@@ -1078,10 +1091,12 @@ async def stream_message(session_id: str, body: SendMessageIn,
                                  打字机直接退化成"等半天然后整段出现"
         Cache-Control: no-cache
     """
-    (sess, tier, query, effort, model, replay_id, gate_in
+    (sess, tier, query, effort, model, replay_id, edit_content, gate_in
      ) = await _prepare_message_request(user, session_id, body)
     # D5-6 成本中心：预算守卫（与 send_message 同一口径）
     tier, model, effort, _bdec = _apply_budget(user, tier, model, effort)
+    # 429 之前不碰历史：预算通过后才提交编辑/截断
+    _commit_replay(user, session_id, replay_id, edit_content)
     requested_tier = "direct" if _bdec.get("downgrade") else body.tier
     _bmeta = _bdec.get("meta")
     _inmeta = gate_in.to_meta()

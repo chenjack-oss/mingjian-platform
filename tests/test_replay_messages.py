@@ -284,3 +284,65 @@ def test_async_dispatch_passes_reuse_and_force_new(monkeypatch):
     assert row1["id"] != row2["id"]
     # eager 路径（无 Redis）走 _arun → service.send_message(..., reuse_user_message=True)
     assert seen.get("reuse") is True
+
+
+def test_budget_block_does_not_mutate_history_on_replay(monkeypatch):
+    """第四十六轮：超预算 429 发生在编辑/重新生成落库之前，历史必须原样保留。
+
+    此前 `_prepare_message_request` 里先 `apply_replay`（改正文 + 截断旧回答/后续轮次），
+    路由随后才 `_apply_budget` —— 预算 block 返回 429 时用户的历史回答已经被删掉/改写。
+    """
+    from fastapi.testclient import TestClient
+    from src.api.server import app
+    from src.db import repo
+
+    _fake_execute(monkeypatch, answer="不应被调用")
+    with TestClient(app) as client:
+        adm = {"X-Admin-Token": "adm-token"}
+        u = client.post("/v1/users", headers=adm,
+                        json={"name": "预算用户", "role": "employee"}).json()
+        uid, h_user = u["user"]["id"], {"X-API-Key": u["api_key"]}
+        app_id = client.post("/v1/apps", headers=adm, json={
+            "name": "预算应用", "owner_id": uid, "scopes": "chat",
+            "budget_tokens": 100, "budget_action": "block"}).json()["app"]["id"]
+        h_app = {"X-API-Key": client.post(f"/v1/apps/{app_id}/keys", headers=adm,
+                                          json={"label": "k"}).json()["api_key"]}
+        # 本月该应用已用 200 tokens（> 100 → over + block）
+        repo.add_usage(uid, "token_input", 200, model="m", app_id=app_id)
+
+        sid = client.post("/v1/sessions", headers=h_user, json={}).json()["session"]["id"]
+        m1 = repo.add_message(sid, uid, "user", "原始问题")
+        m_asst = repo.add_message(sid, uid, "assistant", "原始回答")
+        m2 = repo.add_message(sid, uid, "user", "后续追问")
+        repo.add_message(sid, uid, "assistant", "后续回答")
+        repo.add_feedback(uid, m_asst, -1, "保留的反馈")
+        before = [(m["role"], m["content"]) for m in repo.list_messages(uid, sid)]
+
+        # 编辑重问 / 重新生成 / 流式：三条路径都应 429，且历史一行不少、正文不改
+        r_edit = client.post(f"/v1/sessions/{sid}/messages", headers=h_app,
+                             json={"edit_of": m1, "content": "改过的问题", "tier": "direct"})
+        assert r_edit.status_code == 429, r_edit.text
+        assert r_edit.headers.get("X-Budget-Scope") == "app"
+        r_regen = client.post(f"/v1/sessions/{sid}/messages", headers=h_app,
+                              json={"regenerate_of": m1, "tier": "direct"})
+        assert r_regen.status_code == 429, r_regen.text
+        r_stream = client.post(f"/v1/sessions/{sid}/messages/stream", headers=h_app,
+                               json={"edit_of": m1, "content": "流式改题", "tier": "direct"})
+        assert r_stream.status_code == 429, r_stream.text
+
+        after = [(m["role"], m["content"]) for m in repo.list_messages(uid, sid)]
+        assert after == before, "预算 block(429) 时不能先截断/改写历史消息"
+        assert repo.list_messages(uid, sid)[0]["id"] == m1
+        assert any(m["id"] == m2 for m in repo.list_messages(uid, sid))
+        assert len(repo.list_feedback(limit=10)) == 1, "历史回答上的反馈也不能被连带删除"
+
+        # 放开预算动作后同样路径能正常提交编辑 + 截断（确认 _commit_replay 没被漏掉）
+        assert client.patch(f"/v1/apps/{app_id}", headers=adm,
+                            json={"budget_action": "alert"}).status_code == 200
+        with TestClient(app) as client2:
+            r_ok = client2.post(f"/v1/sessions/{sid}/messages", headers=h_app,
+                                json={"edit_of": m1, "content": "改过的问题", "tier": "direct"})
+            assert r_ok.status_code == 200, r_ok.text
+        msgs = repo.list_messages(uid, sid)
+        assert [(m["role"], m["content"]) for m in msgs] == [
+            ("user", "改过的问题"), ("assistant", "不应被调用")]

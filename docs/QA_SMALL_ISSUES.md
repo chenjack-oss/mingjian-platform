@@ -4,6 +4,12 @@
 
 ## 已修复
 
+### 2026-12-20 · 第四十六轮：入口拒绝顺序修复——超预算 429 不再先删掉/改写历史（P1，已修）
+- **问题核实（真实数据丢失路径）**：`send_message` / `stream_message` 都先调 `_prepare_message_request`（里面在输入闸门通过后直接 `sessions_service.apply_replay`：改用户消息正文 + 截断其后全部消息/反馈），**之后**才调 `_apply_budget`。当部门/应用预算触发 `block` 返回 429 时，历史回答与后续轮次已经被截断、原提问已被改写 —— 「被拒绝的请求仍然破坏了已有数据」，与 `sessions_service.py` 自己写的「顺序红线：校验全部完成后才能 apply_replay」相违背（此前只覆盖了档位/模型/输入闸门，漏了预算这一道）。
+- **修复**（`src/api/server.py`）：`_prepare_message_request` 改为**只做非破坏性校验**（会话归属 / 重放解析 / 档位 / effort / 模型 / 输入闸门），不再写库，返回值多带 `edit_content`；新增 `_commit_replay(user, session_id, replay_id, edit_content)` 专职提交破坏性变更；同步与流式两个路由都在 `_apply_budget` 之后调用它。`/v1/tasks` 本来就在预算判定后才派发，无需改动。
+- **测试**：`tests/test_replay_messages.py` 新增 `test_budget_block_does_not_mutate_history_on_replay` —— 应用预算 over + block 下 `edit_of` / `regenerate_of` / 流式 `edit_of` 三条路径均 429 且消息行数/正文/ID/反馈原样保留；把预算动作放开为 `alert` 后同路径 200 并正常提交编辑 + 截断（确认 `_commit_replay` 接线正确）。全量 **428 项**（本地 427 passed + 1 项 `test_files_usage_memories_audit_services` 在本机删除拦截 shim 下 `Path.unlink()` EPERM 中断，已用 stash 对照确认改动前即复现、与本次改动无关；期望 CI 428 passed）+ 13/13 脚本自检。
+- **诚实边界**：预算判定仍在请求入口、本轮消耗回答后才入账（并发在途可能瞬时越界，未改）；其他入口拒绝条件（如 `tasks.create` 内部异常）仍在 replay 之后发生，属派发期异常而非入口策略拒绝；未新增请求体层面的「预演」接口。
+
 ### 2026-12-19 · 第四十五轮：数据治理对称性补全——导出补任务/实体 + 实体图谱随记忆回收（P2，已修）
 - **问题核实（三处不对称）**：
   1. `/v1/me/export` 不导出异步任务（`tasks`：用户提交的调研提问/结果/错误）与实体图谱（`entities`：从对话提炼的人名/客户名/项目名），而 `/v1/me/purge` 会删除它们 → 「导出里没有、清空时被删」；

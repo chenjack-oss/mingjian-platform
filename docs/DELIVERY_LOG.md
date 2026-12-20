@@ -33,7 +33,7 @@
 
 | 项 | 现状 |
 |---|---|
-| 测试基线 | `pytest tests/` **427 项（427 passed）** + `python -m tests.run_scripts` **13/13**；每次改动走 PR → CI 绿 → squash 合并 |
+| 测试基线 | `pytest tests/` **428 项**（CI 全量通过）+ `python -m tests.run_scripts` **13/13**；每次改动走 PR → CI 绿 → squash 合并 |
 | 线上 | `http://<server-ip>/mj/`（nginx `/mj/` 反代）；`/health` 200 |
 | 观测栈 | Prometheus v2.55.1 + Alertmanager v0.27.0 + Grafana 11.4.0 常驻，9090/9093/3300 只绑 `127.0.0.1`（看板走 SSH 隧道）；5 组 8 条告警规则全 `health=ok`；`external_labels.env=production`；无外部通知通道（可见不可推送） |
 | 评测 | 明辨只留 HTTP 适配器，门禁读 evalops 真实报告（`evals/evalops_report_mingjian.json`，22 题分层子集，确定性指标，当前 🟢 pass；LLM judge 未校准不进 CI） |
@@ -406,7 +406,7 @@ D8-9 首版只覆盖对话输入/输出与异步任务入口，以下四处此�
 - 评测执行仍由 evalops 的 `scripts/09_run_mingjian.py` 驱动（`mingjian_http` 适配器，本地地址 `trust_env=False` 不走系统代理；经 nginx 暴露时 `base_url` 要带 `/mj` 前缀——根路径 `POST` 会命中 nginx 405，本轮实测踩过）；
 - 适配器契约实测（2026-12-17，对线上 `http://<host>/mj`）：create_session / send_message_contract / answer_non_empty / get_session / delete_session 全部通过，耗时 1.2s；
 - 明辨旧评测/裁判脚本（`e2e_eval.py` / `measure_tools_v2.py` / `orchestration_eval.py` / `robustness_eval.py` / `run_eval.py` / `baseline_eval.py` / `regression_gate.py`）已在文件头标注**归档**：仅保留作历史对照与本地排查，不再作为口径来源、不再进 CI；`scripts/security_eval.py --offline` 保留（确定性安全门控断言，不是质量评测）。
-- 🔴 **口径隔离**：历史文档/简历里的明辨 L1/L2/L3 数字（如 89.78%）来自归档的自研 judge 评测，**与 evalops 报告的确定性指标不是同一口径，禁止混用/相互比较**；新的质量结论一律以 evalops `evalops.v1` 报告为准。
+- 🔴 **口径隔离**：历史文档/对外材料里的明辨 L1/L2/L3 数字（如 89.78%）来自归档的自研 judge 评测，**与 evalops 报告的确定性指标不是同一口径，禁止混用/相互比较**；新的质量结论一律以 evalops `evalops.v1` 报告为准。
 
 ### 2) 门禁读 evalops 报告（`scripts/evalops_gate.py`）
 
