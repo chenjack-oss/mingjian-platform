@@ -167,7 +167,9 @@ def mark_interrupted(user_id: str, task_id: str, checkpoint_id: str,
 
 
 def list_for(user_id: str, limit: int = 50) -> List[Dict[str, Any]]:
-    return [_apply_stall(r) for r in repo.list_tasks(user_id, limit)]
+    # limit 收敛到 1~200：负数在 SQLite 的 LIMIT -1 语义是「不限制」，会一次拉全表
+    safe = max(1, min(int(limit), 200))
+    return [_apply_stall(r) for r in repo.list_tasks(user_id, safe)]
 
 
 def cancel(user_id: str, task_id: str) -> Dict[str, Any]:

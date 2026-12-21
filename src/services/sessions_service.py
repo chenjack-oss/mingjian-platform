@@ -45,9 +45,15 @@ def create_session(user_id: str, title: str, preferred_tier: str) -> Dict[str, A
             "thread_id": make_thread_id(user_id, sess["id"])}
 
 
-def list_sessions(user_id: str, status_filter: Optional[str] = None) -> Dict[str, Any]:
-    """当前用户会话列表（新→旧）；status_filter 为空则返回全部状态。"""
-    return {"sessions": serialize_rows(repo.list_sessions(user_id, status_filter))}
+SESSION_LIST_LIMIT_DEFAULT = 200
+SESSION_LIST_LIMIT_MAX = 500
+
+
+def list_sessions(user_id: str, status_filter: Optional[str] = None,
+                  limit: int = SESSION_LIST_LIMIT_DEFAULT) -> Dict[str, Any]:
+    """当前用户会话列表（新→旧，limit 收敛 1~500）；status_filter 为空则返回全部状态。"""
+    safe = max(1, min(int(limit), SESSION_LIST_LIMIT_MAX))
+    return {"sessions": serialize_rows(repo.list_sessions(user_id, status_filter, limit=safe))}
 
 
 def get_session_detail(user_id: str, session_id: str) -> Dict[str, Any]:

@@ -33,7 +33,7 @@
 
 | 项 | 现状 |
 |---|---|
-| 测试基线 | `pytest tests/` **428 项**（CI 全量通过）+ `python -m tests.run_scripts` **13/13**；每次改动走 PR → CI 绿 → squash 合并 |
+| 测试基线 | `pytest tests/` **431 项**（CI 全量通过）+ `python -m tests.run_scripts` **13/13**；每次改动走 PR → CI 绿 → squash 合并 |
 | 线上 | `http://<server-ip>/mj/`（nginx `/mj/` 反代）；`/health` 200 |
 | 观测栈 | Prometheus v2.55.1 + Alertmanager v0.27.0 + Grafana 11.4.0 常驻，9090/9093/3300 只绑 `127.0.0.1`（看板走 SSH 隧道）；5 组 8 条告警规则全 `health=ok`；`external_labels.env=production`；无外部通知通道（可见不可推送） |
 | 评测 | 明辨只留 HTTP 适配器，门禁读 evalops 真实报告（`evals/evalops_report_mingjian.json`，22 题分层子集，确定性指标，当前 🟢 pass；LLM judge 未校准不进 CI） |

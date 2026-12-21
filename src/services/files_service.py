@@ -23,10 +23,31 @@ from src.services.common import serialize_row, serialize_rows
 from src.services.errors import (BadRequestError, GoneError, NotFoundError,
                                  PayloadTooLargeError)
 
+LIST_LIMIT_DEFAULT = 200
+LIST_LIMIT_MAX = 500
+
+
+def _mb(n: int) -> str:
+    return f"{n / (1024 * 1024):.1f}MB"
+
+
+def storage_quota_state(user_id: str, used_bytes: Optional[int] = None) -> Dict[str, Any]:
+    """个人上传存储配额快照（used=files 表 size 求和；0 表示不限制）。"""
+    limit_mb = max(0, int(settings.storage_quota_mb))
+    limit_bytes = limit_mb * 1024 * 1024
+    used = int(repo.user_storage_bytes(user_id) if used_bytes is None else used_bytes)
+    unlimited = limit_bytes <= 0
+    return {
+        "used_bytes": used,
+        "limit_bytes": limit_bytes,
+        "remaining_bytes": None if unlimited else max(0, limit_bytes - used),
+        "unlimited": unlimited,
+    }
+
 
 def upload_file(user_id: str, session_id: str, filename: Optional[str],
                 data: bytes) -> Dict[str, Any]:
-    """保存上传文件：会话归属 → 大小上限 → 安全文件名 + 类型白名单 → 落盘 → 记录 + upload 用量。"""
+    """保存上传文件：会话归属 → 大小上限 → 类型白名单 → 个人存储配额 → 落盘 → 记录 + upload 用量。"""
     sessions_service.require_session(user_id, session_id)
 
     max_bytes = settings.max_upload_mb * 1024 * 1024
@@ -47,6 +68,17 @@ def upload_file(user_id: str, session_id: str, filename: Optional[str],
             + "：支持 txt / md / csv / json / pdf / docx / xlsx 等文档格式"
         )
 
+    # 个人存储总量配额：单文件有 50MB 上限，但此前可无限次上传 → 磁盘可被单个账号写满。
+    # 在落盘之前判断，超额直接 413，不写盘、不写 files 表、不记 upload 用量。
+    quota = storage_quota_state(user_id)
+    if not quota["unlimited"] and quota["used_bytes"] + len(data) > quota["limit_bytes"]:
+        remaining = max(0, quota["limit_bytes"] - quota["used_bytes"])
+        raise PayloadTooLargeError(
+            f"个人存储空间不足：已用 {_mb(quota['used_bytes'])}，剩余 {_mb(remaining)}，"
+            f"本次 {_mb(len(data))}，上限 {settings.storage_quota_mb}MB；"
+            "请删除不再需要的文件后重试"
+        )
+
     directory = Path(storage_dir(settings.storage_root, user_id, session_id))
     directory.mkdir(parents=True, exist_ok=True)
     fid = keys.new_id("file")
@@ -58,9 +90,17 @@ def upload_file(user_id: str, session_id: str, filename: Optional[str],
     return {"file": serialize_row(rec)}
 
 
-def list_files(user_id: str, session_id: Optional[str] = None) -> Dict[str, Any]:
-    """当前用户的上传文件（新→旧）；传 session_id 则只看该会话。"""
-    return {"files": serialize_rows(repo.list_files(user_id, session_id))}
+def list_files(user_id: str, session_id: Optional[str] = None,
+               limit: int = LIST_LIMIT_DEFAULT) -> Dict[str, Any]:
+    """当前用户的上传文件（新→旧，limit 收敛 1~500）；传 session_id 则只看该会话。
+
+    同时返回个人存储配额快照 `storage`（used/limit/remaining/unlimited）。
+    """
+    safe = max(1, min(int(limit), LIST_LIMIT_MAX))
+    return {
+        "files": serialize_rows(repo.list_files(user_id, session_id, limit=safe)),
+        "storage": storage_quota_state(user_id),
+    }
 
 
 def get_file_for_download(user_id: str, file_id: str) -> Dict[str, Any]:
