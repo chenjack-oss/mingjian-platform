@@ -4,6 +4,18 @@
 
 ## 已修复
 
+### 2026-12-21 · 第四十七轮：资源上限补齐——个人上传存储配额 + 列表接口 limit 收敛（P2，已修）
+- **问题核实（两处无界资源）**：
+  1. 上传只有「单文件 50MB」上限，但同一用户可无限次上传 → 单账号即可写满磁盘；`GET /v1/files` 也不返回已用/上限，用户与运维都看不见占用。
+  2. `/v1/sessions`、`/v1/files` 列表完全无 limit（无界拉全表）；`/v1/tasks?limit=-1` 在 SQLite 里 `LIMIT -1` 语义是「不限制」，绕过默认 50 条限制一次拉全表（`repo.list_tasks` 本身也不收敛）。
+- **修复**：
+  - `src/config.py`：新增 `storage_quota_mb`（env `MJ_STORAGE_QUOTA_MB`，默认 500，0=不限制）。
+  - `src/db/repo.py`：新增 `user_storage_bytes(user_id)`（`files.size` 按用户求和，跨会话累计）；`list_sessions` / `list_files` 增加可选 `limit`（默认 None 保持内部导出完整）。
+  - `src/services/files_service.py`：上传在落盘前校验「已用 + 本次 > 上限」→ 413 `个人存储空间不足…`（不写盘、不写 files 表、不记 upload 用量）；`storage_quota_state` 快照随 `GET /v1/files` 返回（`storage.used_bytes/limit_bytes/remaining_bytes/unlimited`，不受列表 limit 影响）；`list_files` limit 收敛 1~500。
+  - `src/services/sessions_service.py`：`list_sessions` limit 收敛 1~500（默认 200）；`src/tasks/dispatch.py` `list_for` limit 收敛 1~200（默认 50）；`src/api/server.py` 三个列表路由透传 limit。
+- **测试**：新增 `tests/test_storage_bounds.py` 3 条 —— ① 600KB 成功 → 再传 600KB 413 且不落盘/不写表/不记 upload 用量 → 他人不受影响（按用户隔离）→ 刚好填满边界允许 → 删除文件释放后恢复；② 配额 0 = 不限（unlimited/remaining=null）；③ 会话/文件/任务列表 limit=2 生效、limit=-1/0 收敛为 1 不再拉全表，且 `/v1/me/export` 仍完整导出 3 会话/3 文件/3 任务。全量 **431 项**（本地 430 passed + 1 项 `test_files_usage_memories_audit_services` 因本机 safe-delete shim `Path.unlink()` EPERM 中断，与第四十六轮同一已知本机环境问题；期望 CI 431 passed）+ 13/13 脚本自检。
+- **诚实边界**：配额只统计 `files` 表（上传原件），`write_document` 生成产物与磁盘残留不计入；判定在落盘前但非分布式预占（并发上传可瞬时略超）；历史超限账号不会被追溯清理，仅在下次上传时拦截；列表收敛后客户端如需更早数据需自行分页（当前默认 200 足够单机使用）。
+
 ### 2026-12-20 · 第四十六轮：入口拒绝顺序修复——超预算 429 不再先删掉/改写历史（P1，已修）
 - **问题核实（真实数据丢失路径）**：`send_message` / `stream_message` 都先调 `_prepare_message_request`（里面在输入闸门通过后直接 `sessions_service.apply_replay`：改用户消息正文 + 截断其后全部消息/反馈），**之后**才调 `_apply_budget`。当部门/应用预算触发 `block` 返回 429 时，历史回答与后续轮次已经被截断、原提问已被改写 —— 「被拒绝的请求仍然破坏了已有数据」，与 `sessions_service.py` 自己写的「顺序红线：校验全部完成后才能 apply_replay」相违背（此前只覆盖了档位/模型/输入闸门，漏了预算这一道）。
 - **修复**（`src/api/server.py`）：`_prepare_message_request` 改为**只做非破坏性校验**（会话归属 / 重放解析 / 档位 / effort / 模型 / 输入闸门），不再写库，返回值多带 `edit_content`；新增 `_commit_replay(user, session_id, replay_id, edit_content)` 专职提交破坏性变更；同步与流式两个路由都在 `_apply_budget` 之后调用它。`/v1/tasks` 本来就在预算判定后才派发，无需改动。
@@ -466,6 +478,7 @@
 - [x] P2 **.env.example / 部署文档补 LOCAL_INDEX_DIR 与百炼变量说明**：已修（第十四轮，`deploy/CD_DEPLOY.md` 新增服务端环境变量要点并修正过时测试数）。
 - [x] P1 **预检索阈值与多语言/短追问**：短追问已支持合并上一轮问题检索 + 继承上一轮证据（第七轮）；阈值 0.60 回归已覆盖电池/无关问题/追问场景，更多问句可继续补。
 - [x] P2 **预检索命中但仍调 kb-analyst 的浪费**：已修（第十四轮，探针 `prefetched` 标记 + `meta.evidence.redundant_task` + Prometheus 指标 + usage `waste:kb_prefetch_task`）。
+- [x] P2 **资源上限（个人存储配额 + 列表 limit 收敛）**：已修（第四十七轮，`MJ_STORAGE_QUOTA_MB` 默认 500MB 超额 413 不落盘；`/v1/files` 返回 `storage` 快照；会话/文件/任务列表 limit 收敛，负数不再等价无限制；新增 `tests/test_storage_bounds.py` 3 条）。
 - [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。
 - [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。
 - [x] P1 **部门/组织树管理**：已修（第十二轮，部门 CRUD/移动子树/成员归部门/审计 + 组织页部门树）。

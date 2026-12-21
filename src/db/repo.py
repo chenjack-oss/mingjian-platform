@@ -204,11 +204,15 @@ def get_session(user_id: str, session_id: str) -> Dict[str, Any]:
     return row
 
 
-def list_sessions(user_id: str, status: Optional[str] = "active") -> List[Dict[str, Any]]:
+def list_sessions(user_id: str, status: Optional[str] = "active",
+                  limit: Optional[int] = None) -> List[Dict[str, Any]]:
     stmt = sessions.select().where(sessions.c.user_id == user_id)
     if status:
         stmt = stmt.where(sessions.c.status == status)
-    return db.fetch_all(stmt.order_by(sessions.c.updated_at.desc()))
+    stmt = stmt.order_by(sessions.c.updated_at.desc())
+    if limit is not None:
+        stmt = stmt.limit(max(1, int(limit)))
+    return db.fetch_all(stmt)
 
 
 def update_session(user_id: str, session_id: str, **fields) -> Dict[str, Any]:
@@ -516,11 +520,26 @@ def get_file(user_id: str, file_id: str) -> Dict[str, Any]:
     return row
 
 
-def list_files(user_id: str, session_id: Optional[str] = None) -> List[Dict[str, Any]]:
+def list_files(user_id: str, session_id: Optional[str] = None,
+               limit: Optional[int] = None) -> List[Dict[str, Any]]:
     stmt = files.select().where(files.c.user_id == user_id)
     if session_id:
         stmt = stmt.where(files.c.session_id == session_id)
-    return db.fetch_all(stmt.order_by(files.c.created_at.desc()))
+    stmt = stmt.order_by(files.c.created_at.desc())
+    if limit is not None:
+        stmt = stmt.limit(max(1, int(limit)))
+    return db.fetch_all(stmt)
+
+
+def user_storage_bytes(user_id: str) -> int:
+    """当前用户 files 表记录占用总字节数（跨会话累计；用于存储配额判定）。"""
+    row = db.fetch_one(
+        sa.select(sa.func.coalesce(sa.func.sum(files.c.size), 0))
+        .where(files.c.user_id == user_id)
+    )
+    if row is None:
+        return 0
+    return int(list(row.values())[0] or 0)
 
 
 def delete_file(user_id: str, file_id: str) -> Dict[str, Any]:

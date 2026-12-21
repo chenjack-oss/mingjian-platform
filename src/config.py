@@ -318,6 +318,9 @@ class Settings:
     # 文件存储根目录；实际落盘路径 = {storage_root}/{user_id}/{session_id}/{file_id}_{filename}
     storage_root: str = "./.data/files"
     max_upload_mb: int = 50
+    # 单用户上传文件总量上限（MB）；0 = 不限制。单文件上限之外再按用户封顶，
+    # 防止反复上传把磁盘写满（files 表 size 求和，不含 write_document 产物）。
+    storage_quota_mb: int = 500
 
     @classmethod
     def load(cls) -> "Settings":
@@ -388,6 +391,7 @@ class Settings:
             llm_price_output_per_million=float(_env("MJ_LLM_PRICE_OUTPUT_PER_MILLION", "13.5")),
             storage_root=_env("MJ_STORAGE_ROOT", "./.data/files"),
             max_upload_mb=_env_int("MJ_MAX_UPLOAD_MB", 50),
+            storage_quota_mb=_env_int("MJ_STORAGE_QUOTA_MB", 500),
             redis_url=_env("MJ_REDIS_URL", _env("REDIS_URL", "")),
             redis_timeout=float(_env("MJ_REDIS_TIMEOUT", "0.5")),
             redis_cooldown=_env_int("MJ_REDIS_COOLDOWN", 10),

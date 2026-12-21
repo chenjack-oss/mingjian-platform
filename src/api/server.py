@@ -945,9 +945,10 @@ async def create_session(body: CreateSessionIn, user: Dict = Depends(auth.curren
 
 
 @app.get("/v1/sessions")
-async def list_sessions(status_filter: Optional[str] = None,
+async def list_sessions(status_filter: Optional[str] = None, limit: int = 200,
                         user: Dict = Depends(auth.current_user)):
-    return sessions_service.list_sessions(user["id"], status_filter)
+    """会话列表（limit 收敛 1~500，默认 200，防止无界拉全表）。"""
+    return sessions_service.list_sessions(user["id"], status_filter, limit=limit)
 
 
 @app.get("/v1/sessions/{session_id}")
@@ -1253,6 +1254,7 @@ async def create_task(body: CreateTaskIn, user: Dict = Depends(rate_limit),
 @app.get("/v1/tasks")
 async def list_tasks(limit: int = 50, user: Dict = Depends(auth.current_user)):
     # 列表不返回 result：一份调研报告几千字，列 50 条能把响应体撑到几 MB
+    # limit 收敛 1~200 在 tasks.list_for 内完成（防负数被 SQLite 当「不限制」拉全表）
     return {"tasks": [tasks.public(r, with_result=False)
                       for r in tasks.list_for(user["id"], limit)]}
 
@@ -1338,10 +1340,10 @@ async def upload_file(session_id: str, file: UploadFile = File(...),
 
 
 @app.get("/v1/files")
-async def list_files(session_id: Optional[str] = None,
+async def list_files(session_id: Optional[str] = None, limit: int = 200,
                      user: Dict = Depends(auth.current_user)):
-    """当前用户的上传文件列表（可按会话过滤）。"""
-    return files_service.list_files(user["id"], session_id)
+    """当前用户的上传文件列表（可按会话过滤；limit 收敛 1~500；含个人存储配额快照）。"""
+    return files_service.list_files(user["id"], session_id, limit=limit)
 
 
 @app.get("/v1/files/{file_id}/download")

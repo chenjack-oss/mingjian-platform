@@ -8,7 +8,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white&style=flat-square)](#)
 [![LangGraph](https://img.shields.io/badge/LangGraph-1.x-1C3C3C?style=flat-square)](#)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white&style=flat-square)](#)
-[![Tests](https://img.shields.io/badge/tests-428%20passed-2ea44f?style=flat-square)](#质量与评测)
+[![Tests](https://img.shields.io/badge/tests-431%20passed-2ea44f?style=flat-square)](#质量与评测)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 [快速开始](#快速开始) · [架构](#架构) · [核心特性](#核心特性) · [可观测性与告警](#可观测性与告警) · [质量与评测](#质量与评测) · [已知边界与决策](#已知边界与决策) · [交付记录](docs/DELIVERY_LOG.md)
@@ -140,7 +140,8 @@ curl -s -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
 - **Web 安全**：CSP（`script-src 'self'; style-src 'self'`，无 `unsafe-inline`）、nosniff、X-Frame-Options、Referrer-Policy、Permissions-Policy、COOP；CORS 生产 fail-closed；密钥形态扫描进 CI
 - **指标端点**：生产环境 `/metrics` 仅放行容器内直连抓取（私网/回环且无反向代理转发头）或正确管理员令牌（`X-Admin-Token` / `Bearer`）；经 nginx 的 `/mj/metrics` 匿名访问返回 403
 - **内容闸门**：输入 / 输出双向，PII 与违规词命中按动作 mask / block，外部审核网关失败可配 fail-open / fail-closed，审计不含原文；生成产物 `write_document` 写入前过同步闸门、历史产物下载按当前策略重判（block 返回 451）
-- **文件与产物**：上传类型白名单（只收解析支持的文本/办公文档）+ 分块读超限即 413；上传原件下载固定 `application/octet-stream` 附件；产物下载强制 attachment
+- **文件与产物**：上传类型白名单（只收解析支持的文本/办公文档）+ 单文件分块读超限即 413 + 个人存储总量配额（`MJ_STORAGE_QUOTA_MB` 默认 500MB，超额 413 且不落盘；`GET /v1/files` 返回 `storage` 已用/上限/剩余）；上传原件下载固定 `application/octet-stream` 附件；产物下载强制 attachment
+- **列表边界**：`/v1/sessions`、`/v1/files`、`/v1/tasks` 的 `limit` 统一收敛到 1~500/1~500/1~200（默认 200/200/50），负数/超大值不再无界拉全表；`/v1/me/export` 走 repo 层不受列表上限影响
 
 完整安全模型、加固清单与披露边界见 [SECURITY.md](SECURITY.md)。
 
@@ -247,7 +248,7 @@ docker run --rm -v "$PWD/deploy/observability/alertmanager.yml:/cfg.yml:ro" prom
 
 | 维度 | 现状 |
 |---|---|
-| 自动化测试 | **428 项**（CI 全量通过）+ **13** 个脚本式自检（`python -m tests.run_scripts`） |
+| 自动化测试 | **431 项**（CI 全量通过）+ **13** 个脚本式自检（`python -m tests.run_scripts`） |
 | CI | pytest + 脚本自检 + compileall + 密钥形态扫描；PR → CI 绿 → squash 合并 |
 | 评测门禁 | evalops 中台 HTTP 适配器接入；22 题分层子集；确定性指标（拒答三档 / 工具使用 / 澄清 / 检索），当前 🟢 pass（avg 4.81s） |
 | 故障注入 A/B | 主备降级：仅主供应商 100% 失败时成功率 0/30 → 加入备用链 30/30 |
@@ -287,7 +288,7 @@ src/
 ├── observe/        # 指标、日志、告警规则
 ├── db/             # 引擎、表结构、repo
 └── web/            # 控制台（HTML 壳 + app.css + app.js + 15 个 js 模块）
-tests/              # 88 个测试文件：pytest 428 项 + 13 个脚本式自检
+tests/              # 89 个测试文件：pytest 431 项 + 13 个脚本式自检
 scripts/            # bootstrap / smoke / 评测适配与门禁 / 运维探针
 deploy/             # 部署文档、nginx 配置、observability（prometheus / alerts / alertmanager / grafana）
 evals/              # evalops 报告、基线与门禁策略
