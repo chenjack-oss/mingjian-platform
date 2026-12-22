@@ -45,14 +45,56 @@ _TEXT_EXTS = {
 SUPPORTED_UPLOAD_EXTS = frozenset(_TEXT_EXTS | {".pdf", ".docx", ".xlsx", ".xlsm", ".xls"})
 
 _SAFE_NAME = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff._-]+")
+# 上传文件名里文件系统不允许的字符（含控制字符）：统一替换为 `_`，跨 Linux/Windows 一致。
+# 注意与 `_safe_filename` 不同：上传保留用户原文件名（含空格/日文等），只清不可用字符。
+_BAD_UPLOAD_CHARS = re.compile(r'[\x00-\x1f\x7f\\/:*?"<>|]+')
 # 上传文件落盘名 = f_<16位hex>_<原文件名>（见 api/server.py upload_file）。
 # 产物扫描/下载接口必须用它把「用户上传的 .md」排除掉，否则会被当成系统生成的文档。
 _UPLOAD_NAME_RE = re.compile(r"^f_[0-9a-f]{16}_")
+# 单个路径分量在 Linux ext4/XFS 与 Windows NTFS 上的上限都是 255（字节/字符）。
+# 落盘名还带 `f_<16hex>_` 前缀（19 字节），故用户文件名控制 180 字节以内留足余量。
+MAX_UPLOAD_NAME_BYTES = 180
+# 产物文件名（_safe_filename）：120 字节 + 追加 `.md` / `_v2.md` 后缀仍远小于 255。
+MAX_ARTIFACT_NAME_BYTES = 120
 
 
 def is_uploaded_name(name: str) -> bool:
     """判断一个落盘文件名是不是用户上传的文件（而非 write_document 产物）。"""
     return bool(_UPLOAD_NAME_RE.match(name or ""))
+
+
+def _cut_utf8(text: str, max_bytes: int) -> str:
+    """按 UTF-8 字节数截断（不劈开多字节字符）。
+
+    为什么必须按字节：Linux ext4 文件名上限是 **255 字节** 而非 255 字符 ——
+    120 个汉字 = 360 字节，按字符截断在 Windows 本地看着没事（NTFS 按字符），
+    到服务器上 write_bytes 直接 OSError ENAMETOOLONG → 500。
+    """
+    raw = (text or "").encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text or ""
+    return raw[:max(0, max_bytes)].decode("utf-8", errors="ignore")
+
+
+def sanitize_upload_name(filename: str = "") -> str:
+    """上传文件名规范化：basename → 非法/控制字符替换 → 保留扩展名并限制 UTF-8 字节数。
+
+    2026-12-22 审查：此前只做 basename，长中文文件名（如 240 个汉字）落盘名超过
+    Linux ext4 255 字节上限 → path.write_bytes 抛 OSError 未捕获 → 上传接口 500。
+    """
+    base = os.path.basename((filename or "").replace("\\", "/")).strip()
+    base = _BAD_UPLOAD_CHARS.sub("_", base).strip()
+    if base in ("", ".", ".."):
+        base = "unnamed"
+    stem, ext = os.path.splitext(base)
+    # 扩展名超过 16 字节视为异常（不是正常后缀），丢弃以免截断后白名单误判
+    if len(ext.encode("utf-8")) > 16:
+        stem, ext = base, ""
+    if len(base.encode("utf-8")) <= MAX_UPLOAD_NAME_BYTES:
+        return base
+    budget = MAX_UPLOAD_NAME_BYTES - len(ext.encode("utf-8"))
+    stem = _cut_utf8(stem, budget).rstrip() or "file"
+    return stem + ext
 
 
 def _safe_filename(name: str) -> str:
@@ -61,10 +103,18 @@ def _safe_filename(name: str) -> str:
     先统一把反斜杠换成 `/` 再取 basename：os.path.basename 在 Linux 上**不认**
     Windows 分隔符，`C:\\Windows\\System32\\x` 会整串留下（CI Linux 实测踩到，
     本地 Windows 跑同一断言却是绿的）—— 跨平台行为必须一致。
+    截断按 UTF-8 字节（`MAX_ARTIFACT_NAME_BYTES`）而不是字符，避免长中文名在
+    Linux 上超过 255 字节上限导致写盘 OSError。
     """
     base = os.path.basename((name or "").replace("\\", "/")).strip()
     base = _SAFE_NAME.sub("_", base)
-    return base[:120] or "untitled.md"
+    if len(base.encode("utf-8")) > MAX_ARTIFACT_NAME_BYTES:
+        stem, ext = os.path.splitext(base)
+        if len(ext.encode("utf-8")) > 16:
+            stem, ext = base, ""
+        stem = _cut_utf8(stem, MAX_ARTIFACT_NAME_BYTES - len(ext.encode("utf-8")))
+        base = stem + ext
+    return base or "untitled.md"
 
 
 def _session_dir() -> Path:

@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from src.capabilities.files import SUPPORTED_UPLOAD_EXTS
+from src.capabilities.files import SUPPORTED_UPLOAD_EXTS, sanitize_upload_name
 from src.config import settings
 from src.db import repo
 from src.identity import keys
@@ -54,10 +54,11 @@ def upload_file(user_id: str, session_id: str, filename: Optional[str],
     if len(data) > max_bytes:
         raise PayloadTooLargeError(f"文件超过 {settings.max_upload_mb}MB 上限")
 
-    # 文件名只取 basename，防止 ../../ 这类路径穿越写进存储路径。
-    # 统一把反斜杠换成 `/`：Linux 上 os.path.basename 不认 Windows 分隔符
-    # （浏览器/客户端传 `C:\dir\a.pdf` 时整串会被当作文件名留下）。
-    safe_name = os.path.basename((filename or "unnamed").replace("\\", "/")) or "unnamed"
+    # 文件名规范化统一在 capabilities.files.sanitize_upload_name：
+    # 取 basename（防 ../../ 路径穿越，统一反斜杠以兼容 Windows 客户端路径）、
+    # 替换控制字符与文件系统保留字符、并按 UTF-8 字节限制长度（避免长中文名在
+    # Linux ext4 255 字节上限处写盘 OSError → 500）。
+    safe_name = sanitize_upload_name(filename or "unnamed")
     # 类型白名单：只收解析链路支持的类型（文本/办公文档）。不在白名单 → 400（不落盘），
     # 避免 png/exe/zip 这类「存得进、读不了」的文件占存储，也避免下载时按后缀猜 Content-Type。
     # 大小检查放在类型检查之前：超大文件优先按 413 处理（与既有行为/测试口径一致）。

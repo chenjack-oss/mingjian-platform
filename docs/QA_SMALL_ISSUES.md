@@ -4,6 +4,14 @@
 
 ## 已修复
 
+### 2026-12-22 · 第四十八轮：长文件名/非法字符上传 500 修复（上传文件名按 UTF-8 字节收敛，P2，已修）
+- **问题核实（实测复现）**：上传文件名只做 `os.path.basename`，不限制长度也不清非法字符。Linux ext4 单路径分量上限是 **255 字节**（不是 255 字符），落盘名还带 `f_<16位hex>_` 前缀（19 字节）——几十个汉字即超限，`Path.write_bytes` 抛 `OSError` 未捕获 → 上传接口 **500 Internal Server Error**（本机 Windows 以 240 个汉字文件名复现 500；按字节换算 Linux 上约 85 个汉字即触发）。控制字符与 `\ / : * ? " < > |` 也原样进入落盘名与下载头。产物名 `_safe_filename` 同样按字符截 120 位，长中文名在 Linux 上仍可能超 255 字节。
+- **修复**：
+  - `src/capabilities/files.py`：新增 `sanitize_upload_name()`（basename → 控制字符/文件系统保留字符替换为 `_` → 保留扩展名按 UTF-8 字节截断到 `MAX_UPLOAD_NAME_BYTES=180`，不足则截 stem 并保留 ext；`.`/`..`/空名回退 `unnamed`）与 `_cut_utf8()`；`_safe_filename`（产物名）改按 UTF-8 字节截断到 `MAX_ARTIFACT_NAME_BYTES=120` 且保留扩展名（避免截掉 `.md`）。
+  - `src/services/files_service.py`：`upload_file` 改用 `sanitize_upload_name`（替换原 `os.path.basename`），路径穿越防护与扩展名白名单判定保持不变。
+- **测试**：新增 `tests/test_upload_filename.py` 3 条 —— ① 240 汉字长文件名上传 200（修复前 500）、落盘名总字节 < 255、可下载且 DB 记录名一致；② 控制字符/保留字符清理、Windows 路径取 basename、`..`/空名回退、普通短名不变；③ `_safe_filename` 长中文名按字节截断且保留 `.md`、追加 `_v2.md` 仍 < 255 字节。全量 **434 项**（本地 433 passed + 1 项 `test_files_usage_memories_audit_services` 因本机 safe-delete shim `Path.unlink()` EPERM 中断，已单跑确认同一环境问题、与本次改动无关；期望 CI 434 passed）+ 13/13 脚本自检。
+- **诚实边界**：修复只保证**落盘安全**，超长文件名会被截断后保存（返回值 `filename` 是截断后的名字，客户端应以响应为准）；已存在历史记录中的异常长文件名不追溯改名；`write_document` 的 `title`/正文不受影响。
+
 ### 2026-12-21 · 第四十七轮：资源上限补齐——个人上传存储配额 + 列表接口 limit 收敛（P2，已修）
 - **问题核实（两处无界资源）**：
   1. 上传只有「单文件 50MB」上限，但同一用户可无限次上传 → 单账号即可写满磁盘；`GET /v1/files` 也不返回已用/上限，用户与运维都看不见占用。
