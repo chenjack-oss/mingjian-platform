@@ -31,14 +31,62 @@ def _mb(n: int) -> str:
     return f"{n / (1024 * 1024):.1f}MB"
 
 
-def storage_quota_state(user_id: str, used_bytes: Optional[int] = None) -> Dict[str, Any]:
-    """个人上传存储配额快照（used=files 表 size 求和；0 表示不限制）。"""
+def artifact_storage_bytes(user_id: str) -> int:
+    """用户目录下**非上传原件**的磁盘占用（write_document 生成的 .md 产物等）。
+
+    2026-12-23 审查：存储配额此前只统计 files 表（上传原件），产物不在任何配额里 ——
+    `write_document` 可无限次落盘，`used_bytes` 恒为 0，单账号同样能把磁盘写满。
+    口径：遍历 storage_root/<user_id>/ 下全部文件，排除 files 表已登记的上传原件
+    （按解析后的绝对路径比对），其余一律算作产物占用（含磁盘残留的旧产物）。
+    目录不存在 / 无权限读取时返回 0（不因统计失败阻断业务）。
+    """
+    root = Path(settings.storage_root) / user_id
+    if not user_id or not root.is_dir():
+        return 0
+    recorded = set()
+    try:
+        for rec in repo.list_files(user_id):
+            sp = rec.get("storage_path")
+            if sp:
+                try:
+                    recorded.add(str(Path(sp).resolve()))
+                except OSError:
+                    pass
+    except Exception:               # noqa: BLE001 无 DB 上下文（脚本自检）按无上传原件处理
+        recorded = set()
+    total = 0
+    try:
+        for p in root.rglob("*"):
+            if not p.is_file():
+                continue
+            try:
+                rp = str(p.resolve())
+                if rp in recorded:
+                    continue
+                total += p.stat().st_size
+            except OSError:
+                continue
+    except OSError:
+        return total
+    return total
+
+
+def storage_quota_state(user_id: str) -> Dict[str, Any]:
+    """个人存储配额快照：used = 上传原件（files 表）+ 生成产物（磁盘，排除上传原件）。
+
+    返回里同时给出 upload_bytes / artifact_bytes 分解，便于用户看清占用来源；
+    used_bytes 是两者之和（配额判定用这个数）。0 表示不限制。
+    """
     limit_mb = max(0, int(settings.storage_quota_mb))
     limit_bytes = limit_mb * 1024 * 1024
-    used = int(repo.user_storage_bytes(user_id) if used_bytes is None else used_bytes)
+    upload = int(repo.user_storage_bytes(user_id))
+    artifact = artifact_storage_bytes(user_id)
+    used = upload + artifact
     unlimited = limit_bytes <= 0
     return {
         "used_bytes": used,
+        "upload_bytes": upload,
+        "artifact_bytes": artifact,
         "limit_bytes": limit_bytes,
         "remaining_bytes": None if unlimited else max(0, limit_bytes - used),
         "unlimited": unlimited,
@@ -75,9 +123,10 @@ def upload_file(user_id: str, session_id: str, filename: Optional[str],
     if not quota["unlimited"] and quota["used_bytes"] + len(data) > quota["limit_bytes"]:
         remaining = max(0, quota["limit_bytes"] - quota["used_bytes"])
         raise PayloadTooLargeError(
-            f"个人存储空间不足：已用 {_mb(quota['used_bytes'])}，剩余 {_mb(remaining)}，"
-            f"本次 {_mb(len(data))}，上限 {settings.storage_quota_mb}MB；"
-            "请删除不再需要的文件后重试"
+            f"个人存储空间不足：已用 {_mb(quota['used_bytes'])}"
+            f"（上传 {_mb(quota['upload_bytes'])} + 生成产物 {_mb(quota['artifact_bytes'])}），"
+            f"剩余 {_mb(remaining)}，本次 {_mb(len(data))}，上限 {settings.storage_quota_mb}MB；"
+            "请删除不再需要的文件或会话后重试"
         )
 
     directory = Path(storage_dir(settings.storage_root, user_id, session_id))

@@ -4,6 +4,20 @@
 
 ## 已修复
 
+### 2026-12-23 · 第四十九轮：配额与导出口径对称——生成产物计入存储配额 + 导出截断显式标注（P2，已修）
+- **问题核实（实测复现）**：
+  1. **产物绕过存储配额**：`storage_quota_state` 只统计 `files` 表（上传原件），`write_document` 落的 `.md` 产物完全不在配额里。1MB 配额下连写两份 ~750KB 产物均成功，`used_bytes` 恒为 0；也能「先写产物把盘占满再用剩余额度上传」或反向绕过。快照里也看不出占用来源（上传 vs 产物）。
+  2. **导出静默截断**：`/v1/me/export` 对 tasks(1000)/entities(2000)/memories(1000)/feedback(500) 有单次上限，但超出时不作任何标记 —— 实测 1005 条记忆只导出 1000 条、响应里看不出；而 `/v1/me/purge` 会把 1005 条全删，导出与清空对不上账。另外 `counts` 里没有 `memories`（数据里有、计数里没有）。
+- **修复**：
+  - `src/services/files_service.py`：新增 `artifact_storage_bytes(user_id)`（遍历 `storage_root/<uid>/`，排除 `files` 表已登记的**上传原件**，其余一律计为产物占用，含历史残留）；`storage_quota_state` 改为 `used_bytes = upload_bytes + artifact_bytes` 并返回两项分解；上传超限 413 文案带分解。
+  - `src/capabilities/files.py`：新增 `_quota_exceeded_state`，`write_document` 在内容闸门之后、落盘之前校验配额 —— 超限返回 `ok=False / quota_exceeded=True` 与明确原因（不落盘、不计入占用）；无用户上下文或 DB 不可用（脚本自检）时不拦。
+  - `src/db/repo.py`：新增 `export_totals(user_id)`（tasks/entities/memories/feedback 真实总行数）。
+  - `src/services/data_service.py`：`EXPORT_LIMITS` 常量化；`counts` 补 `memories`；新增 `totals`（真实总数）、`truncated`（仅被截断的集合：`{exported, total, limit}`）、`export_limits`；被截断时 `note` 追加明确说明，未截断时 `truncated == {}`、`totals == counts`。
+  - 前端：`account.js` 导出提示补「记忆」条数与截断告警（列出各集合已导出/总数/上限）；新增 `renderMeStorage()` 在个人空间数据面板展示「已用 / 上限（上传 + 生成产物）· 剩余 · 共用配额」，`ops.js renderMe` 进个人空间即刷新、清空/导出后也刷新；`index_v2.html` 面板补 `#meStorage` 与截断说明。
+- **测试**：新增 `tests/test_storage_export_symmetry.py` 4 条 —— ① 产物计入 `artifact_bytes`/`used_bytes`、剩余额度反映、再写超限被拒且不落盘不计占用、上传与产物共用额度（413 带分解）、额度内小文件可传、按用户隔离；② 删会话/一键清空后产物占用归零且配额恢复；③ 上限压到 1 条触发四类同时截断：`counts.memories` 存在、`totals` 为真实总数、`truncated` 明细与 `note` 文案、未超限时 `truncated == {}` 且 `totals == counts`；④ 前端契约（`meStorage`/`renderMeStorage`/`upload_bytes`/`artifact_bytes`/`d.truncated`/`c.memories`/截断与共用配额文案）。`tests/test_data_governance.py` 既有 counts 断言补 `memories` 并加 `totals == counts`、`truncated == {}`。全量 **438 项**（本地 437 passed + 1 项 `test_files_usage_memories_audit_services` 因本机 safe-delete shim `Path.unlink()` EPERM 中断，与第四十六/四十七/四十八轮同一已知本机环境问题；期望 CI 438 passed）+ 13/13 脚本自检。
+- **实测**：本地 8765 + Edge headless 登录 `ui_key` 进个人空间：`个人存储：已用 20.2KB / 500.0MB（上传 5.3KB + 生成产物 14.9KB）· 剩余 500.0MB（产物与上传共用同一配额）`；点导出下载 JSON 含 `counts/totals/truncated/export_limits`，提示含「记忆 1」，无 console error。
+- **诚实边界**：配额只按 `storage_root/<uid>/` 磁盘实占统计，不含 DB/checkpoint/向量库占用；产物统计为每次请求现场遍历该用户目录（当前单机规模毫秒级，超大目录未做缓存）；产物无单独删除入口，随会话删除/一键清空释放；非分布式预占，并发写入可瞬时略超；导出上限值未调大（只把截断显式化），超限用户仍需分批获取或增大上限；历史残留产物会立即计入占用，可能让已靠近上限的账号下一次上传/写文档被拦。
+
 ### 2026-12-22 · 第四十八轮：长文件名/非法字符上传 500 修复（上传文件名按 UTF-8 字节收敛，P2，已修）
 - **问题核实（实测复现）**：上传文件名只做 `os.path.basename`，不限制长度也不清非法字符。Linux ext4 单路径分量上限是 **255 字节**（不是 255 字符），落盘名还带 `f_<16位hex>_` 前缀（19 字节）——几十个汉字即超限，`Path.write_bytes` 抛 `OSError` 未捕获 → 上传接口 **500 Internal Server Error**（本机 Windows 以 240 个汉字文件名复现 500；按字节换算 Linux 上约 85 个汉字即触发）。控制字符与 `\ / : * ? " < > |` 也原样进入落盘名与下载头。产物名 `_safe_filename` 同样按字符截 120 位，长中文名在 Linux 上仍可能超 255 字节。
 - **修复**：
@@ -487,6 +501,8 @@
 - [x] P1 **预检索阈值与多语言/短追问**：短追问已支持合并上一轮问题检索 + 继承上一轮证据（第七轮）；阈值 0.60 回归已覆盖电池/无关问题/追问场景，更多问句可继续补。
 - [x] P2 **预检索命中但仍调 kb-analyst 的浪费**：已修（第十四轮，探针 `prefetched` 标记 + `meta.evidence.redundant_task` + Prometheus 指标 + usage `waste:kb_prefetch_task`）。
 - [x] P2 **资源上限（个人存储配额 + 列表 limit 收敛）**：已修（第四十七轮，`MJ_STORAGE_QUOTA_MB` 默认 500MB 超额 413 不落盘；`/v1/files` 返回 `storage` 快照；会话/文件/任务列表 limit 收敛，负数不再等价无限制；新增 `tests/test_storage_bounds.py` 3 条）。
+- [x] P2 **产物存储配额 + 配额快照分解**：已修（第四十九轮，`storage_quota_state` = 上传原件 + 生成产物，`write_document` 落盘前校验超限拒写不落盘，`/v1/files` 的 `storage` 返回 `upload_bytes`/`artifact_bytes`/`remaining_bytes`，删会话/清空即释放；个人空间面板展示占用与分解）。
+- [x] P2 **导出截断显式化（`/v1/me/export`）**：已修（第四十九轮，`counts` 补 `memories`；新增 `totals` 真实总数、`truncated` 明细 `{exported,total,limit}`、`export_limits`；`note` 与前端导出提示明确告警；未截断时 `truncated == {}`）。
 - [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。
 - [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。
 - [x] P1 **部门/组织树管理**：已修（第十二轮，部门 CRUD/移动子树/成员归部门/审计 + 组织页部门树）。

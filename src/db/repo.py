@@ -1261,6 +1261,30 @@ def list_entities(owner_id: str, limit: int = 1000) -> List[Dict[str, Any]]:
         .limit(max(1, min(limit, 5000))))
 
 
+def export_totals(user_id: str) -> Dict[str, int]:
+    """数据导出用：有单次条数上限的集合的真实总行数。
+
+    为什么需要：`/v1/me/export` 对 tasks/entities/memories/feedback 有单次导出上限
+    （避免一次导出把内存/响应打爆），但此前超出上限是**静默截断** —— 用户看到
+    counts.memories=1000 以为是全部，而「清空」会把 1200 条全删掉，导出与清空对不上账。
+    导出侧拿 totals 与 counts 比对，把被截断的集合显式标出来。
+    """
+    return {
+        "tasks": _count_rows(tasks, tasks.c.user_id == user_id),
+        "entities": _count_rows(entities, entities.c.owner_id == user_id),
+        "memories": _count_rows(
+            memories, memories.c.owner_id == user_id, memories.c.scope == "user"),
+        "feedback": _count_rows(feedback, feedback.c.user_id == user_id),
+    }
+
+
+def _count_rows(table, *conds) -> int:
+    row = db.fetch_one(sa.select(sa.func.count()).select_from(table).where(*conds))
+    if row is None:
+        return 0
+    return int(list(row.values())[0] or 0)
+
+
 def _prune_orphan_entities(owner_id: str) -> int:
     """删除 owner 名下不再被任何记忆引用的实体（派生残留治理）。
 

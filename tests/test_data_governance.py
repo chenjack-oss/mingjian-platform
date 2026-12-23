@@ -220,7 +220,9 @@ def test_me_export_contains_only_own_data_without_secrets_or_paths():
         assert data["user"]["id"] == uid
         assert "api_key_hash" not in data["user"] and "prev_key_hash" not in data["user"]
         assert data["counts"] == {"sessions": 1, "messages": 2, "files": 1,
-                                  "feedback": 1, "tasks": 1, "entities": 1}
+                                  "feedback": 1, "memories": 1, "tasks": 1, "entities": 1}
+        # 2026-12-23 补口径：totals 与 counts 一致、未被截断时 truncated 为空
+        assert data["totals"] == data["counts"] and data["truncated"] == {}
         assert len(data["sessions"]) == 1 and data["sessions"][0]["session"]["id"] == sid
         contents = [mm["content"] for mm in data["sessions"][0]["messages"]]
         assert contents == ["甲的问题", "甲的回答"]

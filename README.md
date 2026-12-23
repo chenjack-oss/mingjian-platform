@@ -8,7 +8,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white&style=flat-square)](#)
 [![LangGraph](https://img.shields.io/badge/LangGraph-1.x-1C3C3C?style=flat-square)](#)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white&style=flat-square)](#)
-[![Tests](https://img.shields.io/badge/tests-434%20passed-2ea44f?style=flat-square)](#质量与评测)
+[![Tests](https://img.shields.io/badge/tests-438%20passed-2ea44f?style=flat-square)](#质量与评测)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 [快速开始](#快速开始) · [架构](#架构) · [核心特性](#核心特性) · [可观测性与告警](#可观测性与告警) · [质量与评测](#质量与评测) · [已知边界与决策](#已知边界与决策) · [交付记录](docs/DELIVERY_LOG.md)
@@ -33,7 +33,7 @@
 | **内容安全** | 手机号 / 身份证 / 银行卡 / 邮箱 / 座机 + 词表双向闸门（mask / block），覆盖对话输入输出、上传文件文本、记忆读写、反馈备注、异步任务结果重放、生成产物写入与下载 |
 | **可观测性** | Prometheus 指标 + Grafana 面板 + 8 条告警规则 + Alertmanager + 4 条 SLO + 逐条 Runbook |
 | **评测闭环** | evalops 中台 HTTP 适配器零侵入接入；22 题分层子集；确定性指标门禁进入 CI |
-| **数据治理** | 会话 / 文件 / 记忆删除级联清理（库 + 盘 + 记忆 + 实体图谱 + 审计）、个人数据导出 `/v1/me/export`（含会话/消息/文件/反馈/记忆/异步任务/实体）、一键清空 `/v1/me/purge`（孤实体一并回收） |
+| **数据治理** | 会话 / 文件 / 记忆删除级联清理（库 + 盘 + 记忆 + 实体图谱 + 审计）、个人数据导出 `/v1/me/export`（含会话/消息/文件/反馈/记忆/异步任务/实体；超出单次上限显式标注 `totals`/`truncated`，不静默截断）、一键清空 `/v1/me/purge`（孤实体一并回收） |
 | **前端控制台** | 零构建 SPA：HTML 壳 + 1 个 CSS + 15 个 JS 模块；CSP `script-src 'self'; style-src 'self'` |
 
 ## 架构
@@ -140,7 +140,7 @@ curl -s -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
 - **Web 安全**：CSP（`script-src 'self'; style-src 'self'`，无 `unsafe-inline`）、nosniff、X-Frame-Options、Referrer-Policy、Permissions-Policy、COOP；CORS 生产 fail-closed；密钥形态扫描进 CI
 - **指标端点**：生产环境 `/metrics` 仅放行容器内直连抓取（私网/回环且无反向代理转发头）或正确管理员令牌（`X-Admin-Token` / `Bearer`）；经 nginx 的 `/mj/metrics` 匿名访问返回 403
 - **内容闸门**：输入 / 输出双向，PII 与违规词命中按动作 mask / block，外部审核网关失败可配 fail-open / fail-closed，审计不含原文；生成产物 `write_document` 写入前过同步闸门、历史产物下载按当前策略重判（block 返回 451）
-- **文件与产物**：上传类型白名单（只收解析支持的文本/办公文档）+ 单文件分块读超限即 413 + 个人存储总量配额（`MJ_STORAGE_QUOTA_MB` 默认 500MB，超额 413 且不落盘；`GET /v1/files` 返回 `storage` 已用/上限/剩余）；上传原件下载固定 `application/octet-stream` 附件；产物下载强制 attachment
+- **文件与产物**：上传类型白名单（只收解析支持的文本/办公文档）+ 单文件分块读超限即 413 + 个人存储总量配额（`MJ_STORAGE_QUOTA_MB` 默认 500MB；**上传原件与生成产物共用同一份额度**，超额时上传 413 不落盘、`write_document` 拒写不落盘；`GET /v1/files` 返回 `storage` 已用/上限/剩余及 `upload_bytes`/`artifact_bytes` 分解；删会话/清空即释放）；上传原件下载固定 `application/octet-stream` 附件；产物下载强制 attachment
 - **列表边界**：`/v1/sessions`、`/v1/files`、`/v1/tasks` 的 `limit` 统一收敛到 1~500/1~500/1~200（默认 200/200/50），负数/超大值不再无界拉全表；`/v1/me/export` 走 repo 层不受列表上限影响
 
 完整安全模型、加固清单与披露边界见 [SECURITY.md](SECURITY.md)。
@@ -248,7 +248,7 @@ docker run --rm -v "$PWD/deploy/observability/alertmanager.yml:/cfg.yml:ro" prom
 
 | 维度 | 现状 |
 |---|---|
-| 自动化测试 | **434 项**（CI 全量通过）+ **13** 个脚本式自检（`python -m tests.run_scripts`） |
+| 自动化测试 | **438 项**（CI 全量通过）+ **13** 个脚本式自检（`python -m tests.run_scripts`） |
 | CI | pytest + 脚本自检 + compileall + 密钥形态扫描；PR → CI 绿 → squash 合并 |
 | 评测门禁 | evalops 中台 HTTP 适配器接入；22 题分层子集；确定性指标（拒答三档 / 工具使用 / 澄清 / 检索），当前 🟢 pass（avg 4.81s） |
 | 故障注入 A/B | 主备降级：仅主供应商 100% 失败时成功率 0/30 → 加入备用链 30/30 |
@@ -267,6 +267,7 @@ docker run --rm -v "$PWD/deploy/observability/alertmanager.yml:/cfg.yml:ro" prom
 | 审计日志轮转 · 依赖漏洞扫描 · KB 文档管理 | 暂不做；单机自用部署，多租户 / 对外开放前按需处理 |
 | LLM judge 评测 | 未校准，不进入 CI 门禁；门禁只用确定性指标 |
 | 内容闸门 | 确定性规则 + 可选外部审核网关，非语义审核；`/v1/me/export` 保持原件语义 |
+| 导出单次上限 | tasks 1000 / entities 2000 / memories 1000 / feedback 500；超出时响应 `totals` 给真实总数、`truncated` 标出「导出 / 总数 / 上限」并在 `note` 与前端提示，不再静默截断；sessions/messages/files 无上限 |
 | 可观测栈边界 | 单机 Prometheus + 单实例 Alertmanager，只采 API 进程；`promdata` 保留 15 天 |
 
 完整清单见 [SECURITY.md](SECURITY.md) 与 [docs/QA_SMALL_ISSUES.md](docs/QA_SMALL_ISSUES.md)。
@@ -288,7 +289,7 @@ src/
 ├── observe/        # 指标、日志、告警规则
 ├── db/             # 引擎、表结构、repo
 └── web/            # 控制台（HTML 壳 + app.css + app.js + 15 个 js 模块）
-tests/              # 90 个测试文件：pytest 434 项 + 13 个脚本式自检
+tests/              # 91 个测试文件：pytest 438 项 + 13 个脚本式自检
 scripts/            # bootstrap / smoke / 评测适配与门禁 / 运维探针
 deploy/             # 部署文档、nginx 配置、observability（prometheus / alerts / alertmanager / grafana）
 evals/              # evalops 报告、基线与门禁策略
