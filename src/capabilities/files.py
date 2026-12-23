@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from langchain_core.tools import tool
 
@@ -123,6 +123,30 @@ def _session_dir() -> Path:
     p = Path(storage_dir(settings.storage_root, uid, sid))
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def _mb(n: int) -> str:
+    return f"{n / (1024 * 1024):.1f}MB"
+
+
+def _quota_exceeded_state(incoming_bytes: int) -> Optional[Dict[str, Any]]:
+    """产物落盘前的个人存储配额判定；返回 None = 放行。
+
+    配额口径与上传一致（上传原件 + 生成产物合计不超 `MJ_STORAGE_QUOTA_MB`）。
+    没有请求用户上下文、或 DB 不可用（脚本自检直接调 write_document）时不拦 ——
+    配额是资源治理，不是安全边界，宁可放行也不让脚本/工具因统计失败不可用。
+    """
+    uid = context.get_user_id() or ""
+    if not uid:
+        return None
+    try:
+        from src.services import files_service
+        state = files_service.storage_quota_state(uid)
+    except Exception:               # noqa: BLE001 无 DB 上下文不拦
+        return None
+    if state["unlimited"] or state["used_bytes"] + incoming_bytes <= state["limit_bytes"]:
+        return None
+    return state
 
 
 def _decode_bytes(data: bytes) -> str:
@@ -355,6 +379,26 @@ def write_document(filename: str, title: str, content: str) -> Dict[str, Any]:
     safety = gate.to_meta()
     if gate.action == "mask":
         full = gate.text
+
+    # 个人存储配额：产物与上传原件共用同一份额度（此前产物完全不在配额里 → 可无限落盘）。
+    # 放在闸门之后、落盘之前：被内容闸门拦截的文档本就不该消耗额度。
+    payload_bytes = len(full.encode("utf-8"))
+    quota_state = _quota_exceeded_state(payload_bytes)
+    if quota_state is not None:
+        remaining = max(0, quota_state["limit_bytes"] - quota_state["used_bytes"])
+        return {
+            "ok": False,
+            "quota_exceeded": True,
+            "filename": name,
+            "error": (
+                f"个人存储空间不足，文件未写入：已用 {_mb(quota_state['used_bytes'])}"
+                f"（上传 {_mb(quota_state['upload_bytes'])} + 生成产物 {_mb(quota_state['artifact_bytes'])}），"
+                f"剩余 {_mb(remaining)}，本次 {_mb(payload_bytes)}，"
+                f"上限 {settings.storage_quota_mb}MB；"
+                "请提示用户删除不再需要的文件或会话后重试（可先把正文直接贴在回复里）"
+            ),
+            "storage": quota_state,
+        }
 
     d = _session_dir()
     # 同名产物不覆盖：同一会话里第二次写 report.md 时改为 report_v2.md，

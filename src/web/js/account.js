@@ -13,12 +13,40 @@ async function meExport(){
     const stamp = new Date().toISOString().slice(0,10).replace(/-/g,'');
     downloadText('明辨_我的数据_'+stamp+'.json', JSON.stringify(d, null, 2));
     const c = d.counts || {};
-    if(msg) msg.textContent = '已导出：会话 '+(c.sessions||0)+' · 消息 '+(c.messages||0)
-      +' · 文件 '+(c.files||0)+' · 反馈 '+(c.feedback||0)+' · 任务 '+(c.tasks||0)
-      +' · 实体 '+(c.entities||0)+'（JSON 文件已下载）';
+    let text = '已导出：会话 '+(c.sessions||0)+' · 消息 '+(c.messages||0)
+      +' · 文件 '+(c.files||0)+' · 反馈 '+(c.feedback||0)+' · 记忆 '+(c.memories||0)
+      +' · 任务 '+(c.tasks||0)+' · 实体 '+(c.entities||0)+'（JSON 文件已下载）';
+    // 部分集合超出单次导出上限时不得静默：明确告知导出了多少 / 实际共有多少
+    const tr = d.truncated || {};
+    const trKeys = Object.keys(tr);
+    if(trKeys.length){
+      const label = {tasks:'异步任务', entities:'实体图谱', memories:'个人记忆', feedback:'反馈'};
+      text += '；注意：' + trKeys.map(k=>{
+        const x = tr[k] || {};
+        return (label[k]||k)+' 已导出 '+(x.exported||0)+' / 共 '+(x.total||0)+'（上限 '+(x.limit||'-')+'）';
+      }).join('、') + '，已被单次导出上限截断（完整条数见 totals）';
+    }
+    if(msg) msg.textContent = text;
+    renderMeStorage();
   }catch(e){
     if(msg) msg.textContent = '导出失败：'+(e && e.message ? e.message : String(e));
   }
+}
+/* 个人存储用量：上传原件 + 生成产物共用配额（GET /v1/files 的 storage 快照） */
+async function renderMeStorage(){
+  const box = $('meStorage'); if(!box) return;
+  try{
+    const r = await api('/v1/files?limit=1');
+    if(!r.ok) return;
+    const st = (await r.json()).storage || {};
+    if(st.unlimited){
+      box.textContent = '个人存储：不限制（已用 '+fmtSize(st.used_bytes)+'，MJ_STORAGE_QUOTA_MB=0）';
+      return;
+    }
+    box.textContent = '个人存储：已用 '+fmtSize(st.used_bytes)+' / '+fmtSize(st.limit_bytes)
+      +'（上传 '+fmtSize(st.upload_bytes)+' + 生成产物 '+fmtSize(st.artifact_bytes)+'）· 剩余 '
+      +fmtSize(st.remaining_bytes)+'（产物与上传共用同一配额）';
+  }catch(e){}
 }
 async function mePurge(){
   const msg = $('meDataMsg');
@@ -37,6 +65,7 @@ async function mePurge(){
       +' · 文件 '+esc(String(x.files||0))+' · 任务 '+esc(String(x.tasks||0))+' · 记忆 '+esc(String(x.memories||0))
       +' · 实体 '+esc(String(x.entities||0))+'（账号与 Key、用量账本、审计日志保留）';
     try{ await refreshList(); }catch(_e){}
+    renderMeStorage();
   }catch(e){
     if(msg) msg.textContent = '清空失败：'+(e && e.message ? e.message : String(e));
   }

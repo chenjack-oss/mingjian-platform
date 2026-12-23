@@ -209,12 +209,14 @@
         <div class="panel" id="meDataPanel">
           <h3>我的数据（数据治理）</h3>
           <p>导出内容：会话与消息、上传文件清单、反馈、个人长期记忆、异步任务、实体图谱、用量汇总（不含 API Key 与服务器路径）。
+             单个集合超出单次导出上限时会在结果里标明「已导出 / 总数」（不会静默少给）。
              清空会删除你的会话/消息/上传文件/反馈/异步任务/个人记忆与实体图谱，<b>不可恢复</b>；
              账号与 API Key、用量账本、审计日志、组织与应用配置保留。</p>
           <div class="admform">
             <button class="admbtn" id="meExportBtn" type="button">导出我的数据 (.json)</button>
             <button class="admbtn" id="mePurgeBtn" type="button">清空我的对话数据</button>
           </div>
+          <div id="meStorage" class="admmuted mt8"></div>
           <div id="meDataMsg" class="admmuted mt8"></div>
         </div>
       </div>

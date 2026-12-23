@@ -108,12 +108,22 @@ def delete_file(user_id: str, file_id: str) -> Dict[str, Any]:
     return {"status": "deleted", "file_id": file_id}
 
 
+# 导出单次条数上限（避免一次导出把响应/内存打爆）。超出时不再静默截断：
+# 导出结果里用 totals / truncated 显式标出「导出了多少 / 实际共有多少 / 上限多少」。
+EXPORT_LIMITS = {"tasks": 1000, "entities": 2000, "memories": 1000, "feedback": 500}
+
+
 def export_user_data(user_id: str) -> Dict[str, Any]:
     """导出当前用户全部个人工作区数据（JSON 可序列化；不含任何密钥/哈希/服务器路径）。
 
     2026-12-19 补对称性：此前漏了异步任务（tasks：用户提交的调研提问/结果/错误）与
     实体图谱（entities：从对话提炼的人名/项目名等），而 purge 会删它们 ——
     「导出里没有、清空时被删」对不上账。内部字段（celery_id / dedupe_key）不外泄。
+
+    2026-12-23 补口径：memories 此前在数据里但不在 counts 里；tasks/entities/memories/
+    feedback 超出单次上限时静默截断（1005 条记忆只导出 1000 条，响应里看不出）。
+    现在 counts 补 memories，新增 totals（真实总数）与 truncated（被截断集合的
+    导出数/总数/上限），前端导出提示同步告警。
     """
     user = repo.get_user_by_id(user_id)
     if user is None:
@@ -134,16 +144,43 @@ def export_user_data(user_id: str) -> Dict[str, Any]:
         files_out.append(row)
 
     tasks_out = []
-    for t in repo.list_tasks(user_id, limit=1000):
+    for t in repo.list_tasks(user_id, limit=EXPORT_LIMITS["tasks"]):
         row = serialize_row(t) or {}
         row.pop("celery_id", None)          # 内部执行句柄
         row.pop("dedupe_key", None)         # 内部幂等键
         tasks_out.append(row)
 
-    entities_out = serialize_rows(repo.list_entities(user_id, limit=2000))
-    feedback_out = serialize_rows(repo.list_feedback_for_user(user_id))
+    entities_out = serialize_rows(
+        repo.list_entities(user_id, limit=EXPORT_LIMITS["entities"]))
+    feedback_out = serialize_rows(
+        repo.list_feedback_for_user(user_id, limit=EXPORT_LIMITS["feedback"]))
     memories_out = serialize_rows(
-        repo.list_memories(user_id, scope="user", limit=1000))
+        repo.list_memories(user_id, scope="user", limit=EXPORT_LIMITS["memories"]))
+
+    counts = {
+        "sessions": len(sessions_out),
+        "messages": sum(len(x["messages"]) for x in sessions_out),
+        "files": len(files_out),
+        "feedback": len(feedback_out),
+        "memories": len(memories_out),
+        "tasks": len(tasks_out),
+        "entities": len(entities_out),
+    }
+    # 有上限的集合：真实总数取 DB count（sessions/messages/files 无上限，与 counts 恒等）
+    true_totals = repo.export_totals(user_id)
+    totals = {**counts, **true_totals}
+    truncated = {
+        key: {"exported": counts[key], "total": totals[key], "limit": limit}
+        for key, limit in EXPORT_LIMITS.items()
+        if totals[key] > counts[key]
+    }
+    note = ("仅含当前用户个人工作区数据；不含 API Key（系统只存哈希）、"
+            "不含服务器存储路径、不含内部任务句柄/幂等键、不含组织/应用共享配置")
+    if truncated:
+        parts = "、".join(
+            f"{k} 已导出 {v['exported']} / 共 {v['total']}（上限 {v['limit']}）"
+            for k, v in truncated.items())
+        note += f"。注意：部分集合超出单次导出上限被截断 —— {parts}；完整条数见 totals"
     return {
         "format": "mingjian.user_export.v1",
         "exported_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -155,16 +192,11 @@ def export_user_data(user_id: str) -> Dict[str, Any]:
         "tasks": tasks_out,
         "entities": entities_out,
         "usage": repo.usage_summary(user_id),
-        "counts": {
-            "sessions": len(sessions_out),
-            "messages": sum(len(x["messages"]) for x in sessions_out),
-            "files": len(files_out),
-            "feedback": len(feedback_out),
-            "tasks": len(tasks_out),
-            "entities": len(entities_out),
-        },
-        "note": "仅含当前用户个人工作区数据；不含 API Key（系统只存哈希）、"
-                "不含服务器存储路径、不含内部任务句柄/幂等键、不含组织/应用共享配置",
+        "counts": counts,
+        "totals": totals,
+        "truncated": truncated,
+        "export_limits": dict(EXPORT_LIMITS),
+        "note": note,
     }
 
 

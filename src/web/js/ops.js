@@ -174,6 +174,7 @@ async function renderMe(){
     el.textContent = '默认档位：自动（auto，由系统判断直答/检索/调研）· 默认模型：'
       + (mm.main || '未配置') + ' · 上下文轮数：' + ((meta && meta.context_turns) || '-');
   }
+  if(typeof renderMeStorage === 'function') renderMeStorage();
 }
 function tierRoleLabel(r){
   return ({employee:'员工',manager:'主管',hr:'人事',admin:'管理员'})[r] || (r||'-');
