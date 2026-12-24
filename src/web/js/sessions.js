@@ -75,6 +75,7 @@ function newSessionUI(){
   $('heroBottom').hidden = true;
   $('tierBadge').textContent=''; $('srcBadge').hidden = true;
   if($('fileBar')) $('fileBar').innerHTML='';
+  if($('artifactBar')) $('artifactBar').innerHTML='';
   refreshList();
 }
 
@@ -89,6 +90,7 @@ async function openSession(id, title){
   (d.messages||[]).forEach(m=>paint(m.role, m.content, m.tier, m.meta, m.id));
   $('log').scrollTop = $('log').scrollHeight;
   loadSessionFiles(id);
+  if(typeof loadSessionArtifacts === 'function') loadSessionArtifacts(id);
   refreshList();
 }
 

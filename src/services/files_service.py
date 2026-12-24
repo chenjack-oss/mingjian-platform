@@ -9,16 +9,19 @@
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from src.capabilities.files import SUPPORTED_UPLOAD_EXTS, sanitize_upload_name
+from src.capabilities.files import (SUPPORTED_UPLOAD_EXTS, _safe_filename,
+                                   is_uploaded_name, sanitize_upload_name)
 from src.config import settings
 from src.db import repo
 from src.identity import keys
 from src.identity.namespace import storage_dir
 from src.services import sessions_service
+from src.services.audit import user_audit
 from src.services.common import serialize_row, serialize_rows
 from src.services.errors import (BadRequestError, GoneError, NotFoundError,
                                  PayloadTooLargeError)
@@ -167,3 +170,73 @@ def get_file_for_download(user_id: str, file_id: str) -> Dict[str, Any]:
     if not p.exists():
         raise GoneError("文件记录存在但磁盘上已丢失")
     return rec
+
+
+# ---------------------------------------------------------------------------
+# 生成产物（write_document 落盘的 .md）管理：列表 / 定位 / 单独删除
+# 2026-12-24 审查：产物此前没有列表接口、也不能单独删 —— 配额被产物占满后只能删整个
+# 会话或一键清空才能释放，用户看不到「当前会话到底生成了哪些文档」。
+# 产物与上传原件同目录，靠「.md 后缀 + 非 f_<16hex>_ 上传落盘名」区分；
+# 不能按上传落盘名下载/删除产物（否则绕过 files 表归属），统一走 resolve_artifact_path。
+# ---------------------------------------------------------------------------
+def resolve_artifact_path(user_id: str, session_id: str, filename: str) -> Path:
+    """把「会话 + 产物文件名」解析为磁盘路径；非法名/上传文件冒名/不存在统一 404。
+
+    规则与下载接口完全一致：`_safe_filename(name) == name`（拒绝路径穿越与非法字符）、
+    必须是 `.md`、不能是上传文件落盘名（f_<16hex>_ 前缀）、解析后父目录必须是本会话目录。
+    """
+    name = _safe_filename(filename)
+    if name != filename or not name.endswith(".md") or is_uploaded_name(name):
+        raise NotFoundError("产物不存在")
+    directory = Path(storage_dir(settings.storage_root, user_id, session_id)).resolve()
+    p = (directory / name).resolve()
+    if p.parent != directory or not p.is_file():
+        raise NotFoundError("产物不存在")
+    return p
+
+
+def list_session_artifacts(user_id: str, session_id: str) -> Dict[str, Any]:
+    """列出某会话磁盘上现存的生成产物（排除用户上传原件；按文件名排序）。"""
+    directory = Path(storage_dir(settings.storage_root, user_id, session_id))
+    if not directory.is_dir():
+        return {"artifacts": [], "total_bytes": 0}
+    items = []
+    total = 0
+    try:
+        for p in directory.iterdir():
+            if not p.is_file():
+                continue
+            name = p.name
+            if not name.endswith(".md") or is_uploaded_name(name):
+                continue
+            try:
+                size = p.stat().st_size
+            except OSError:
+                continue
+            items.append({"name": name, "size": size})
+            total += size
+    except OSError:
+        pass
+    items.sort(key=lambda it: it["name"])
+    return {"artifacts": items, "total_bytes": total}
+
+
+def delete_session_artifact(user_id: str, session_id: str,
+                            filename: str) -> Dict[str, Any]:
+    """单独删除一个生成产物：只删磁盘文件 + `artifact_delete` 审计，立即释放配额。
+
+    删除后历史消息 `meta.artifacts` 里的旧引用仍会保留（不改写历史消息），再次点击下载
+    会 404「产物不存在」；会话顶部产物栏会按磁盘现状刷新。
+    """
+    p = resolve_artifact_path(user_id, session_id, filename)
+    name = p.name
+    try:
+        size = p.stat().st_size
+        p.unlink()
+    except OSError:
+        raise NotFoundError("产物不存在或无法删除")
+    user_audit(user_id, "artifact_delete", target=name,
+               detail=json.dumps({"session_id": session_id, "size": size},
+                                 ensure_ascii=False))
+    return {"status": "deleted", "session_id": session_id, "artifact": name,
+            "freed_bytes": size, "storage": storage_quota_state(user_id)}

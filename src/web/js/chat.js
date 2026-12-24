@@ -134,6 +134,7 @@ async function streamSend(s, body, tier, signal, userW){
   if(finalText){ h.b.classList.add('md'); h.b.innerHTML = renderMarkdown(finalText); }
   const meta_ = done.meta || {};
   renderArtifacts(h.w, done.artifacts || meta_.artifacts || [], h.st);
+  if(sid && typeof loadSessionArtifacts === 'function') loadSessionArtifacts(sid);
   renderSources(h.w, meta_, h.st);
   const src = meta_.decision && meta_.decision.source;
   h.st.innerHTML =

@@ -4,6 +4,16 @@
 
 ## 已修复
 
+### 2026-12-24 · 第五十轮：生成产物管理——按会话列表 + 单独删除释放配额（P2，已修）
+- **问题核实（实测复现）**：产物（`write_document` 落的 `.md`）此前只有下载接口，**没有列表也没有单独删除入口**；第四十九轮已把产物计入存储配额，但配额被产物占满后用户只能删整个会话或一键清空才能释放，也看不到「当前会话到底生成了哪些文档」。复现：`storage_quota_state` 显示 `artifact_bytes=1009`，`files_service` 无 `list_session_artifacts`/`delete_session_artifact`，路由表里产物只有 GET 下载一条。
+- **修复**：
+  - `src/services/files_service.py`：新增 `resolve_artifact_path()`（把下载接口原有的「`_safe_filename(name)==name` + `.md` + 非 `f_<16hex>_` 上传落盘名 + 解析后父目录必须为本会话目录」校验抽出为唯一入口）、`list_session_artifacts()`（列出会话目录现存产物，排除上传原件，按名排序，返回 `artifacts[{name,size}]` 与 `total_bytes`）、`delete_session_artifact()`（删磁盘文件 + `artifact_delete` 审计（target=文件名、detail 含 session_id 与 size）+ 返回 `freed_bytes` 与最新 `storage` 配额快照）。
+  - `src/api/server.py`：新增 `GET /v1/sessions/{session_id}/artifacts`、`DELETE /v1/sessions/{session_id}/artifacts/{filename}`（会话不存在/越权统一 404）；`download_artifact` 改用 `resolve_artifact_path`，校验逻辑单一来源不再重复。
+  - 前端：`index_v2.html` 会话顶部新增 `#artifactBar`；`artifacts.js` 新增 `loadSessionArtifacts()`（列出当前会话产物，点击下载，× 确认后 DELETE 并刷新，立即释放配额）；`sessions.js` 切会话加载/新建会话清空、`chat.js` 产出后刷新产物栏。
+- **测试**：新增 `tests/test_artifact_manage.py` 3 条 —— ① 列表隔离/排序/排除上传原件/总计，删除 200 且释放字节与配额快照一致、磁盘消失、下载 404、再删 404、审计唯一，越权 404，上传原件冒名/非 .md/路径穿越 404 不误删；② 1MB 配额下写满两份产物后第三份被拒，单独删一份即恢复额度并可继续写（配额不再只能靠删会话/清空释放）；③ 前端契约（`artifactBar` / `loadSessionArtifacts` / DELETE 接线）。全量 **441 项**（本地 440 passed + 1 项本机 safe-delete shim EPERM 已知问题）+ 13/13 脚本自检。
+- **实测**：隔离实例（8765 + 独立 sqlite/存储）+ Edge headless：产物栏显示 2 份产物，点 × 删 `调研报告.md` 后产物栏与抽屉式列表均只剩 `会议纪要.md`，磁盘目录同步只剩一份，无 console error；临时测试库与存储已清理。
+- **诚实边界**：删除产物不改写历史消息里 `meta.artifacts` 的旧引用（历史卡片再点下载会 404「产物不存在」，会话顶部产物栏按磁盘现状展示）；产物与上传原件同目录，靠 `.md` + 非 `f_<16hex>_` 区分，非 `.md` 残留文件不计入产物列表但仍会占 `artifact_bytes`（`x.txt` 之类仅测试构造）；`artifact_delete` 审计不记录内容；版本后缀产物（`_v2.md`）需逐个删除。
+
 ### 2026-12-23 · 第四十九轮：配额与导出口径对称——生成产物计入存储配额 + 导出截断显式标注（P2，已修）
 - **问题核实（实测复现）**：
   1. **产物绕过存储配额**：`storage_quota_state` 只统计 `files` 表（上传原件），`write_document` 落的 `.md` 产物完全不在配额里。1MB 配额下连写两份 ~750KB 产物均成功，`used_bytes` 恒为 0；也能「先写产物把盘占满再用剩余额度上传」或反向绕过。快照里也看不出占用来源（上传 vs 产物）。
@@ -503,6 +513,7 @@
 - [x] P2 **资源上限（个人存储配额 + 列表 limit 收敛）**：已修（第四十七轮，`MJ_STORAGE_QUOTA_MB` 默认 500MB 超额 413 不落盘；`/v1/files` 返回 `storage` 快照；会话/文件/任务列表 limit 收敛，负数不再等价无限制；新增 `tests/test_storage_bounds.py` 3 条）。
 - [x] P2 **产物存储配额 + 配额快照分解**：已修（第四十九轮，`storage_quota_state` = 上传原件 + 生成产物，`write_document` 落盘前校验超限拒写不落盘，`/v1/files` 的 `storage` 返回 `upload_bytes`/`artifact_bytes`/`remaining_bytes`，删会话/清空即释放；个人空间面板展示占用与分解）。
 - [x] P2 **导出截断显式化（`/v1/me/export`）**：已修（第四十九轮，`counts` 补 `memories`；新增 `totals` 真实总数、`truncated` 明细 `{exported,total,limit}`、`export_limits`；`note` 与前端导出提示明确告警；未截断时 `truncated == {}`）。
+- [x] P2 **产物列表 / 产物单独删除**：已修（第五十轮，`GET /v1/sessions/{id}/artifacts` 列产物（排除上传原件）+ `DELETE /v1/sessions/{id}/artifacts/{name}` 删文件、写 `artifact_delete` 审计并立即释放存储配额；会话顶部产物栏逐个下载/删除；校验与下载共用 `resolve_artifact_path`）。
 - [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。
 - [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。
 - [x] P1 **部门/组织树管理**：已修（第十二轮，部门 CRUD/移动子树/成员归部门/审计 + 组织页部门树）。
