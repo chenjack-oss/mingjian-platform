@@ -63,6 +63,38 @@ async function loadSessionFiles(sessionId){
     bar.appendChild(chip);
   });
 }
+/* 会话产物条：列出该会话磁盘上现存的生成产物（/v1/sessions/{id}/artifacts），
+   点击下载，× 单独删除（立即释放存储配额；不影响本会话其他产物与上传文件）。 */
+async function loadSessionArtifacts(sessionId){
+  const bar = $('artifactBar'); if(!bar) return;
+  bar.innerHTML = '';
+  if(!sessionId) return;
+  let arts = [];
+  try{
+    const r = await api('/v1/sessions/' + encodeURIComponent(sessionId) + '/artifacts');
+    if(r.ok) arts = (await r.json()).artifacts || [];
+  }catch(e){ return; }
+  arts.forEach(a=>{
+    const chip = document.createElement('span');
+    chip.className = 'filechip';
+    chip.title = '点击下载 ' + a.name;
+    chip.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round">'
+      + '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>'
+      + '<span>' + esc(a.name) + '</span><span class="fsize">' + fmtSize(a.size) + '</span>'
+      + '<button class="fx" type="button" title="删除产物">×</button>';
+    chip.onclick = (e)=>{ if(e.target.closest('.fx')) return; downloadArtifact(sessionId, a.name); };
+    chip.querySelector('.fx').onclick = async (e)=>{
+      e.stopPropagation();
+      if(!confirm('删除产物「' + a.name + '」？删除后不可再下载，并立即释放存储配额。')) return;
+      try{
+        const rr = await api('/v1/sessions/' + encodeURIComponent(sessionId)
+          + '/artifacts/' + encodeURIComponent(a.name), {method:'DELETE'});
+        if(rr.ok) loadSessionArtifacts(sessionId);
+      }catch(err){}
+    };
+    bar.appendChild(chip);
+  });
+}
 function renderArtifacts(w, list, beforeEl){
   if(!w || !list || !list.length) return;
   const box = document.createElement('div'); box.className='artifacts';

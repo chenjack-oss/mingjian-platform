@@ -8,7 +8,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white&style=flat-square)](#)
 [![LangGraph](https://img.shields.io/badge/LangGraph-1.x-1C3C3C?style=flat-square)](#)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white&style=flat-square)](#)
-[![Tests](https://img.shields.io/badge/tests-438%20passed-2ea44f?style=flat-square)](#质量与评测)
+[![Tests](https://img.shields.io/badge/tests-441%20passed-2ea44f?style=flat-square)](#质量与评测)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 [快速开始](#快速开始) · [架构](#架构) · [核心特性](#核心特性) · [可观测性与告警](#可观测性与告警) · [质量与评测](#质量与评测) · [已知边界与决策](#已知边界与决策) · [交付记录](docs/DELIVERY_LOG.md)
@@ -121,7 +121,7 @@ curl -s -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
 | 健康与元信息 | `GET /health` · `GET /v1/me` · `GET /v1/tiers` · `GET /v1/models` · `GET /v1/meta` · `GET /metrics` |
 | 会话与对话 | `POST /v1/sessions` · `POST /v1/sessions/{id}/messages` · `.../messages/stream` · `GET /v1/sessions/{id}/resume` · `POST /v1/messages/{id}/feedback` |
 | 异步任务 | `POST /v1/tasks` · `GET /v1/tasks/{id}` · `POST /v1/tasks/{id}/retry` · `POST /v1/tasks/{id}/resume` · `DELETE /v1/tasks/{id}` |
-| 文件与产物 | `POST /v1/sessions/{id}/files` · `GET /v1/files/{id}/download` · `GET /v1/sessions/{id}/artifacts/{name}` · `DELETE /v1/files/{id}` |
+| 文件与产物 | `POST /v1/sessions/{id}/files` · `GET /v1/files/{id}/download` · `DELETE /v1/files/{id}` · `GET /v1/sessions/{id}/artifacts` · `GET/DELETE /v1/sessions/{id}/artifacts/{name}` |
 | 权限与配额 | `POST/GET /v1/users` · `POST /v1/users/rotate-key` · `GET/POST /v1/orgs` · `GET/PATCH /v1/orgs/{id}/quota` · 部门 CRUD |
 | 应用与预算 | `GET/POST /v1/apps` · `POST /v1/apps/{id}/keys` · `GET /v1/apps/{id}/usage` · `GET /v1/budgets` · `GET /v1/orgs/{id}/budgets` |
 | 内容安全 | `GET /v1/content-gate/config` · `GET /v1/content-gate/audit` |
@@ -140,7 +140,7 @@ curl -s -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
 - **Web 安全**：CSP（`script-src 'self'; style-src 'self'`，无 `unsafe-inline`）、nosniff、X-Frame-Options、Referrer-Policy、Permissions-Policy、COOP；CORS 生产 fail-closed；密钥形态扫描进 CI
 - **指标端点**：生产环境 `/metrics` 仅放行容器内直连抓取（私网/回环且无反向代理转发头）或正确管理员令牌（`X-Admin-Token` / `Bearer`）；经 nginx 的 `/mj/metrics` 匿名访问返回 403
 - **内容闸门**：输入 / 输出双向，PII 与违规词命中按动作 mask / block，外部审核网关失败可配 fail-open / fail-closed，审计不含原文；生成产物 `write_document` 写入前过同步闸门、历史产物下载按当前策略重判（block 返回 451）
-- **文件与产物**：上传类型白名单（只收解析支持的文本/办公文档）+ 单文件分块读超限即 413 + 个人存储总量配额（`MJ_STORAGE_QUOTA_MB` 默认 500MB；**上传原件与生成产物共用同一份额度**，超额时上传 413 不落盘、`write_document` 拒写不落盘；`GET /v1/files` 返回 `storage` 已用/上限/剩余及 `upload_bytes`/`artifact_bytes` 分解；删会话/清空即释放）；上传原件下载固定 `application/octet-stream` 附件；产物下载强制 attachment
+- **文件与产物**：上传类型白名单（只收解析支持的文本/办公文档）+ 单文件分块读超限即 413 + 个人存储总量配额（`MJ_STORAGE_QUOTA_MB` 默认 500MB；**上传原件与生成产物共用同一份额度**，超额时上传 413 不落盘、`write_document` 拒写不落盘；`GET /v1/files` 返回 `storage` 已用/上限/剩余及 `upload_bytes`/`artifact_bytes` 分解；删会话/清空即释放；**产物可单独删除**：`GET /v1/sessions/{id}/artifacts` 列出当前会话产出（排除上传原件），`DELETE /v1/sessions/{id}/artifacts/{name}` 删文件 + `artifact_delete` 审计并立即释放配额；控制台会话顶部产物栏可逐个下载/删除）；上传原件下载固定 `application/octet-stream` 附件；产物下载强制 attachment
 - **列表边界**：`/v1/sessions`、`/v1/files`、`/v1/tasks` 的 `limit` 统一收敛到 1~500/1~500/1~200（默认 200/200/50），负数/超大值不再无界拉全表；`/v1/me/export` 走 repo 层不受列表上限影响
 
 完整安全模型、加固清单与披露边界见 [SECURITY.md](SECURITY.md)。
@@ -248,7 +248,7 @@ docker run --rm -v "$PWD/deploy/observability/alertmanager.yml:/cfg.yml:ro" prom
 
 | 维度 | 现状 |
 |---|---|
-| 自动化测试 | **438 项**（CI 全量通过）+ **13** 个脚本式自检（`python -m tests.run_scripts`） |
+| 自动化测试 | **441 项**（CI 全量通过）+ **13** 个脚本式自检（`python -m tests.run_scripts`） |
 | CI | pytest + 脚本自检 + compileall + 密钥形态扫描；PR → CI 绿 → squash 合并 |
 | 评测门禁 | evalops 中台 HTTP 适配器接入；22 题分层子集；确定性指标（拒答三档 / 工具使用 / 澄清 / 检索），当前 🟢 pass（avg 4.81s） |
 | 故障注入 A/B | 主备降级：仅主供应商 100% 失败时成功率 0/30 → 加入备用链 30/30 |
@@ -289,7 +289,7 @@ src/
 ├── observe/        # 指标、日志、告警规则
 ├── db/             # 引擎、表结构、repo
 └── web/            # 控制台（HTML 壳 + app.css + app.js + 15 个 js 模块）
-tests/              # 91 个测试文件：pytest 438 项 + 13 个脚本式自检
+tests/              # 92 个测试文件：pytest 441 项 + 13 个脚本式自检
 scripts/            # bootstrap / smoke / 评测适配与门禁 / 运维探针
 deploy/             # 部署文档、nginx 配置、observability（prometheus / alerts / alertmanager / grafana）
 evals/              # evalops 报告、基线与门禁策略

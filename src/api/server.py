@@ -1358,6 +1358,16 @@ async def download_file(file_id: str, user: Dict = Depends(auth.current_user)):
                         media_type="application/octet-stream")
 
 
+@app.get("/v1/sessions/{session_id}/artifacts")
+async def list_artifacts(session_id: str, user: Dict = Depends(auth.current_user)):
+    """列出当前会话的生成产物（write_document 落的 .md，不含上传原件；按名排序）。"""
+    try:
+        sessions_service.require_session(user["id"], session_id)
+    except ServiceError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
+    return files_service.list_session_artifacts(user["id"], session_id)
+
+
 @app.get("/v1/sessions/{session_id}/artifacts/{filename}")
 async def download_artifact(session_id: str, filename: str,
                             user: Dict = Depends(auth.current_user)):
@@ -1372,14 +1382,11 @@ async def download_artifact(session_id: str, filename: str,
     except ServiceError:
         # 产物下载对「不存在」与「越权」统一 404，不泄露会话是否存在
         raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
-    from src.capabilities.files import _safe_filename, is_uploaded_name
-    name = _safe_filename(filename)
-    if name != filename or not name.endswith(".md") or is_uploaded_name(name):
+    try:
+        p = files_service.resolve_artifact_path(user["id"], session_id, filename)
+    except ServiceError:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "产物不存在")
-    directory = Path(storage_dir(settings.storage_root, user["id"], session_id)).resolve()
-    p = (directory / name).resolve()
-    if p.parent != directory or not p.is_file():
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "产物不存在")
+    name = p.name
     # D8-9 补口：产物下载是「历史输出重放」——按当前策略重过输出闸门（与任务结果重放同口径）：
     # 策略收紧后（PII=mask→block、新增词表）旧产物不能原样吐出去；
     # 命中 mask 返回脱敏文本、block 返回 451 固定提示；磁盘原件不改写（保留原件可追溯）。
@@ -1398,6 +1405,23 @@ async def download_artifact(session_id: str, filename: str,
     return Response(content=body.encode("utf-8"),
                     media_type="text/markdown; charset=utf-8",
                     headers={"Content-Disposition": disposition})
+
+
+@app.delete("/v1/sessions/{session_id}/artifacts/{filename}")
+async def remove_artifact(session_id: str, filename: str,
+                          user: Dict = Depends(auth.current_user)):
+    """单独删除生成产物（磁盘文件 + artifact_delete 审计；释放个人存储配额）。
+
+    不存在/越权/上传文件冒名/路径穿越统一 404；删除不改写历史消息里的旧引用。
+    """
+    try:
+        sessions_service.require_session(user["id"], session_id)
+    except ServiceError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
+    try:
+        return files_service.delete_session_artifact(user["id"], session_id, filename)
+    except ServiceError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "产物不存在")
 
 
 @app.delete("/v1/files/{file_id}")
