@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import time
 from typing import Any, Dict, List, Optional
 
@@ -310,6 +311,83 @@ def update_message_content(user_id: str, message_id: int, content: str) -> Dict[
     db.execute(messages.update().where(messages.c.id == message_id)
                .values(content=content or ""))
     return get_message(user_id, message_id)
+
+
+def mark_message_artifacts_deleted(user_id: str, session_id: str,
+                                    names: Any) -> int:
+    """把本会话历史消息 `meta.artifacts` 中指向已删除产物的引用标记为 `deleted=True`。
+
+    2026-12-25 审查（第五十一轮）：产物可单独删除后，历史消息卡片仍指向磁盘上已不存在
+    的文件 —— 再点下载必 404，用户也看不出该文档已删。这里只**追加** `deleted: True`
+    标记（不改正文、不删旧条目，保留可追溯），只动本会话的消息。
+    返回被更新的消息条数（幂等：已标记过的不重复写库）。
+    """
+    want = {str(n) for n in (names or []) if n}
+    if not want:
+        return 0
+    get_session(user_id, session_id)
+    rows = db.fetch_all(
+        messages.select().where(messages.c.session_id == session_id))
+    updated = 0
+    for r in rows:
+        meta = r.get("meta")
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except (ValueError, TypeError):
+                continue
+        if not isinstance(meta, dict):
+            continue
+        arts = meta.get("artifacts")
+        if not isinstance(arts, list):
+            continue
+        changed = False
+        new_arts = []
+        for a in arts:
+            if isinstance(a, dict):
+                an = a.get("name") or a.get("filename")
+                if an in want and not a.get("deleted"):
+                    a = {**a, "deleted": True}
+                    changed = True
+            new_arts.append(a)
+        if changed:
+            meta = {**meta, "artifacts": new_arts}
+            db.execute(messages.update().where(messages.c.id == r["id"])
+                       .values(meta=meta))
+            updated += 1
+    return updated
+
+
+def list_referenced_artifact_names(user_id: str, session_id: str) -> List[str]:
+    """收集本会话历史消息 `meta.artifacts` 里引用过（且尚未标记 deleted）的产物名。
+
+    用于列表接口的幂等对账：历史上已删除/丢失但未标记的旧引用也一并补标。
+    """
+    get_session(user_id, session_id)
+    rows = db.fetch_all(
+        messages.select().where(messages.c.session_id == session_id))
+    names: List[str] = []
+    seen = set()
+    for r in rows:
+        meta = r.get("meta")
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except (ValueError, TypeError):
+                continue
+        if not isinstance(meta, dict):
+            continue
+        arts = meta.get("artifacts")
+        if not isinstance(arts, list):
+            continue
+        for a in arts:
+            if not isinstance(a, dict) or a.get("deleted"):
+                continue
+            an = a.get("name") or a.get("filename")
+            if an and str(an) not in seen:
+                seen.add(str(an))
+                names.append(str(an))
+    return names
 
 
 def delete_messages_after(user_id: str, session_id: str, message_id: int) -> int:

@@ -101,6 +101,17 @@ function renderArtifacts(w, list, beforeEl){
   list.forEach(a=>{
     const name = a && (a.name || a.filename);
     if(!name) return;
+    if(a.deleted){
+      // 产物已被删除：历史消息里的旧引用不再可点（后端删除时已标记 deleted=True）
+      const dead = document.createElement('span');
+      dead.className='artifact deleted';
+      dead.title='该产物已删除';
+      dead.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round">'
+        + '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>'
+        + '<span class="aname">'+esc(name)+'</span><span class="fsize">已删除</span>';
+      box.appendChild(dead);
+      return;
+    }
     const btn = document.createElement('button');
     btn.type = 'button'; btn.className = 'artifact';
     btn.title = '点击下载 ' + name;

@@ -196,37 +196,50 @@ def resolve_artifact_path(user_id: str, session_id: str, filename: str) -> Path:
 
 
 def list_session_artifacts(user_id: str, session_id: str) -> Dict[str, Any]:
-    """列出某会话磁盘上现存的生成产物（排除用户上传原件；按文件名排序）。"""
+    """列出某会话磁盘上现存的生成产物（排除用户上传原件；按文件名排序）。
+
+    2026-12-25 补对账：历史消息里引用了但磁盘已不存在的产物（例如本次改动前删除、
+    缺失文件等），在此顺手补标 `deleted=True`（幂等，只写有变化的行），
+    避免旧卡片一直可点、点了 404。
+    """
     directory = Path(storage_dir(settings.storage_root, user_id, session_id))
-    if not directory.is_dir():
-        return {"artifacts": [], "total_bytes": 0}
     items = []
     total = 0
-    try:
-        for p in directory.iterdir():
-            if not p.is_file():
-                continue
-            name = p.name
-            if not name.endswith(".md") or is_uploaded_name(name):
-                continue
-            try:
-                size = p.stat().st_size
-            except OSError:
-                continue
-            items.append({"name": name, "size": size})
-            total += size
-    except OSError:
-        pass
+    if directory.is_dir():
+        try:
+            for p in directory.iterdir():
+                if not p.is_file():
+                    continue
+                name = p.name
+                if not name.endswith(".md") or is_uploaded_name(name):
+                    continue
+                try:
+                    size = p.stat().st_size
+                except OSError:
+                    continue
+                items.append({"name": name, "size": size})
+                total += size
+        except OSError:
+            pass
     items.sort(key=lambda it: it["name"])
+    present = {it["name"] for it in items}
+    try:
+        referenced = repo.list_referenced_artifact_names(user_id, session_id)
+        missing = [n for n in referenced if n not in present]
+        if missing:
+            repo.mark_message_artifacts_deleted(user_id, session_id, missing)
+    except Exception:               # noqa: BLE001 对账失败不影响产物列表返回
+        pass
     return {"artifacts": items, "total_bytes": total}
 
 
 def delete_session_artifact(user_id: str, session_id: str,
                             filename: str) -> Dict[str, Any]:
-    """单独删除一个生成产物：只删磁盘文件 + `artifact_delete` 审计，立即释放配额。
+    """单独删除一个生成产物：删磁盘文件 + 标记历史消息引用 + 审计，立即释放配额。
 
-    删除后历史消息 `meta.artifacts` 里的旧引用仍会保留（不改写历史消息），再次点击下载
-    会 404「产物不存在」；会话顶部产物栏会按磁盘现状刷新。
+    2026-12-25 补引用清理：删除后把本会话历史消息 `meta.artifacts` 里指向该文件的
+    条目标记为 `deleted=True`（不改正文/不删条目），旧卡片不再可点出 404；
+    返回 `messages_marked` 为被补标的消息条数。
     """
     p = resolve_artifact_path(user_id, session_id, filename)
     name = p.name
@@ -235,8 +248,14 @@ def delete_session_artifact(user_id: str, session_id: str,
         p.unlink()
     except OSError:
         raise NotFoundError("产物不存在或无法删除")
+    marked = 0
+    try:
+        marked = repo.mark_message_artifacts_deleted(user_id, session_id, [name])
+    except Exception:               # noqa: BLE001 引用标记失败不阻断删除与配额释放
+        marked = 0
     user_audit(user_id, "artifact_delete", target=name,
-               detail=json.dumps({"session_id": session_id, "size": size},
-                                 ensure_ascii=False))
+               detail=json.dumps({"session_id": session_id, "size": size,
+                                  "messages_marked": marked}, ensure_ascii=False))
     return {"status": "deleted", "session_id": session_id, "artifact": name,
-            "freed_bytes": size, "storage": storage_quota_state(user_id)}
+            "freed_bytes": size, "messages_marked": marked,
+            "storage": storage_quota_state(user_id)}
