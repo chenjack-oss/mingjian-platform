@@ -1412,7 +1412,8 @@ async def remove_artifact(session_id: str, filename: str,
                           user: Dict = Depends(auth.current_user)):
     """单独删除生成产物（磁盘文件 + artifact_delete 审计；释放个人存储配额）。
 
-    不存在/越权/上传文件冒名/路径穿越统一 404；删除不改写历史消息里的旧引用。
+    不存在/越权/上传文件冒名/路径穿越统一 404；删除后历史消息 `meta.artifacts`
+    里指向该文件的条目会被标记 `deleted=True`（不改正文），旧卡片不再点出 404。
     """
     try:
         sessions_service.require_session(user["id"], session_id)

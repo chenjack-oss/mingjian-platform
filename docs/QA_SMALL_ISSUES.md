@@ -4,6 +4,15 @@
 
 ## 已修复
 
+### 2026-12-25 · 第五十一轮：产物历史引用清理——删除后旧卡片不再点出 404（P2，已修）
+- **问题核实（实测复现）**：第五十轮允许单独删除产物，但历史消息 `meta.artifacts` 里的旧引用原样保留 —— 删掉 `report.md` 后历史消息仍带 `{"name":"report.md"}`，点击下载必 404「产物不存在」，用户也看不出该文档已删除；更早删除/丢失的产物引用同样永远停留在「可点」状态（复现：`delete_session_artifact` 只调 `p.unlink()` + 审计，不碰消息；路由表与 repo 无任何产物引用标记逻辑）。
+- **修复**：
+  - `src/db/repo.py`：新增 `mark_message_artifacts_deleted(user_id, session_id, names)`（只给本会话消息里匹配的产物条目追加 `deleted=True`，不改正文/不删旧条目，已标过不重复写库，返回被更新消息数）与 `list_referenced_artifact_names(user_id, session_id)`（收集未标记的引用名，供对账）。
+  - `src/services/files_service.py`：`delete_session_artifact` 删盘后补标历史引用，返回 `messages_marked`，审计 detail 同步记录；`list_session_artifacts` 对「引用了但磁盘不存在」的引用做幂等对账补标（目录不存在也补）。
+  - 前端：`src/web/js/artifacts.js` 的 `renderArtifacts` 对 `a.deleted` 条目渲染为置灰、不可点的 `span.artifact.deleted` 占位（显示「已删除」）；`src/web/app.css` 新增 `.artifact.deleted` 样式（透明度/删除线/cursor default，hover 不变色）。
+- **测试**：新增 `tests/test_artifact_stale_refs.py` 3 条 —— ① 删除产物只标本会话匹配引用（同一产物多条消息都标、其他产物不标、正文不改），同用户另一会话与另一用户会话的同名引用不受影响，`messages_marked` 与审计 detail 对得上，再删 404 不重复记审计；② 列表接口对账补标历史上已缺失的旧引用（现存产物不标），幂等（再标返回 0），只剩缺失引用且产物目录不存在时也补标；③ 前端契约（`a.deleted` / `artifact deleted` / `已删除` / `.artifact.deleted`）。全量 **444 项**（本地 443 passed + 1 项本机 safe-delete shim EPERM 已知问题）+ 13/13 脚本自检。
+- **诚实边界**：不回滚已补标（若外部把同名文件又放回磁盘，旧卡片仍显示已删除）；页面已渲染的旧卡片需切会话/刷新才变灰（后端标记不会瞬时改 DOM）；只处理本会话消息 `meta.artifacts`，任务结果/导出/上传文件引用不在范围；对账只按磁盘现状判断，非 `.md` 残留仍不计产物。
+
 ### 2026-12-24 · 第五十轮：生成产物管理——按会话列表 + 单独删除释放配额（P2，已修）
 - **问题核实（实测复现）**：产物（`write_document` 落的 `.md`）此前只有下载接口，**没有列表也没有单独删除入口**；第四十九轮已把产物计入存储配额，但配额被产物占满后用户只能删整个会话或一键清空才能释放，也看不到「当前会话到底生成了哪些文档」。复现：`storage_quota_state` 显示 `artifact_bytes=1009`，`files_service` 无 `list_session_artifacts`/`delete_session_artifact`，路由表里产物只有 GET 下载一条。
 - **修复**：
@@ -514,6 +523,7 @@
 - [x] P2 **产物存储配额 + 配额快照分解**：已修（第四十九轮，`storage_quota_state` = 上传原件 + 生成产物，`write_document` 落盘前校验超限拒写不落盘，`/v1/files` 的 `storage` 返回 `upload_bytes`/`artifact_bytes`/`remaining_bytes`，删会话/清空即释放；个人空间面板展示占用与分解）。
 - [x] P2 **导出截断显式化（`/v1/me/export`）**：已修（第四十九轮，`counts` 补 `memories`；新增 `totals` 真实总数、`truncated` 明细 `{exported,total,limit}`、`export_limits`；`note` 与前端导出提示明确告警；未截断时 `truncated == {}`）。
 - [x] P2 **产物列表 / 产物单独删除**：已修（第五十轮，`GET /v1/sessions/{id}/artifacts` 列产物（排除上传原件）+ `DELETE /v1/sessions/{id}/artifacts/{name}` 删文件、写 `artifact_delete` 审计并立即释放存储配额；会话顶部产物栏逐个下载/删除；校验与下载共用 `resolve_artifact_path`）。
+- [x] P2 **产物历史引用清理**：已修（第五十一轮，删除产物时把本会话历史消息 `meta.artifacts` 匹配条目标记 `deleted=True`（不改正文，返回 `messages_marked`）；`GET /v1/sessions/{id}/artifacts` 对缺失引用幂等对账补标；前端旧卡片渲染为置灰不可点「已删除」占位；新增 `tests/test_artifact_stale_refs.py` 3 条）。
 - [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。
 - [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。
 - [x] P1 **部门/组织树管理**：已修（第十二轮，部门 CRUD/移动子树/成员归部门/审计 + 组织页部门树）。
