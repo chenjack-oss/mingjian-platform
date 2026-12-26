@@ -98,7 +98,8 @@ async function renderKbStatus(){
 /* ---------- 审计日志（P-4） ---------- */
 const AUDIT_LABEL = {
   user_create:'创建用户', user_update:'修改用户', user_rotate_key:'轮换 Key', task_cancel:'取消任务', task_resume:'续跑任务',
-  memory_delete:'删除记忆', session_delete:'删除会话', file_delete:'删除文件', data_purge:'清空我的数据',
+  memory_delete:'删除记忆', session_delete:'删除会话', file_delete:'删除文件',
+  artifact_delete:'删除生成产物', data_purge:'清空我的数据',
   org_create:'创建组织', org_delete:'删除组织',
   org_add_member:'添加组织成员', org_update_member:'修改成员角色',
   org_remove_member:'移除组织成员', org_quota_update:'修改组织配额',

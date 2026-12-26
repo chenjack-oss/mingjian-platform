@@ -164,8 +164,10 @@ def test_export_reports_totals_and_truncation(monkeypatch):
         repo.add_feedback(uid, mi, 1 if i % 2 == 0 else -1, f"反馈{i}", "ok")
 
     # 把单次上限压到 1 条，触发四类集合同时截断（不依赖插 1000+ 行）
-    monkeypatch.setattr(data_service, "EXPORT_LIMITS",
-                        {"tasks": 1, "entities": 1, "memories": 1, "feedback": 1})
+    from src.config import settings
+    for _k in ("export_limit_tasks", "export_limit_entities",
+               "export_limit_memories", "export_limit_feedback"):
+        monkeypatch.setattr(settings, _k, 1)
     exp = data_service.export_user_data(uid)
     c, tot, tr = exp["counts"], exp["totals"], exp["truncated"]
 
@@ -184,8 +186,9 @@ def test_export_reports_totals_and_truncation(monkeypatch):
     assert len(exp["entities"]) == 1 and len(exp["feedback"]) == 1
 
     # 未超上限（默认上限）时不标截断，totals == counts，note 不带告警
-    monkeypatch.setattr(data_service, "EXPORT_LIMITS",
-                        {"tasks": 1000, "entities": 2000, "memories": 1000, "feedback": 500})
+    for _k, _v in (("export_limit_tasks", 1000), ("export_limit_entities", 2000),
+                   ("export_limit_memories", 1000), ("export_limit_feedback", 500)):
+        monkeypatch.setattr(settings, _k, _v)
     full = data_service.export_user_data(uid)
     assert full["truncated"] == {}
     assert full["totals"] == full["counts"]

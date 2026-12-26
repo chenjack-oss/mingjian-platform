@@ -122,8 +122,13 @@ def remove_member(org_id: str, member_id: str, user_id: str) -> Dict[str, Any]:
 
 
 def org_usage(user_id: str, org_id: str, since_days: int = 30) -> Dict[str, Any]:
-    """组织级 token 用量聚合（所有成员汇总）；非成员 403。"""
+    """组织级 token 用量聚合（所有成员汇总）；非成员 403。
+
+    2026-12-26：since_days 收敛 1~365（与 usage_service.cost_view / apps_service.cost_view
+    同口径）。此前原样下传：传负数会算出未来 cutoff → 用量恒为 0；传超大值等于无界扫全表。
+    """
     _require_member(user_id, org_id)
+    since_days = max(1, min(int(since_days), 365))
     per_model = repo.org_token_usage(org_id, since_days=since_days)
     ip = settings.llm_price_input_per_million
     op = settings.llm_price_output_per_million

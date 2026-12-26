@@ -322,6 +322,16 @@ class Settings:
     # 防止反复上传把磁盘写满（files 表 size 求和，不含 write_document 产物）。
     storage_quota_mb: int = 500
 
+    # ---------- 数据导出单次上限（2026-12-26）----------
+    # /v1/me/export 对单集合单次导出的条数上限（防止一次导出把响应体/内存打爆）。
+    # 超限不静默：响应 totals/truncated 显式标出「导出多少 / 共多少 / 上限多少」。
+    # 取值在 data_service.export_limits() 再收敛到各自上下界（entities/feedback 受
+    # repo 层 5000 硬顶约束，配置更大也不会生效）。
+    export_limit_tasks: int = 1000
+    export_limit_entities: int = 2000
+    export_limit_memories: int = 1000
+    export_limit_feedback: int = 500
+
     @classmethod
     def load(cls) -> "Settings":
         origins = _env("MJ_CORS_ORIGINS", "*")
@@ -392,6 +402,10 @@ class Settings:
             storage_root=_env("MJ_STORAGE_ROOT", "./.data/files"),
             max_upload_mb=_env_int("MJ_MAX_UPLOAD_MB", 50),
             storage_quota_mb=_env_int("MJ_STORAGE_QUOTA_MB", 500),
+            export_limit_tasks=_env_int("MJ_EXPORT_LIMIT_TASKS", 1000),
+            export_limit_entities=_env_int("MJ_EXPORT_LIMIT_ENTITIES", 2000),
+            export_limit_memories=_env_int("MJ_EXPORT_LIMIT_MEMORIES", 1000),
+            export_limit_feedback=_env_int("MJ_EXPORT_LIMIT_FEEDBACK", 500),
             redis_url=_env("MJ_REDIS_URL", _env("REDIS_URL", "")),
             redis_timeout=float(_env("MJ_REDIS_TIMEOUT", "0.5")),
             redis_cooldown=_env_int("MJ_REDIS_COOLDOWN", 10),

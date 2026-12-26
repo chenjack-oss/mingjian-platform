@@ -4,6 +4,17 @@
 
 ## 已修复
 
+### 2026-12-26 · 第五十二轮：参数边界与配置收口——导出上限 env 可配 + 组织用量时间窗收敛 + 审计标签补全（P2，已修）
+- **问题核实（源码审查）**：①`src/services/data_service.py` 的 `EXPORT_LIMITS` 是写死字典，`/v1/me/export` 上限要按部署规模调整只能改代码并发版；②`src/services/orgs_service.py` 的 `org_usage` 把 `since_days` 原样下传 repo（`usage_service.cost_view`、`apps_service.cost_view` 都已收敛 1~365）——传负数会得到未来 cutoff 使用量恒为 0，传超大值等于无界扫描；③`src/web/js/account.js` 的 `AUDIT_LABEL` 覆盖了其余 20 个审计动作，唯独漏了 `artifact_delete`，删产物后审计页显示原始英文 action。
+- **修复**：
+  - `src/config.py`：新增 `export_limit_tasks/entities/memories/feedback`（默认 1000/2000/1000/500，环境变量 `MJ_EXPORT_LIMIT_TASKS/ENTITIES/MEMORIES/FEEDBACK`）。
+  - `src/services/data_service.py`：新增 `EXPORT_LIMIT_DEFAULTS` / `EXPORT_LIMIT_BOUNDS`（tasks 1~10000、entities 1~5000、memories 1~10000、feedback 1~5000，后两者上界与 repo `list_entities`/`list_feedback_for_user` 的 5000 硬顶对齐）与 `export_limits()`（每次调用实时读 settings，非法值回落默认，越界夹取）；`export_user_data` 的查询上限、`counts/totals/truncated/note/export_limits` 全部改用生效值。
+  - `src/services/orgs_service.py`：`org_usage` 入口 `since_days = max(1, min(int(since_days), 365))`，返回体回显收敛后的值。
+  - `src/web/js/account.js`：`AUDIT_LABEL` 补 `artifact_delete:'删除生成产物'`。
+  - `.env.example`：补 `MJ_STORAGE_QUOTA_MB=500` 与 `MJ_EXPORT_LIMIT_*` 注释说明。
+- **测试**：新增 `tests/test_param_bounds.py` 4 条 —— ① 默认值不漂移、`Settings.load()` 读 env、`export_limits()` 对 0/负数/超上界/None 的收敛；② 调小 `export_limit_memories/entities` 后导出条数、`truncated` 明细、`note` 与 `export_limits` 一致，调大后 `truncated == {}`；③ `org_usage` 传 -7 / 0 / 9999 时 `since_days` 分别收敛为 1 / 1 / 365 且历史用量不被负数窗口吞掉；④ 前端审计标签契约。`tests/test_storage_export_symmetry.py` 改为 monkeypatch settings 字段。全量 **448 项**（本地 447 passed + 1 项本机 safe-delete shim EPERM 已知问题）+ 13/13 脚本自检；隔离实例 8765 实测 `MJ_EXPORT_LIMIT_MEMORIES=1` 导出返回 `export_limits.memories=1`、`MJ_EXPORT_LIMIT_ENTITIES=99999` 被夹到 5000，`/js/account.js` 含新标签。
+- **诚实边界**：导出上限在进程启动时从环境变量定型（改 env 需重启容器/进程）；`/v1/orgs/{id}/usage` 的 `since_days` 约束为 1~365 并回显收敛值；历史审计记录里的 action 字段不改写，只是前端展示映射补齐。
+
 ### 2026-12-25 · 第五十一轮：产物历史引用清理——删除后旧卡片不再点出 404（P2，已修）
 - **问题核实（实测复现）**：第五十轮允许单独删除产物，但历史消息 `meta.artifacts` 里的旧引用原样保留 —— 删掉 `report.md` 后历史消息仍带 `{"name":"report.md"}`，点击下载必 404「产物不存在」，用户也看不出该文档已删除；更早删除/丢失的产物引用同样永远停留在「可点」状态（复现：`delete_session_artifact` 只调 `p.unlink()` + 审计，不碰消息；路由表与 repo 无任何产物引用标记逻辑）。
 - **修复**：
@@ -524,6 +535,9 @@
 - [x] P2 **导出截断显式化（`/v1/me/export`）**：已修（第四十九轮，`counts` 补 `memories`；新增 `totals` 真实总数、`truncated` 明细 `{exported,total,limit}`、`export_limits`；`note` 与前端导出提示明确告警；未截断时 `truncated == {}`）。
 - [x] P2 **产物列表 / 产物单独删除**：已修（第五十轮，`GET /v1/sessions/{id}/artifacts` 列产物（排除上传原件）+ `DELETE /v1/sessions/{id}/artifacts/{name}` 删文件、写 `artifact_delete` 审计并立即释放存储配额；会话顶部产物栏逐个下载/删除；校验与下载共用 `resolve_artifact_path`）。
 - [x] P2 **产物历史引用清理**：已修（第五十一轮，删除产物时把本会话历史消息 `meta.artifacts` 匹配条目标记 `deleted=True`（不改正文，返回 `messages_marked`）；`GET /v1/sessions/{id}/artifacts` 对缺失引用幂等对账补标；前端旧卡片渲染为置灰不可点「已删除」占位；新增 `tests/test_artifact_stale_refs.py` 3 条）。
+- [x] P2 **导出上限 env 可配**：已修（第五十二轮，`MJ_EXPORT_LIMIT_TASKS/ENTITIES/MEMORIES/FEEDBACK` → `settings.export_limit_*`，`data_service.export_limits()` 实时读取并把非法值回落默认、越界夹到上下界；tasks 1~10000 / entities 1~5000 / memories 1~10000 / feedback 1~5000，后两者与 repo 5000 硬顶对齐；新增 `tests/test_param_bounds.py`）。
+- [x] P2 **组织用量时间窗收敛**：已修（第五十二轮，`orgs_service.org_usage` 的 `since_days` 收敛 1~365 并回显，负数不再把窗口推到未来导致用量恒为 0）。
+- [x] P2 **审计标签补全**：已修（第五十二轮，前端 `AUDIT_LABEL` 补 `artifact_delete:'删除生成产物'`，删产物审计不再显示原始英文动作）。
 - [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。
 - [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。
 - [x] P1 **部门/组织树管理**：已修（第十二轮，部门 CRUD/移动子树/成员归部门/审计 + 组织页部门树）。
