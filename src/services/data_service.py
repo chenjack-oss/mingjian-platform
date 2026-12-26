@@ -110,7 +110,31 @@ def delete_file(user_id: str, file_id: str) -> Dict[str, Any]:
 
 # 导出单次条数上限（避免一次导出把响应/内存打爆）。超出时不再静默截断：
 # 导出结果里用 totals / truncated 显式标出「导出了多少 / 实际共有多少 / 上限多少」。
-EXPORT_LIMITS = {"tasks": 1000, "entities": 2000, "memories": 1000, "feedback": 500}
+# 2026-12-26：上限不再写死，改由 settings.export_limit_*（环境变量 MJ_EXPORT_LIMIT_*）
+# 配置；export_limits() 每次调用实时读 settings 并收敛到 EXPORT_LIMIT_BOUNDS。
+EXPORT_LIMIT_DEFAULTS = {"tasks": 1000, "entities": 2000, "memories": 1000, "feedback": 500}
+# 上界与 repo 层硬顶对齐：list_entities / list_feedback_for_user 内部最多返回 5000 行，
+# 配置超过 5000 只会让「声明上限」与「实际执行上限」不一致，所以这里直接夹住。
+EXPORT_LIMIT_BOUNDS = {"tasks": (1, 10000), "entities": (1, 5000),
+                       "memories": (1, 10000), "feedback": (1, 5000)}
+
+
+def export_limits() -> Dict[str, int]:
+    """当前生效的导出单次上限（每次调用读 settings；非法值回落默认值，越界夹到上/下界）。"""
+    configured = {
+        "tasks": settings.export_limit_tasks,
+        "entities": settings.export_limit_entities,
+        "memories": settings.export_limit_memories,
+        "feedback": settings.export_limit_feedback,
+    }
+    out: Dict[str, int] = {}
+    for key, (lo, hi) in EXPORT_LIMIT_BOUNDS.items():
+        try:
+            val = int(configured[key])
+        except (TypeError, ValueError):
+            val = EXPORT_LIMIT_DEFAULTS[key]
+        out[key] = max(lo, min(val, hi))
+    return out
 
 
 def export_user_data(user_id: str) -> Dict[str, Any]:
@@ -143,19 +167,20 @@ def export_user_data(user_id: str) -> Dict[str, Any]:
         row.pop("storage_path", None)       # 不外泄服务器路径
         files_out.append(row)
 
+    limits = export_limits()
     tasks_out = []
-    for t in repo.list_tasks(user_id, limit=EXPORT_LIMITS["tasks"]):
+    for t in repo.list_tasks(user_id, limit=limits["tasks"]):
         row = serialize_row(t) or {}
         row.pop("celery_id", None)          # 内部执行句柄
         row.pop("dedupe_key", None)         # 内部幂等键
         tasks_out.append(row)
 
     entities_out = serialize_rows(
-        repo.list_entities(user_id, limit=EXPORT_LIMITS["entities"]))
+        repo.list_entities(user_id, limit=limits["entities"]))
     feedback_out = serialize_rows(
-        repo.list_feedback_for_user(user_id, limit=EXPORT_LIMITS["feedback"]))
+        repo.list_feedback_for_user(user_id, limit=limits["feedback"]))
     memories_out = serialize_rows(
-        repo.list_memories(user_id, scope="user", limit=EXPORT_LIMITS["memories"]))
+        repo.list_memories(user_id, scope="user", limit=limits["memories"]))
 
     counts = {
         "sessions": len(sessions_out),
@@ -171,7 +196,7 @@ def export_user_data(user_id: str) -> Dict[str, Any]:
     totals = {**counts, **true_totals}
     truncated = {
         key: {"exported": counts[key], "total": totals[key], "limit": limit}
-        for key, limit in EXPORT_LIMITS.items()
+        for key, limit in limits.items()
         if totals[key] > counts[key]
     }
     note = ("仅含当前用户个人工作区数据；不含 API Key（系统只存哈希）、"
@@ -195,7 +220,7 @@ def export_user_data(user_id: str) -> Dict[str, Any]:
         "counts": counts,
         "totals": totals,
         "truncated": truncated,
-        "export_limits": dict(EXPORT_LIMITS),
+        "export_limits": limits,
         "note": note,
     }
 

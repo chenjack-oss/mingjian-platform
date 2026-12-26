@@ -8,7 +8,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white&style=flat-square)](#)
 [![LangGraph](https://img.shields.io/badge/LangGraph-1.x-1C3C3C?style=flat-square)](#)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white&style=flat-square)](#)
-[![Tests](https://img.shields.io/badge/tests-444%20passed-2ea44f?style=flat-square)](#质量与评测)
+[![Tests](https://img.shields.io/badge/tests-448%20passed-2ea44f?style=flat-square)](#质量与评测)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 [快速开始](#快速开始) · [架构](#架构) · [核心特性](#核心特性) · [可观测性与告警](#可观测性与告警) · [质量与评测](#质量与评测) · [已知边界与决策](#已知边界与决策) · [交付记录](docs/DELIVERY_LOG.md)
@@ -248,7 +248,7 @@ docker run --rm -v "$PWD/deploy/observability/alertmanager.yml:/cfg.yml:ro" prom
 
 | 维度 | 现状 |
 |---|---|
-| 自动化测试 | **444 项**（CI 全量通过）+ **13** 个脚本式自检（`python -m tests.run_scripts`） |
+| 自动化测试 | **448 项**（CI 全量通过）+ **13** 个脚本式自检（`python -m tests.run_scripts`） |
 | CI | pytest + 脚本自检 + compileall + 密钥形态扫描；PR → CI 绿 → squash 合并 |
 | 评测门禁 | evalops 中台 HTTP 适配器接入；22 题分层子集；确定性指标（拒答三档 / 工具使用 / 澄清 / 检索），当前 🟢 pass（avg 4.81s） |
 | 故障注入 A/B | 主备降级：仅主供应商 100% 失败时成功率 0/30 → 加入备用链 30/30 |
@@ -267,7 +267,7 @@ docker run --rm -v "$PWD/deploy/observability/alertmanager.yml:/cfg.yml:ro" prom
 | 审计日志轮转 · 依赖漏洞扫描 · KB 文档管理 | 暂不做；单机自用部署，多租户 / 对外开放前按需处理 |
 | LLM judge 评测 | 未校准，不进入 CI 门禁；门禁只用确定性指标 |
 | 内容闸门 | 确定性规则 + 可选外部审核网关，非语义审核；`/v1/me/export` 保持原件语义 |
-| 导出单次上限 | tasks 1000 / entities 2000 / memories 1000 / feedback 500；超出时响应 `totals` 给真实总数、`truncated` 标出「导出 / 总数 / 上限」并在 `note` 与前端提示，不再静默截断；sessions/messages/files 无上限 |
+| 导出单次上限 | 默认 tasks 1000 / entities 2000 / memories 1000 / feedback 500，可用 `MJ_EXPORT_LIMIT_TASKS/ENTITIES/MEMORIES/FEEDBACK` 配置（生效值收敛到各自上下界：tasks 1~10000、entities 1~5000、memories 1~10000、feedback 1~5000，entities/feedback 受 repo 层 5000 硬顶约束）；超出时响应 `totals` 给真实总数、`truncated` 标出「导出 / 总数 / 上限」并在 `note` 与前端提示，不再静默截断；sessions/messages/files 无上限 |
 | 可观测栈边界 | 单机 Prometheus + 单实例 Alertmanager，只采 API 进程；`promdata` 保留 15 天 |
 
 完整清单见 [SECURITY.md](SECURITY.md) 与 [docs/QA_SMALL_ISSUES.md](docs/QA_SMALL_ISSUES.md)。
@@ -289,7 +289,7 @@ src/
 ├── observe/        # 指标、日志、告警规则
 ├── db/             # 引擎、表结构、repo
 └── web/            # 控制台（HTML 壳 + app.css + app.js + 15 个 js 模块）
-tests/              # 92 个测试文件：pytest 444 项 + 13 个脚本式自检
+tests/              # 94 个测试文件：pytest 448 项 + 13 个脚本式自检
 scripts/            # bootstrap / smoke / 评测适配与门禁 / 运维探针
 deploy/             # 部署文档、nginx 配置、observability（prometheus / alerts / alertmanager / grafana）
 evals/              # evalops 报告、基线与门禁策略
