@@ -46,6 +46,11 @@ async function refreshList(){
       const v = nt.trim(); if(!v) return;
       const rr = await api('/v1/sessions/'+s.id, {method:'PATCH', body: JSON.stringify({title:v})});
       if(rr.ok){ if(s.id===sid) $('title').textContent=v; refreshList(); }
+      else {
+        let msg = '重命名失败';
+        try{ const d = await rr.json(); if(d.detail) msg += '：' + d.detail; }catch(e){}
+        alert(msg);
+      }
     };
     const del = document.createElement('button'); del.className='hact'; del.type='button';
     del.textContent='×'; del.title='删除会话';
