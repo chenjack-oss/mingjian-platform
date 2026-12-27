@@ -36,10 +36,36 @@ def require_session(user_id: str, session_id: str) -> Dict[str, Any]:
         raise ForbiddenError("无权访问该会话")
 
 
-def create_session(user_id: str, title: str, preferred_tier: str) -> Dict[str, Any]:
-    """新建会话（创建者即 owner）。preferred_tier 必须是 auto 或四档之一。"""
+# 2026-12-27 审查（第五十三轮）：会话写接口输入边界
+#  - title 与 sessions.title 的 String(256) 对齐：SQLite 不拦超长，Postgres 会 DataError → 500；
+#  - status 只允许 active / archived；
+#  - preferred_tier 与 create_session 同口径（此前 PATCH 完全不校验，能写进任意字符串）。
+TITLE_MAX_LEN = 256
+SESSION_STATUSES = ("active", "archived")
+
+
+def _normalize_title(title: Optional[str], *, allow_default: bool) -> str:
+    """裁剪首尾空白；空白标题创建时回落默认、更新时 400；超长 400（不落库）。"""
+    t = (title or "").strip()
+    if not t:
+        if allow_default:
+            return "新对话"
+        raise BadRequestError("标题不能为空")
+    if len(t) > TITLE_MAX_LEN:
+        raise BadRequestError(f"标题过长：最多 {TITLE_MAX_LEN} 个字符")
+    return t
+
+
+def _validate_preferred_tier(preferred_tier: str) -> str:
     if preferred_tier not in [AUTO, *ALL_TIERS]:
         raise BadRequestError(f"preferred_tier 必须是 auto 或 {ALL_TIERS}")
+    return preferred_tier
+
+
+def create_session(user_id: str, title: str, preferred_tier: str) -> Dict[str, Any]:
+    """新建会话（创建者即 owner）。preferred_tier 必须是 auto 或四档之一。"""
+    preferred_tier = _validate_preferred_tier(preferred_tier)
+    title = _normalize_title(title, allow_default=True)
     sess = repo.create_session(user_id, title, preferred_tier)
     return {"session": serialize_row(sess),
             "thread_id": make_thread_id(user_id, sess["id"])}
@@ -70,9 +96,23 @@ def get_session_detail(user_id: str, session_id: str) -> Dict[str, Any]:
 
 
 def update_session(user_id: str, session_id: str, fields: Dict[str, Any]) -> Dict[str, Any]:
-    """部分更新会话（title / status / preferred_tier）；未传字段不动。"""
+    """部分更新会话（title / status / preferred_tier）；未传/None 字段不动。
+
+    2026-12-27：写前统一校验（空标题 / 超长标题 / 非法 status / 非法 preferred_tier → 400），
+    校验失败不落库；归属校验仍由 repo.update_session（空 patch 也会过 get_session）。
+    """
+    patch: Dict[str, Any] = {}
+    if fields.get("title") is not None:
+        patch["title"] = _normalize_title(fields["title"], allow_default=False)
+    if fields.get("status") is not None:
+        status = str(fields["status"]).strip().lower()
+        if status not in SESSION_STATUSES:
+            raise BadRequestError(f"status 只能是 {' / '.join(SESSION_STATUSES)}")
+        patch["status"] = status
+    if fields.get("preferred_tier") is not None:
+        patch["preferred_tier"] = _validate_preferred_tier(str(fields["preferred_tier"]))
     try:
-        sess = repo.update_session(user_id, session_id, **fields)
+        sess = repo.update_session(user_id, session_id, **patch)
     except repo.NotFound:
         raise NotFoundError("会话不存在")
     except repo.Forbidden:

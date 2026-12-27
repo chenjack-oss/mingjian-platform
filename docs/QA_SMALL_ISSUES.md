@@ -4,6 +4,14 @@
 
 ## 已修复
 
+### 2026-12-27 · 第五十三轮：会话写接口输入边界收口——标题长度/空标题 + status 枚举 + preferred_tier 校验（P2，已修）
+- **问题核实（源码审查）**：①`POST /v1/sessions` 会校验 `preferred_tier`，但 `PATCH /v1/sessions/{id}` 的 `update_session` 直接把字段交给 `repo.update_session`（只过滤 `None`）——任意字符串都能写进 `sessions.preferred_tier` 并在列表/详情原样返回；②`title` 在创建/更新都没有长度上限也没有空串校验：`sessions.title` 是 `String(256)`，SQLite 不拦，Postgres 上超长标题会 DataError → 500，空白或空串也能把会话名改空；③`status` 无枚举校验，任意字符串都能落库（合法值只有 `active / archived`）。前端重命名 `PATCH` 失败时静默无提示。
+- **修复**：
+  - `src/services/sessions_service.py`：新增 `TITLE_MAX_LEN = 256`、`SESSION_STATUSES = ("active", "archived")`、`_normalize_title()`（裁剪首尾空白；创建时空白回落「新对话」，更新时空/纯空白 400；超过 256 字符 400）、`_validate_preferred_tier()`；`create_session` 统一走标题规范化 + 档位校验；`update_session` 先校验 `title/status/preferred_tier`（status 小写归一后必须为 active/archived；preferred_tier 与创建同口径），校验失败 400 且不落库；全 None 空 patch 仍返回当前会话（归属校验交由 repo 层）。
+  - `src/web/js/sessions.js`：重命名 `PATCH` 非 2xx 时不再静默，`alert('重命名失败：' + detail)`。
+- **测试**：新增 `tests/test_session_input_bounds.py` 3 条 —— ① 创建：纯空白标题回落「新对话」、首尾空白裁剪、超 256 字符 400 且不落库、恰好 256 字符可创建；② PATCH：非法 preferred_tier / 非法 status / 空标题 / 纯空白 / 超长标题均 400 且原值不变，合法更新（裁剪 + tier + status）生效，空 patch 返回当前会话，越权 403、不存在 404；③ 前端失败提示契约。全量 **451 项**（本地 450 passed + 1 项本机 safe-delete shim EPERM 已知问题）+ 13/13 脚本自检；`node --check src/web/js/sessions.js` 通过。
+- **诚实边界**：只收口明辨侧会话写接口；对话首轮自动生成标题（`service.py`/`stream.py` 取前 20 字直写 repo）不经过本校验但天然 ≤20 字；历史已写入的脏数据不回填；未做浏览器端到端实测（本次前端仅一处失败提示文案）。
+
 ### 2026-12-26 · 第五十二轮：参数边界与配置收口——导出上限 env 可配 + 组织用量时间窗收敛 + 审计标签补全（P2，已修）
 - **问题核实（源码审查）**：①`src/services/data_service.py` 的 `EXPORT_LIMITS` 是写死字典，`/v1/me/export` 上限要按部署规模调整只能改代码并发版；②`src/services/orgs_service.py` 的 `org_usage` 把 `since_days` 原样下传 repo（`usage_service.cost_view`、`apps_service.cost_view` 都已收敛 1~365）——传负数会得到未来 cutoff 使用量恒为 0，传超大值等于无界扫描；③`src/web/js/account.js` 的 `AUDIT_LABEL` 覆盖了其余 20 个审计动作，唯独漏了 `artifact_delete`，删产物后审计页显示原始英文 action。
 - **修复**：
@@ -538,6 +546,7 @@
 - [x] P2 **导出上限 env 可配**：已修（第五十二轮，`MJ_EXPORT_LIMIT_TASKS/ENTITIES/MEMORIES/FEEDBACK` → `settings.export_limit_*`，`data_service.export_limits()` 实时读取并把非法值回落默认、越界夹到上下界；tasks 1~10000 / entities 1~5000 / memories 1~10000 / feedback 1~5000，后两者与 repo 5000 硬顶对齐；新增 `tests/test_param_bounds.py`）。
 - [x] P2 **组织用量时间窗收敛**：已修（第五十二轮，`orgs_service.org_usage` 的 `since_days` 收敛 1~365 并回显，负数不再把窗口推到未来导致用量恒为 0）。
 - [x] P2 **审计标签补全**：已修（第五十二轮，前端 `AUDIT_LABEL` 补 `artifact_delete:'删除生成产物'`，删产物审计不再显示原始英文动作）。
+- [x] P2 **会话写接口输入边界**：已修（第五十三轮，`sessions_service` 统一校验：创建/更新标题裁剪空白、空标题创建回落「新对话」/更新 400、超 256 字符 400（对齐 `String(256)`，避免 Postgres DataError 500）；`status` 只允许 active/archived；`PATCH` 的 `preferred_tier` 与创建同口径校验；校验失败不落库；前端重命名失败提示后端 detail；新增 `tests/test_session_input_bounds.py` 3 条）。
 - [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。
 - [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。
 - [x] P1 **部门/组织树管理**：已修（第十二轮，部门 CRUD/移动子树/成员归部门/审计 + 组织页部门树）。
