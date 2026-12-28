@@ -4,6 +4,17 @@
 
 ## 已修复
 
+### 2026-12-28 · 第五十四轮：管理写接口创建边界收口——创建用户/组织/应用名称与角色校验 + 旧角色 user 密级口径统一（P2，已修）
+- **问题核实（源码 + 实测复现）**：①`POST /v1/users` 的 `name` 无长度/空白校验（`users.name` 是 `String(128)`，SQLite 不拦、Postgres 超长 DataError → 500），实测 `name` 200 字 + `role="root"` 直接 200 落库；`role` 无枚举校验，与 `PATCH /v1/users/{id}` 只认 `employee/manager/hr/admin` 口径不一致；②省略 role 默认 `"user"`（不在四档里）：Tool Gateway 把 `user` 按 employee 放行工具，但 `authorizer.clearance_of` 查 `ROLE_CLEARANCE` 无 `user` 落到兜底 1（公开）——同批旧默认用户工具权限=employee、密级=1 两处不一致；③`POST /v1/orgs` 传 `"   "` 返回 200 且原样保存空格；④`POST /v1/apps` 传 `"   "` 返回 200，名称被 repo 静默回落成 app_id（`PATCH` 同样输入会 400）。
+- **修复**：
+  - `src/services/users_service.py`：新增 `USER_NAME_MAX_LEN=128`、`_normalize_create_name`（裁剪空白；空/超 128 字 400）、`_normalize_create_role`（裁剪；旧别名 `user` → `employee`；不在四档 400）；`create_user` 写前校验，失败 400 不落库不写审计；审计 detail 用归一后的 `name`/`role`。
+  - `src/api/server.py`：`CreateUserIn.role` 默认值 `"user"` → `"employee"`（旧值 `"user"` 仍接受并归一）。
+  - `src/services/orgs_service.py`：新增 `_normalize_org_name`（空白 400、超 128 字 400），`create_org` 写前校验并裁剪，审计 detail 用裁剪后名称。
+  - `src/services/apps_service.py`：抽出 `_normalize_app_name`（裁剪空白、非空 ≤128 字，400 文案与 PATCH 一致），`create_app` 与 `update_app` 共用；创建时不再回落成 app_id。
+  - `src/authz/authorizer.py`：`clearance_of` 把旧 `role="user"` 按 `employee` 处理（与 `gateway.check_tool_permission` 同口径）。
+- **测试**：新增 `tests/test_admin_create_bounds.py` 4 条 —— ① 创建用户：name 空/空白/129 字 400 不落库不写审计、role `root` 400、省略 role 默认 employee、name 裁剪、旧 `user` 归一 employee、恰好 128 字可创建；② 旧 `user` 密级上限 == employee == 2，显式 `secret_clearance` 优先，未知角色/空用户 fail-closed 1；③ 创建组织：空白 400 不落库、129 字 400/422、合法名裁剪并写审计；④ 创建应用：空白名 400 不落库、超长 400/422、合法名裁剪并写审计、PATCH 空白名仍 400。全量 **455 项**（本地 454 passed + 1 项本机 safe-delete shim EPERM 已知问题）+ 13/13 脚本自检。
+- **诚实边界**：`repo.create_user` / `scripts/bootstrap.py` 直调路径默认 role 仍为 `"user"`（兼容旧脚本；网关与密级判定均已按 employee 处理）；历史已存在的空白名称/非法角色脏数据不回填；前端三处创建入口本身已做 `.trim()` 与空值拦截，本次未改前端。
+
 ### 2026-12-27 · 第五十三轮：会话写接口输入边界收口——标题长度/空标题 + status 枚举 + preferred_tier 校验（P2，已修）
 - **问题核实（源码审查）**：①`POST /v1/sessions` 会校验 `preferred_tier`，但 `PATCH /v1/sessions/{id}` 的 `update_session` 直接把字段交给 `repo.update_session`（只过滤 `None`）——任意字符串都能写进 `sessions.preferred_tier` 并在列表/详情原样返回；②`title` 在创建/更新都没有长度上限也没有空串校验：`sessions.title` 是 `String(256)`，SQLite 不拦，Postgres 上超长标题会 DataError → 500，空白或空串也能把会话名改空；③`status` 无枚举校验，任意字符串都能落库（合法值只有 `active / archived`）。前端重命名 `PATCH` 失败时静默无提示。
 - **修复**：
@@ -547,6 +558,7 @@
 - [x] P2 **组织用量时间窗收敛**：已修（第五十二轮，`orgs_service.org_usage` 的 `since_days` 收敛 1~365 并回显，负数不再把窗口推到未来导致用量恒为 0）。
 - [x] P2 **审计标签补全**：已修（第五十二轮，前端 `AUDIT_LABEL` 补 `artifact_delete:'删除生成产物'`，删产物审计不再显示原始英文动作）。
 - [x] P2 **会话写接口输入边界**：已修（第五十三轮，`sessions_service` 统一校验：创建/更新标题裁剪空白、空标题创建回落「新对话」/更新 400、超 256 字符 400（对齐 `String(256)`，避免 Postgres DataError 500）；`status` 只允许 active/archived；`PATCH` 的 `preferred_tier` 与创建同口径校验；校验失败不落库；前端重命名失败提示后端 detail；新增 `tests/test_session_input_bounds.py` 3 条）。
+- [x] P2 **管理写接口创建边界**：已修（第五十四轮，`POST /v1/users` name 裁剪/1~128 字、role 四档校验（旧 `user` 归一 employee）、默认 role 改 employee；`POST /v1/orgs` 空白/超长名 400；`POST /v1/apps` 空白名 400 不再回落 app_id（与 PATCH 共用 `_normalize_app_name`）；`authorizer.clearance_of` 旧 `role="user"` 按 employee 处理（密级 2）；新增 `tests/test_admin_create_bounds.py` 4 条）。
 - [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。
 - [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。
 - [x] P1 **部门/组织树管理**：已修（第十二轮，部门 CRUD/移动子树/成员归部门/审计 + 组织页部门树）。

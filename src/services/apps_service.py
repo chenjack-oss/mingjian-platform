@@ -95,8 +95,20 @@ def list_apps() -> Dict[str, Any]:
             "scope_catalog": app_scope.SCOPE_CATALOG}
 
 
+APP_NAME_MAX_LEN = 128
+
+
+def _normalize_app_name(val: Any) -> str:
+    """应用名称：裁剪空白、非空、≤128 字（创建与 PATCH 共用同一口径）。"""
+    nm = str(val or "").strip()
+    if not nm or len(nm) > APP_NAME_MAX_LEN:
+        raise BadRequestError(f"name 不能为空且不超过 {APP_NAME_MAX_LEN} 字")
+    return nm
+
+
 def create_app(data: Dict[str, Any]) -> Dict[str, Any]:
-    """创建接入应用（校验 owner 活跃、组织存在、scope 规范化、配额/预算字段）。"""
+    """创建接入应用（校验 owner 活跃、组织存在、名称/scope/配额/预算字段）。"""
+    name = _normalize_app_name(data.get("name"))
     owner = repo.get_user_by_id(data["owner_id"])
     if owner is None:
         raise NotFoundError("拥有者用户不存在")
@@ -118,7 +130,7 @@ def create_app(data: Dict[str, Any]) -> Dict[str, Any]:
                  if data.get("budget_action") is not None else "alert")
     except ValueError as e:
         raise BadRequestError(str(e))
-    app = repo.create_app(data["name"], data["owner_id"], org_id=org_id,
+    app = repo.create_app(name, data["owner_id"], org_id=org_id,
                           description=data.get("description", ""), scopes=scopes,
                           quota_messages_per_day=qm, quota_searches_per_day=qs,
                           budget_cny=b_cny, budget_tokens=b_tok, budget_action=b_act)
@@ -144,10 +156,7 @@ def update_app(app_id: str, raw: Dict[str, Any]) -> Dict[str, Any]:
         raise BadRequestError("没有可更新的字段")
     new: Dict[str, Any] = {}
     if "name" in raw:
-        nm = str(raw["name"] or "").strip()
-        if not nm or len(nm) > 128:
-            raise BadRequestError("name 不能为空且不超过 128 字")
-        new["name"] = nm
+        new["name"] = _normalize_app_name(raw["name"])
     if "description" in raw:
         new["description"] = str(raw["description"] or "").strip()[:256]
     if "org_id" in raw:

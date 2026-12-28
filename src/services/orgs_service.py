@@ -47,10 +47,24 @@ def list_orgs(user_id: str) -> Dict[str, Any]:
     return {"count": len(orgs), "orgs": orgs}
 
 
+ORG_NAME_MAX_LEN = 128
+
+
+def _normalize_org_name(name: Any) -> str:
+    """组织名称：裁剪空白、非空、≤128 字（与 orgs.name String(128) / 部门名同口径）。"""
+    nm = str(name or "").strip()
+    if not nm:
+        raise BadRequestError("组织名称不能为空")
+    if len(nm) > ORG_NAME_MAX_LEN:
+        raise BadRequestError(f"组织名称不超过 {ORG_NAME_MAX_LEN} 字")
+    return nm
+
+
 def create_org(user_id: str, name: str) -> Dict[str, Any]:
-    """创建组织，创建者自动成为 owner。"""
-    org = repo.create_org(user_id, name)
-    repo.add_audit(user_id, "org_create", target=org["id"], detail=f"name={name}")
+    """创建组织，创建者自动成为 owner。写前校验名称（空白/超长 400 不落库）。"""
+    nm = _normalize_org_name(name)
+    org = repo.create_org(user_id, nm)
+    repo.add_audit(user_id, "org_create", target=org["id"], detail=f"name={nm}")
     return {"org": org}
 
 
