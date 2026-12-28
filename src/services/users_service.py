@@ -16,11 +16,39 @@ from src.services.common import public_user
 from src.services.errors import BadRequestError, ConflictError, NotFoundError
 
 
+# 2026-12-28 审查（第五十四轮）：创建用户接口的输入边界
+#  - name 无长度/空白校验：users.name 是 String(128)，SQLite 不拦、Postgres 超长 DataError → 500；
+#  - role 无枚举校验：任意字符串都能落库，且与 PATCH 的校验口径不一致（PATCH 只认四档）。
+#  - 旧默认角色 "user" 保留为兼容别名（网关/密级判定都按 employee 处理），入库归一成 employee。
+USER_NAME_MAX_LEN = 128
+_LEGACY_ROLE_ALIASES = {"user": "employee"}
+
+
+def _normalize_create_name(name: Any) -> str:
+    nm = str(name or "").strip()
+    if not nm or len(nm) > USER_NAME_MAX_LEN:
+        raise BadRequestError(f"name 不能为空且不超过 {USER_NAME_MAX_LEN} 字")
+    return nm
+
+
+def _normalize_create_role(role: Any) -> str:
+    r = str(role or "").strip()
+    r = _LEGACY_ROLE_ALIASES.get(r, r)
+    if r not in repo.USER_ROLES:
+        raise BadRequestError("role 必须是 employee / manager / hr / admin 之一")
+    return r
+
+
 def create_user(name: str, role: str) -> Dict[str, Any]:
-    """创建用户并写 user_create 审计；明文 Key 只在此响应出现一次。"""
-    res = repo.create_user(name, role)
+    """创建用户并写 user_create 审计；明文 Key 只在此响应出现一次。
+
+    写前校验：name 裁剪空白且 1~128 字；role 归一并必须为四档之一（非法值 400 不落库）。
+    """
+    nm = _normalize_create_name(name)
+    rl = _normalize_create_role(role)
+    res = repo.create_user(nm, rl)
     repo.add_audit(res["user"]["id"], "user_create", target=res["user"]["id"],
-                   detail=f"name={name}, role={role}")
+                   detail=f"name={nm}, role={rl}")
     return {"user": public_user(res["user"]), "api_key": res["api_key"],
             "hint": "请立即保存此 Key，系统不再保存明文"}
 

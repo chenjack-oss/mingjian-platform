@@ -501,7 +501,7 @@ async def me_purge(body: PurgeDataIn, user: Dict = Depends(auth.current_user)):
 # ---------------------------------------------------------------------------
 class CreateUserIn(BaseModel):
     name: str = ""
-    role: str = "user"
+    role: str = "employee"       # 默认 employee；旧值 "user" 仍接受并归一为 employee
 
 
 @app.post("/v1/users", dependencies=[Depends(auth.require_admin)])

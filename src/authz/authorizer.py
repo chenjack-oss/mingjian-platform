@@ -36,7 +36,12 @@ def clearance_of(user: Optional[Dict[str, Any]]) -> int:
             return int(raw)
         except (TypeError, ValueError):
             pass
-    return ROLE_CLEARANCE.get(str(user.get("role") or "employee"), 1)
+    role = str(user.get("role") or "employee").strip()
+    if role == "user":
+        # 兼容旧库默认角色 user：与 Tool Gateway（gateway.check_tool_permission）同口径，
+        # 按最小权限 employee 处理（此前这里落到兜底 1=公开，工具权限=employee 但密级=1，两处不一致）
+        role = "employee"
+    return ROLE_CLEARANCE.get(role, 1)
 
 
 def can_access(user: Optional[Dict[str, Any]],
