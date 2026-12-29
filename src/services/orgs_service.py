@@ -16,7 +16,8 @@ from src.db import repo
 from src.governance import budget as budget_mod
 from src.services import validation
 from src.services.common import public_user
-from src.services.errors import BadRequestError, ForbiddenError, NotFoundError
+from src.services.errors import (BadRequestError, ConflictError, ForbiddenError,
+                                 NotFoundError)
 from src.services.quota_service import KINDS, org_quota_state
 
 
@@ -90,20 +91,44 @@ def delete_org(user_id: str, org_id: str) -> Dict[str, Any]:
     return {"status": "deleted", "org_id": org_id}
 
 
+MEMBER_ID_MAX_LEN = 64
+MEMBER_ROLES = ("admin", "member")
+
+
 def add_member(org_id: str, user_id: str, member_id: str, role: str) -> Dict[str, Any]:
-    """邀请成员加入（仅 owner/admin）。"""
+    """邀请成员加入（仅 owner/admin）。
+
+    2026-12-29 审查（第五十五轮）：写前校验补齐 ——
+      - 重复加同一成员此前直撞 org_members 复合主键 IntegrityError → 500；
+      - 不存在的 user_id 在 SQLite 下 200 落幽灵成员行（Postgres 上 FK violation → 500）；
+      - 角色与 user_id 长度在落库前显式校验（400 / 404 / 409），失败不写库不写审计。
+    """
     try:
         _require_org_admin(org_id, user_id)
-        repo.add_member(org_id, member_id, role)
-    except ForbiddenError:
+    except (ForbiddenError, repo.Forbidden):
         raise ForbiddenError("仅 owner/admin 可管理成员")
+    if role not in MEMBER_ROLES:
+        raise BadRequestError("成员角色只能是 admin 或 member（owner 只能由创建产生）")
+    mid = str(member_id or "").strip()
+    if not mid or len(mid) > MEMBER_ID_MAX_LEN:
+        raise BadRequestError(f"user_id 不能为空且不超过 {MEMBER_ID_MAX_LEN} 字")
+    if repo.get_user_by_id(mid) is None:
+        raise NotFoundError("用户不存在")
+    cur = repo.get_membership(org_id, mid)
+    if cur is not None:
+        raise ConflictError(
+            f"该用户已是组织成员（当前角色: {cur.get('role') or 'member'}）")
+    try:
+        repo.add_member(org_id, mid, role)
     except repo.Forbidden:
         raise ForbiddenError("仅 owner/admin 可管理成员")
+    except repo.NotFound as e:
+        raise NotFoundError(str(e))
     except ValueError as e:
         raise BadRequestError(str(e))
     repo.add_audit(user_id, "org_add_member", target=org_id,
-                   detail=f"member={member_id}, role={role}")
-    return {"status": "added", "org_id": org_id, "user_id": member_id}
+                   detail=f"member={mid}, role={role}")
+    return {"status": "added", "org_id": org_id, "user_id": mid}
 
 
 def update_member(org_id: str, member_id: str, user_id: str, role: str) -> Dict[str, Any]:

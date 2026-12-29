@@ -4,6 +4,14 @@
 
 ## 已修复
 
+### 2026-12-29 · 第五十五轮：组织成员写接口边界收口——重复添加 409 + 不存在的用户 404 + user_id 长度校验（P2，已修）
+- **问题核实（源码 + 实测复现）**：①`POST /v1/orgs/{id}/members` 重复添加同一成员，`repo.add_member` 直接 insert，撞 `org_members(org_id, user_id)` 复合主键 `IntegrityError` 未被捕获 → 实测返回 **500 Internal Server Error**；②不存在的 `user_id` 在 SQLite 下（不强制外键）实测返回 200 `{"status":"added"}` 并把幽灵成员行写进 `org_members`（`list_members` 内连接 users 不显示，但 `org_member_ids` 会计入成员数/组织用量口径；Postgres 上 FK violation → 500）；③`user_id` 无空白/长度校验（`org_members.user_id` 是 `String(64)`，Postgres 超长 DataError → 500）。
+- **修复**：
+  - `src/services/orgs_service.py`：`add_member` 在 owner/admin 鉴权后写前校验——角色仅 `admin/member`（否则 400）、`user_id` 裁剪首尾空白且 1~64 字（否则 400）、目标用户存在（否则 404「用户不存在」）、该用户已是组织成员（否则 409「该用户已是组织成员（当前角色: …）」）；校验失败不落库不写 `org_add_member` 审计；审计 detail 用裁剪后的 id；新增 `MEMBER_ID_MAX_LEN=64` / `MEMBER_ROLES`。
+  - `src/db/repo.py`：`add_member` 写前校验用户存在（`NotFound`）与已是成员（`ValueError`），并把并发窗口下的 `IntegrityError` 兜底转成 `ValueError`（不再冒 500）；`org_member_ids` 改为内连接 `users`，历史幽灵成员行不计入成员数与组织用量口径（与 `list_members` 同口径）。
+- **测试**：新增 `tests/test_org_member_bounds.py` 4 条 —— ① 重复添加（含改角色）返回 409、审计不增加、角色保持 member 不被篡改；② 不存在 `user_id` 返回 404 且 `org_member_ids` 不变、不写审计；③ 空白/超 64 字 `user_id` 返回 400/422 不落库，合法 id 首尾空白裁剪后 200；④ repo 直调：不存在用户 `NotFound`、重复成员 `ValueError`、非法角色 `ValueError`。全量 **459 项**（本地 458 passed + 1 项本机 safe-delete shim EPERM 已知问题）+ 13/13 脚本自检。
+- **诚实边界**：历史已写入的幽灵成员行不做删除迁移，只在 `list_members` / `org_member_ids` 查询侧过滤；`update_member` / `remove_member` 对不存在成员原本已是 404，未改；未做前端改动（组织页成员表单已有错误提示，409/404 detail 直接展示）。
+
 ### 2026-12-28 · 第五十四轮：管理写接口创建边界收口——创建用户/组织/应用名称与角色校验 + 旧角色 user 密级口径统一（P2，已修）
 - **问题核实（源码 + 实测复现）**：①`POST /v1/users` 的 `name` 无长度/空白校验（`users.name` 是 `String(128)`，SQLite 不拦、Postgres 超长 DataError → 500），实测 `name` 200 字 + `role="root"` 直接 200 落库；`role` 无枚举校验，与 `PATCH /v1/users/{id}` 只认 `employee/manager/hr/admin` 口径不一致；②省略 role 默认 `"user"`（不在四档里）：Tool Gateway 把 `user` 按 employee 放行工具，但 `authorizer.clearance_of` 查 `ROLE_CLEARANCE` 无 `user` 落到兜底 1（公开）——同批旧默认用户工具权限=employee、密级=1 两处不一致；③`POST /v1/orgs` 传 `"   "` 返回 200 且原样保存空格；④`POST /v1/apps` 传 `"   "` 返回 200，名称被 repo 静默回落成 app_id（`PATCH` 同样输入会 400）。
 - **修复**：
@@ -559,6 +567,7 @@
 - [x] P2 **审计标签补全**：已修（第五十二轮，前端 `AUDIT_LABEL` 补 `artifact_delete:'删除生成产物'`，删产物审计不再显示原始英文动作）。
 - [x] P2 **会话写接口输入边界**：已修（第五十三轮，`sessions_service` 统一校验：创建/更新标题裁剪空白、空标题创建回落「新对话」/更新 400、超 256 字符 400（对齐 `String(256)`，避免 Postgres DataError 500）；`status` 只允许 active/archived；`PATCH` 的 `preferred_tier` 与创建同口径校验；校验失败不落库；前端重命名失败提示后端 detail；新增 `tests/test_session_input_bounds.py` 3 条）。
 - [x] P2 **管理写接口创建边界**：已修（第五十四轮，`POST /v1/users` name 裁剪/1~128 字、role 四档校验（旧 `user` 归一 employee）、默认 role 改 employee；`POST /v1/orgs` 空白/超长名 400；`POST /v1/apps` 空白名 400 不再回落 app_id（与 PATCH 共用 `_normalize_app_name`）；`authorizer.clearance_of` 旧 `role="user"` 按 employee 处理（密级 2）；新增 `tests/test_admin_create_bounds.py` 4 条）。
+- [x] P2 **组织成员写接口边界**：已修（第五十五轮，`POST /v1/orgs/{id}/members` 重复添加 409 不再 500、不存在用户 404 不再写幽灵成员行、user_id 裁剪并限 1~64 字；`repo.add_member` 写前校验 + IntegrityError 兜底；`org_member_ids` 内连接 users 过滤历史幽灵行；新增 `tests/test_org_member_bounds.py` 4 条）。
 - [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。
 - [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。
 - [x] P1 **部门/组织树管理**：已修（第十二轮，部门 CRUD/移动子树/成员归部门/审计 + 组织页部门树）。
