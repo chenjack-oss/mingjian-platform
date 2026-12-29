@@ -1515,10 +1515,22 @@ def delete_org(user_id: str, org_id: str) -> None:
 
 
 def add_member(org_id: str, user_id: str, role: str = "member") -> None:
-    """加入组织。role 仅允许 admin/member（owner 只能由创建产生）。"""
+    """加入组织。role 仅允许 admin/member（owner 只能由创建产生）。
+
+    写前校验 + IntegrityError 兜底（并发重复加入不再冒 500）：
+      - 用户不存在 → NotFound（避免 SQLite 下写入幽灵成员行 / Postgres 下 FK violation）；
+      - 已是成员 → ValueError（与角色非法同口径 400）。
+    """
     if role not in ("admin", "member"):
         raise ValueError("成员角色只能是 admin 或 member")
-    db.execute(org_members.insert().values(org_id=org_id, user_id=user_id, role=role))
+    if get_user_by_id(user_id) is None:
+        raise NotFound(f"用户不存在: {user_id}")
+    if get_membership(org_id, user_id) is not None:
+        raise ValueError("该用户已是组织成员")
+    try:
+        db.execute(org_members.insert().values(org_id=org_id, user_id=user_id, role=role))
+    except sa.exc.IntegrityError as e:
+        raise ValueError("该用户已是组织成员或组织不存在") from e
 
 
 def list_members(org_id: str) -> List[Dict[str, Any]]:
@@ -1726,8 +1738,15 @@ def remove_user_department(org_id: str, dept_id: str, user_id: str) -> Dict[str,
 
 
 def org_member_ids(org_id: str) -> List[str]:
-    """组织的所有成员 user_id（用于组织级用量聚合）。"""
-    rows = db.fetch_all(org_members.select().where(org_members.c.org_id == org_id))
+    """组织的所有成员 user_id（用于组织级用量聚合）。
+
+    与 users 做内连接：历史上通过 add_member 漏洞写入的「不存在用户」幽灵成员行
+    不计入成员数/用量口径（list_members 同样是 inner join）。
+    """
+    rows = db.fetch_all(
+        sa.select(org_members.c.user_id)
+        .join(users, org_members.c.user_id == users.c.id)
+        .where(org_members.c.org_id == org_id))
     return [r["user_id"] for r in rows]
 
 
