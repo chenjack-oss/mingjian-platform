@@ -1509,6 +1509,12 @@ def delete_org(user_id: str, org_id: str) -> None:
     db.execute(memories.delete()
                .where(memories.c.scope == "org")
                .where(memories.c.owner_id == org_id))
+    # 部门行即将被删：先清空归属这些部门的 users.dept_id（users.dept_id 是全局列，
+    # 留着会变成指向已删部门的悬空引用，仍参与 ABAC 同部门判定与部门预算归属）
+    dept_ids = [r["id"] for r in db.fetch_all(
+        departments.select().where(departments.c.org_id == org_id))]
+    if dept_ids:
+        db.execute(users.update().where(users.c.dept_id.in_(dept_ids)).values(dept_id=None))
     db.execute(departments.delete().where(departments.c.org_id == org_id))
     db.execute(org_members.delete().where(org_members.c.org_id == org_id))
     db.execute(orgs.delete().where(orgs.c.id == org_id))
@@ -1563,8 +1569,27 @@ def update_member_role(org_id: str, user_id: str, role: str) -> None:
                .values(role=role))
 
 
-def remove_member(org_id: str, user_id: str) -> None:
-    """移除成员。不能移除 owner。"""
+def _clear_dept_of_member(org_id: str, user_id: str) -> str:
+    """若该用户的 users.dept_id 指向本组织下的部门，清空并返回部门 id；否则返回 ""。
+
+    2026-12-30 审查（第五十六轮）：users.dept_id 是全局单列，与组织成员关系分开存。
+    成员被移出组织后若不清 dept_id，会同时造成：
+      1. 已离开的人仍被 ABAC「同部门 + 密级」判定为部门内成员（权限残留）；
+      2. 部门 member_count 仍显示 1、delete_department 永远 400「仍有 N 名用户」；
+      3. 部门预算仍按该用户 dept_id 归集消耗。
+    """
+    u = get_user_by_id(user_id)
+    did = (u or {}).get("dept_id")
+    if not did:
+        return ""
+    if _dept_in_org(org_id, did) is None:
+        return ""
+    db.execute(users.update().where(users.c.id == user_id).values(dept_id=None))
+    return did
+
+
+def remove_member(org_id: str, user_id: str) -> str:
+    """移除成员。不能移除 owner。返回被一并清空的部门 id（无则 ""）。"""
     cur = get_membership(org_id, user_id)
     if cur is None:
         raise NotFound(f"成员不存在: {user_id}")
@@ -1572,6 +1597,7 @@ def remove_member(org_id: str, user_id: str) -> None:
         raise Forbidden("不能移除组织 owner（如需解散请删除组织）")
     db.execute(org_members.delete().where(
         (org_members.c.org_id == org_id) & (org_members.c.user_id == user_id)))
+    return _clear_dept_of_member(org_id, user_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1595,9 +1621,12 @@ def list_departments(org_id: str) -> List[Dict[str, Any]]:
     out = [dict(r) for r in rows]
     if not out:
         return out
+    # 成员数只算仍是本组织成员的用户（内连接 org_members）：已移出组织但 dept_id 未清的
+    # 历史脏行不计入（与 list_members / org_member_ids 同口径）。
     counts = db.fetch_all(
         sa.select(users.c.dept_id, sa.func.count(users.c.id).label("n"))
-        .where(users.c.dept_id.is_not(None))
+        .select_from(users.join(org_members, org_members.c.user_id == users.c.id))
+        .where((users.c.dept_id.is_not(None)) & (org_members.c.org_id == org_id))
         .group_by(users.c.dept_id))
     cmap = {r["dept_id"]: int(r["n"] or 0) for r in counts}
     for d in out:
@@ -1611,7 +1640,9 @@ def get_department(org_id: str, dept_id: str) -> Optional[Dict[str, Any]]:
         return None
     d = dict(row)
     d["member_count"] = len(db.fetch_all(
-        users.select().where(users.c.dept_id == dept_id)))
+        sa.select(users.c.id)
+        .select_from(users.join(org_members, org_members.c.user_id == users.c.id))
+        .where((users.c.dept_id == dept_id) & (org_members.c.org_id == org_id))))
     return d
 
 
@@ -1704,9 +1735,15 @@ def delete_department(org_id: str, dept_id: str) -> None:
         (departments.c.org_id == org_id) & (departments.c.parent_id == dept_id)))
     if kids:
         raise ValueError("该部门下还有子部门，请先删除子部门")
-    members = db.fetch_all(users.select().where(users.c.dept_id == dept_id))
-    if members:
-        raise ValueError(f"仍有 {len(members)} 名用户属于该部门，请先调整用户部门")
+    # 只统计「仍是本组织成员」的部门归属；不在组织里却残留 dept_id 的历史脏行不阻断删除，
+    # 删除前一并清掉（否则部门会被永久卡住，且权限残留）。
+    member_ids = set(org_member_ids(org_id))
+    all_rows = db.fetch_all(users.select().where(users.c.dept_id == dept_id))
+    still = [u for u in all_rows if u["id"] in member_ids]
+    if still:
+        raise ValueError(f"仍有 {len(still)} 名用户属于该部门，请先调整用户部门")
+    if all_rows:
+        db.execute(users.update().where(users.c.dept_id == dept_id).values(dept_id=None))
     db.execute(departments.delete().where(
         (departments.c.org_id == org_id) & (departments.c.id == dept_id)))
 
