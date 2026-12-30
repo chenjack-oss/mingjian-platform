@@ -4,6 +4,14 @@
 
 ## 已修复
 
+### 2026-12-30 · 第五十六轮：组织成员/部门归属一致性——移出组织/删除组织清空 users.dept_id，部门成员数按现任成员口径（P2，已修）
+- **问题核实（源码 + 实测复现）**：`users.dept_id` 是全局单列，与 `org_members` 成员关系分开存；移除成员（`repo.remove_member`）只删组织成员行、删除组织（`repo.delete_org`）只删部门行，都不清 `users.dept_id`。实测：组织成员被分配部门后移出组织，200 返回 removed，但 `users.dept_id` 仍是该部门 id → ①`authorizer.can_access` 仍按「同部门 + 密级」放行该部门文档（离组织的人保留部门权限）；②部门 `member_count` 仍显示 1，`DELETE /v1/orgs/{id}/departments/{did}` 恒 400「仍有 1 名用户属于该部门」，部门被永久卡死；③部门预算/用量仍按该 `dept_id` 归集；删除组织后 `users.dept_id` 指向已删部门成为悬空引用。
+- **修复**：
+  - `src/db/repo.py`：新增 `_clear_dept_of_member(org_id, user_id)`（仅当 `dept_id` 指向本组织部门时清空并返回部门 id）；`remove_member` 删成员行后调用它并返回被清空的部门 id；`delete_org` 删部门行前清空所有归属该组织部门的 `users.dept_id`；`delete_department` 只把「仍在本组织的成员」当作删除阻断，历史残留的非成员脏行不阻断并在删除时顺带清空其 `dept_id`；`list_departments` / `get_department` 的 `member_count` 改为内连接 `org_members` 只统计现任组织成员（与 `list_members` / `org_member_ids` 同口径）。
+  - `src/services/orgs_service.py`：`remove_member` 返回体在有清空时带 `dept_cleared`（部门 id），`org_remove_member` 审计 detail 同步记录 `dept_cleared=...`。
+- **测试**：新增 `tests/test_dept_membership_cleanup.py` 4 条 —— ①移出组织后 `dept_id` 清空、`can_access` 不再放行部门文档、部门可正常删除、返回体与审计含 `dept_cleared`；②同时属于两组织，从无部门的 B 组织移除不清 A 部门归属，从 A 移除才清；③删除组织清空归属用户的 `dept_id`，不留悬空引用；④历史脏行（非成员但带部门 `dept_id`）：不计入 `member_count`、不阻断删除、删除时被清空，正式成员仍阻断。全量 **463 项**（本地 462 passed + 1 项本机 safe-delete shim EPERM 已知问题）+ 13/13 脚本自检。
+- **诚实边界**：不回填历史已被移除但 `dept_id` 残留的脏行（只在新操作与部门删除/成员数统计侧收敛）；`PATCH /v1/users/{id}` 由平台管理员直接写 `dept_id` 不经组织成员校验的既有路径未改；组织前端页面未加部门成员明细/移除按钮（已有 API `DELETE .../departments/{did}/members/{uid}` 可用）。
+
 ### 2026-12-29 · 第五十五轮：组织成员写接口边界收口——重复添加 409 + 不存在的用户 404 + user_id 长度校验（P2，已修）
 - **问题核实（源码 + 实测复现）**：①`POST /v1/orgs/{id}/members` 重复添加同一成员，`repo.add_member` 直接 insert，撞 `org_members(org_id, user_id)` 复合主键 `IntegrityError` 未被捕获 → 实测返回 **500 Internal Server Error**；②不存在的 `user_id` 在 SQLite 下（不强制外键）实测返回 200 `{"status":"added"}` 并把幽灵成员行写进 `org_members`（`list_members` 内连接 users 不显示，但 `org_member_ids` 会计入成员数/组织用量口径；Postgres 上 FK violation → 500）；③`user_id` 无空白/长度校验（`org_members.user_id` 是 `String(64)`，Postgres 超长 DataError → 500）。
 - **修复**：
@@ -568,6 +576,7 @@
 - [x] P2 **会话写接口输入边界**：已修（第五十三轮，`sessions_service` 统一校验：创建/更新标题裁剪空白、空标题创建回落「新对话」/更新 400、超 256 字符 400（对齐 `String(256)`，避免 Postgres DataError 500）；`status` 只允许 active/archived；`PATCH` 的 `preferred_tier` 与创建同口径校验；校验失败不落库；前端重命名失败提示后端 detail；新增 `tests/test_session_input_bounds.py` 3 条）。
 - [x] P2 **管理写接口创建边界**：已修（第五十四轮，`POST /v1/users` name 裁剪/1~128 字、role 四档校验（旧 `user` 归一 employee）、默认 role 改 employee；`POST /v1/orgs` 空白/超长名 400；`POST /v1/apps` 空白名 400 不再回落 app_id（与 PATCH 共用 `_normalize_app_name`）；`authorizer.clearance_of` 旧 `role="user"` 按 employee 处理（密级 2）；新增 `tests/test_admin_create_bounds.py` 4 条）。
 - [x] P2 **组织成员写接口边界**：已修（第五十五轮，`POST /v1/orgs/{id}/members` 重复添加 409 不再 500、不存在用户 404 不再写幽灵成员行、user_id 裁剪并限 1~64 字；`repo.add_member` 写前校验 + IntegrityError 兜底；`org_member_ids` 内连接 users 过滤历史幽灵行；新增 `tests/test_org_member_bounds.py` 4 条）。
+- [x] P2 **组织成员/部门归属一致性**：已修（第五十六轮，移出组织/删除组织清空 `users.dept_id`（仅限本组织部门），`DELETE .../members/{uid}` 返回 `dept_cleared` 并写审计；`delete_department` 只阻断现任组织成员、历史非成员脏行不阻断并顺带清理；部门 `member_count` 只统计现任组织成员；新增 `tests/test_dept_membership_cleanup.py` 4 条）。
 - [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。
 - [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。
 - [x] P1 **部门/组织树管理**：已修（第十二轮，部门 CRUD/移动子树/成员归部门/审计 + 组织页部门树）。
