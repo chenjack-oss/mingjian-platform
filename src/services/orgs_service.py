@@ -82,13 +82,19 @@ def get_org_detail(user_id: str, org_id: str) -> Dict[str, Any]:
 
 
 def delete_org(user_id: str, org_id: str) -> Dict[str, Any]:
-    """删除组织（仅 owner）。"""
+    """删除组织（仅 owner）。
+
+    2026-12-31（第五十七轮）：返回体带 apps_unbound / documents_removed，
+    审计 detail 同步记录（归属该组织的应用解绑为个人应用、组织文档随组织清理）。
+    """
     try:
-        repo.delete_org(user_id, org_id)
+        res = repo.delete_org(user_id, org_id)
     except repo.Forbidden:
         raise ForbiddenError("仅组织 owner 可删除组织")
-    repo.add_audit(user_id, "org_delete", target=org_id)
-    return {"status": "deleted", "org_id": org_id}
+    detail = (f"apps_unbound={res['apps_unbound']}, "
+              f"documents_removed={res['documents_removed']}")
+    repo.add_audit(user_id, "org_delete", target=org_id, detail=detail)
+    return {"status": "deleted", "org_id": org_id, **res}
 
 
 MEMBER_ID_MAX_LEN = 64
@@ -308,7 +314,15 @@ def create_department(user_id: str, org_id: str, name: str,
 
 def update_department(user_id: str, org_id: str, dept_id: str,
                       raw: Dict[str, Any]) -> Dict[str, Any]:
-    """改名 / 移动部门（移动会改写整棵子树的物化路径）/ 月度预算。仅 owner/admin。"""
+    """改名 / 移动部门（移动会改写整棵子树的物化路径）/ 月度预算。仅 owner/admin。
+
+    2026-12-31（第五十七轮）：先鉴权再校验字段——此前非管理员/非成员传非法字段
+    拿到 400（字段校验结果）而不是 403，与其余写接口「先鉴权」不一致。
+    """
+    try:
+        _require_org_admin(org_id, user_id)
+    except ForbiddenError:
+        raise ForbiddenError("仅 owner/admin 可管理部门")
     if not raw:
         raise BadRequestError("没有可更新的字段")
     # D5-6 预算字段（"__unset__"=未传；None=清除预算）
@@ -320,10 +334,6 @@ def update_department(user_id: str, org_id: str, dept_id: str,
                  if "budget_action" in raw else "__unset__")
     except ValueError as e:
         raise BadRequestError(str(e))
-    try:
-        _require_org_admin(org_id, user_id)
-    except ForbiddenError:
-        raise ForbiddenError("仅 owner/admin 可管理部门")
     try:
         dept = repo.update_department(
             org_id, dept_id,
@@ -371,6 +381,8 @@ def assign_department_member(user_id: str, org_id: str, dept_id: str,
         raise ForbiddenError(str(e))
     except repo.NotFound as e:
         raise NotFoundError(str(e))
+    except repo.Conflict as e:
+        raise ConflictError(str(e))
     except ValueError as e:
         raise BadRequestError(str(e))
     repo.add_audit(user_id, "dept_assign_member", target=dept_id,

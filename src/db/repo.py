@@ -19,8 +19,8 @@ from typing import Any, Dict, List, Optional
 import sqlalchemy as sa
 
 from src.db import engine as db
-from src.db.engine import (app_keys, apps, audit, departments, entities, feedback,
-                           files, memories, memory_entities, memory_extracts,
+from src.db.engine import (app_keys, apps, audit, departments, documents, entities,
+                           feedback, files, memories, memory_entities, memory_extracts,
                            messages, org_members, orgs, sessions, tasks, usage, users)
 from src.identity import keys
 from src.config import settings
@@ -32,6 +32,11 @@ class NotFound(Exception):
 
 
 class Forbidden(Exception):
+    pass
+
+
+class Conflict(Exception):
+    """状态冲突（与当前归属/已有记录冲突，服务层翻译为 409）。"""
     pass
 
 
@@ -1500,11 +1505,29 @@ def list_orgs(user_id: str) -> List[Dict[str, Any]]:
     return out
 
 
-def delete_org(user_id: str, org_id: str) -> None:
-    """删除组织。仅 owner 可删。成员关系与组织级记忆一并清理。"""
+def delete_org(user_id: str, org_id: str) -> Dict[str, Any]:
+    """删除组织（仅 owner）。成员关系、组织级记忆、部门、组织文档一并清理。
+
+    2026-12-31 审查（第五十七轮）：
+      - 归属该组织的应用 `apps.org_id` 无 FK：此前删组织后悬空保留 → 应用列表仍显示
+        已删组织，应用 Key 走 resolve_tenant 查不到组织会静默退化为个人工作区；
+        现在先解绑（置 NULL，应用本身与 Key 保留、转为个人应用）。
+      - 该组织的 `documents` 行此前原样保留：组织已删仍可按 doc_id 走 ABAC 放行，现一并删除。
+    返回 {"apps_unbound", "documents_removed"} 供服务层回显与写审计。
+    """
     role = _role_in(org_id, user_id)
     if role != "owner":
         raise Forbidden("仅组织 owner 可删除组织")
+    # 解绑归属该组织的应用（应用与 Key 保留，转为个人应用；用量历史账本保留）
+    bound_apps = db.fetch_all(apps.select().where(apps.c.org_id == org_id))
+    apps_unbound = len(bound_apps)
+    if apps_unbound:
+        db.execute(apps.update().where(apps.c.org_id == org_id).values(org_id=None))
+    # 清理该组织的文档元数据（防止组织删除后文档仍按 ABAC 被访问）
+    org_docs = db.fetch_all(documents.select().where(documents.c.org_id == org_id))
+    documents_removed = len(org_docs)
+    if documents_removed:
+        db.execute(documents.delete().where(documents.c.org_id == org_id))
     # 清理组织级记忆（scope=org, owner_id=org_id）
     db.execute(memories.delete()
                .where(memories.c.scope == "org")
@@ -1518,6 +1541,7 @@ def delete_org(user_id: str, org_id: str) -> None:
     db.execute(departments.delete().where(departments.c.org_id == org_id))
     db.execute(org_members.delete().where(org_members.c.org_id == org_id))
     db.execute(orgs.delete().where(orgs.c.id == org_id))
+    return {"apps_unbound": apps_unbound, "documents_removed": documents_removed}
 
 
 def add_member(org_id: str, user_id: str, role: str = "member") -> None:
@@ -1749,14 +1773,26 @@ def delete_department(org_id: str, dept_id: str) -> None:
 
 
 def assign_user_department(org_id: str, dept_id: str, user_id: str) -> Dict[str, Any]:
-    """把组织成员分配到某部门（写 users.dept_id，ABAC 的部门判定直接生效）。"""
+    """把组织成员分配到某部门（写 users.dept_id，ABAC 的部门判定直接生效）。
+
+    2026-12-31 审查（第五十七轮）：users.dept_id 是全局单列，一个用户同时属于多个
+    组织时，此前直接覆盖 —— B 组织管理员可把已在 A 组织部门的成员分配到 B 的部门，
+    静默清掉 A 的部门归属（跨租户互相篡改）。现在先检查：当前部门若属于其他组织则
+    抛 Conflict（服务层 409），同组织内换部门仍允许；历史悬空 dept_id（部门已删）放行覆盖。
+    """
     dept = _dept_in_org(org_id, dept_id)
     if dept is None:
         raise NotFound(f"部门不存在: {dept_id}")
     if get_membership(org_id, user_id) is None:
         raise Forbidden("该用户不是组织成员，不能分配部门")
-    if get_user_by_id(user_id) is None:
+    user = get_user_by_id(user_id)
+    if user is None:
         raise NotFound(f"用户不存在: {user_id}")
+    cur_dept = user.get("dept_id")
+    if cur_dept and cur_dept != dept_id:
+        cur = get_department_by_id(cur_dept)
+        if cur is not None and cur.get("org_id") != org_id:
+            raise Conflict("该用户已归属其他组织的部门，请先由原组织移除后再分配")
     db.execute(users.update().where(users.c.id == user_id).values(dept_id=dept_id))
     return get_user_by_id(user_id)
 

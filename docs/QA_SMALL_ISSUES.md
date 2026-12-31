@@ -4,6 +4,14 @@
 
 ## 已修复
 
+### 2026-12-31 · 第五十七轮：组织删除与归属一致性收口——删组织解绑应用/清理文档 + 跨组织部门分配 409 + 部门 PATCH 先鉴权后校验（P2，已修）
+- **问题核实（源码审查 + 实测复现）**：①`repo.delete_org` 只删组织级记忆 / 部门 / 成员 / 组织行：绑定该组织的 `apps.org_id`（无 FK）原样保留 → 应用列表仍显示已不存在的 org_id，应用 Key 请求走 `resolve_tenant` 查不到组织时静默退化为个人工作区（不再计入任何租户池）；该组织的 `documents` 行也残留，组织已删仍可按 doc_id 被 ABAC 放行；②`repo.assign_user_department` 对全局单列 `users.dept_id` 直接覆盖、不检查当前部门归属：同时属于 A/B 的成员被 B 组织管理员分配到 B 部门时，静默清掉其 A 组织部门归属（A 部门 member_count 掉 0、ABAC 部门切换）——跨租户互相篡改；③`orgs_service.update_department` 先校验预算字段再鉴权，普通成员/非成员传非法字段（如 `budget_action=explode` / `budget_cny=-1` / 空 patch）拿到 400 而非 403，与其余写接口「先鉴权」不一致。
+- **修复**：
+  - `src/db/repo.py`：`delete_org` 先解绑归属该组织的应用（`apps.org_id` 置 NULL，应用与 Key 保留转为个人应用）并删除该组织 `documents` 行，返回 `{apps_unbound, documents_removed}`；新增 `Conflict` 异常；`assign_user_department` 检查用户当前 `dept_id` 所属部门：若属于其他组织抛 `Conflict`（同组织内换部门、历史悬空 `dept_id` 仍放行覆盖）。
+  - `src/services/orgs_service.py`：`delete_org` 返回体带 `apps_unbound`/`documents_removed` 并写入 `org_delete` 审计 detail；`assign_department_member` 把 `repo.Conflict` 翻译为 `ConflictError`（409，失败不写审计）；`update_department` 把 `_require_org_admin` 提前到空 patch 与预算字段校验之前。
+- **测试**：新增 `tests/test_org_binding_integrity.py` 3 条 —— ①删除组织后绑定应用 `org_id` 清空、其他组织/个人应用不受影响、该组织文档清理且不误伤其他组织文档、响应与审计计数一致；②双组织成员被 B 组织分配部门返回 409「其他组织」不改 `dept_id`、A 部门成员数不变、不写 `dept_assign_member` 审计、repo 直调抛 `Conflict`、同组织换部门仍 200；③部门 PATCH 普通成员/非成员传 `{}` / 非法 `budget_action` / 越界预算一律 403，管理员仍 400 非法字段、200 合法更新。全量 **466 项**（本地 465 passed + 1 项本机 safe-delete shim EPERM 已知问题）+ 13/13 脚本自检。
+- **诚实边界**：历史已存在的悬空 `apps.org_id` / 孤儿组织文档不做迁移回填；被删组织的 `usage`/`tasks`/`audit_logs` 历史账本保留（不级联删除）；应用绑定组织时仍未校验 owner 是否该组织成员（管理端信任关系）；跨组织部门归属冲突需原组织先移除（单列 `users.dept_id` 的结构限制未改）。
+
 ### 2026-12-30 · 第五十六轮：组织成员/部门归属一致性——移出组织/删除组织清空 users.dept_id，部门成员数按现任成员口径（P2，已修）
 - **问题核实（源码 + 实测复现）**：`users.dept_id` 是全局单列，与 `org_members` 成员关系分开存；移除成员（`repo.remove_member`）只删组织成员行、删除组织（`repo.delete_org`）只删部门行，都不清 `users.dept_id`。实测：组织成员被分配部门后移出组织，200 返回 removed，但 `users.dept_id` 仍是该部门 id → ①`authorizer.can_access` 仍按「同部门 + 密级」放行该部门文档（离组织的人保留部门权限）；②部门 `member_count` 仍显示 1，`DELETE /v1/orgs/{id}/departments/{did}` 恒 400「仍有 1 名用户属于该部门」，部门被永久卡死；③部门预算/用量仍按该 `dept_id` 归集；删除组织后 `users.dept_id` 指向已删部门成为悬空引用。
 - **修复**：
@@ -577,6 +585,7 @@
 - [x] P2 **管理写接口创建边界**：已修（第五十四轮，`POST /v1/users` name 裁剪/1~128 字、role 四档校验（旧 `user` 归一 employee）、默认 role 改 employee；`POST /v1/orgs` 空白/超长名 400；`POST /v1/apps` 空白名 400 不再回落 app_id（与 PATCH 共用 `_normalize_app_name`）；`authorizer.clearance_of` 旧 `role="user"` 按 employee 处理（密级 2）；新增 `tests/test_admin_create_bounds.py` 4 条）。
 - [x] P2 **组织成员写接口边界**：已修（第五十五轮，`POST /v1/orgs/{id}/members` 重复添加 409 不再 500、不存在用户 404 不再写幽灵成员行、user_id 裁剪并限 1~64 字；`repo.add_member` 写前校验 + IntegrityError 兜底；`org_member_ids` 内连接 users 过滤历史幽灵行；新增 `tests/test_org_member_bounds.py` 4 条）。
 - [x] P2 **组织成员/部门归属一致性**：已修（第五十六轮，移出组织/删除组织清空 `users.dept_id`（仅限本组织部门），`DELETE .../members/{uid}` 返回 `dept_cleared` 并写审计；`delete_department` 只阻断现任组织成员、历史非成员脏行不阻断并顺带清理；部门 `member_count` 只统计现任组织成员；新增 `tests/test_dept_membership_cleanup.py` 4 条）。
+- [x] P2 **组织删除/跨组织部门归属与鉴权顺序**：已修（第五十七轮，删组织解绑归属应用 `apps.org_id` 并清理该组织 `documents`，响应/审计记录 `apps_unbound`/`documents_removed`；跨组织分配部门 409 不覆盖 `users.dept_id`；`update_department` 先鉴权后校验字段；新增 `tests/test_org_binding_integrity.py` 3 条）。
 - [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。
 - [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。
 - [x] P1 **部门/组织树管理**：已修（第十二轮，部门 CRUD/移动子树/成员归部门/审计 + 组织页部门树）。
