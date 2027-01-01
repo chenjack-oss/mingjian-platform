@@ -44,7 +44,11 @@ def resolve_tenant(user_id: str, org_header: Optional[str],
     org_id = (org_header or "").strip()
     if not org_id and (app_org_id or "").strip():
         app_org = repo.get_org_row(app_org_id.strip())
-        if app_org is not None:
+        # 2027-01-01（第五十八轮）读侧防御：绑定组织的应用只有 owner 仍是组织成员
+        # 才自动进入该租户上下文；历史脏绑定（owner 已离组织）静默回落个人工作区，
+        # 不再消耗组织共享池/记组织账本。
+        if app_org is not None and repo.get_membership(
+                app_org["id"], user_id) is not None:
             return {"org_id": app_org["id"], "role": "app", "org": app_org}
     if not org_id:
         return {"org_id": "", "role": "", "org": None}

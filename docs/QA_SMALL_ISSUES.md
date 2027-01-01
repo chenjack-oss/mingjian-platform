@@ -4,6 +4,16 @@
 
 ## 已修复
 
+### 2027-01-01 · 第五十八轮：应用绑定组织与 owner 成员关系一致性——创建/改绑校验成员 + 移出成员解绑应用 + 租户解析读侧防御（P2，已修）
+- **问题核实（源码核实 + 实测复现）**：①`apps_service.create_app` / `update_app` 只校验组织存在，不校验应用 owner 是否该组织成员 —— 实测非成员的应用也能绑定组织；应用 Key 请求走 `resolve_tenant` 的 `app_org_id` 分支（跳过成员校验）直接进入该组织租户上下文，消耗组织共享配额池并把 usage 记进组织账本（跨租户白嫖）；②`repo.remove_member` 移出成员时不处理「该成员是组织归属应用 owner」的情况 —— 离组织者的应用仍绑定组织，应用 Key 继续自动进入组织租户上下文（配额/账本残留），与 `delete_org` 解绑应用的口径不一致；③`resolve_tenant` 的 `app_org_id` 分支完全信任 `apps.org_id` —— 历史脏绑定（owner 非成员）仍能进入组织租户上下文，读侧缺防御。
+- **修复**：
+  - `src/services/apps_service.py`：新增 `_ensure_owner_in_org`（绑定组织非空时要求 owner 为该组织成员，否则 400「应用拥有者不是该组织成员，不能将应用绑定到该组织」）；`create_app` 与 `update_app`（`org_id` 变更分支，用当前 `owner_id`）调用；校验失败不落库不写审计；解绑（`org_id=""`）始终允许。
+  - `src/db/repo.py`：新增 `_unbind_owner_apps_in_org`；`remove_member` 移出后解绑该成员在本组织名下应用（`apps.org_id`→NULL，应用与 Key 保留转个人应用），返回值改为 `{"dept_cleared", "apps_unbound"}`。
+  - `src/services/orgs_service.py`：`remove_member` 读取新返回值，响应体在 `apps_unbound>0` 时带 `apps_unbound`，`org_remove_member` 审计 detail 同步记录。
+  - `src/api/tenant.py`：`resolve_tenant` 的 `app_org_id` 分支增加 owner 成员校验；历史脏绑定静默回落个人工作区（不再消耗组织共享池/记组织账本）。
+- **测试**：新增 `tests/test_app_org_membership.py` 4 条 —— ①非成员创建绑定组织的应用 400 不落库不写审计、个人应用可建、加入组织后可绑定；②PATCH 改绑非成员组织 400 不改库不写审计、入组织后 200、解绑 200；③移出成员返回 `apps_unbound=1`、应用 `org_id` 清空、Key 回落个人工作区不再进入组织租户上下文、审计记录；④历史脏绑定读侧防御：非成员 `resolve_tenant` 得个人工作区、成员仍得 `role=app`、应用 Key 用量不进组织账本。修前 4 条全红复现，修后 4 passed；全量 **470 项**（本地 469 passed + 1 项本机 safe-delete shim EPERM 已知问题）+ 13/13 脚本自检。
+- **诚实边界**：历史已存在的脏绑定（owner 非成员但 `apps.org_id` 仍指向组织）不做迁移回填，只在读侧 `resolve_tenant` 收口，管理端列表仍显示原 `org_id`；解绑后应用 Key 仍以 owner 身份访问其个人工作区；未改 `apps.owner_id` 不可变更的既有约束；前端创建/改绑应用表单未做成员前置校验（直接展示后端 400 detail）。
+
 ### 2026-12-31 · 第五十七轮：组织删除与归属一致性收口——删组织解绑应用/清理文档 + 跨组织部门分配 409 + 部门 PATCH 先鉴权后校验（P2，已修）
 - **问题核实（源码审查 + 实测复现）**：①`repo.delete_org` 只删组织级记忆 / 部门 / 成员 / 组织行：绑定该组织的 `apps.org_id`（无 FK）原样保留 → 应用列表仍显示已不存在的 org_id，应用 Key 请求走 `resolve_tenant` 查不到组织时静默退化为个人工作区（不再计入任何租户池）；该组织的 `documents` 行也残留，组织已删仍可按 doc_id 被 ABAC 放行；②`repo.assign_user_department` 对全局单列 `users.dept_id` 直接覆盖、不检查当前部门归属：同时属于 A/B 的成员被 B 组织管理员分配到 B 部门时，静默清掉其 A 组织部门归属（A 部门 member_count 掉 0、ABAC 部门切换）——跨租户互相篡改；③`orgs_service.update_department` 先校验预算字段再鉴权，普通成员/非成员传非法字段（如 `budget_action=explode` / `budget_cny=-1` / 空 patch）拿到 400 而非 403，与其余写接口「先鉴权」不一致。
 - **修复**：
@@ -586,6 +596,7 @@
 - [x] P2 **组织成员写接口边界**：已修（第五十五轮，`POST /v1/orgs/{id}/members` 重复添加 409 不再 500、不存在用户 404 不再写幽灵成员行、user_id 裁剪并限 1~64 字；`repo.add_member` 写前校验 + IntegrityError 兜底；`org_member_ids` 内连接 users 过滤历史幽灵行；新增 `tests/test_org_member_bounds.py` 4 条）。
 - [x] P2 **组织成员/部门归属一致性**：已修（第五十六轮，移出组织/删除组织清空 `users.dept_id`（仅限本组织部门），`DELETE .../members/{uid}` 返回 `dept_cleared` 并写审计；`delete_department` 只阻断现任组织成员、历史非成员脏行不阻断并顺带清理；部门 `member_count` 只统计现任组织成员；新增 `tests/test_dept_membership_cleanup.py` 4 条）。
 - [x] P2 **组织删除/跨组织部门归属与鉴权顺序**：已修（第五十七轮，删组织解绑归属应用 `apps.org_id` 并清理该组织 `documents`，响应/审计记录 `apps_unbound`/`documents_removed`；跨组织分配部门 409 不覆盖 `users.dept_id`；`update_department` 先鉴权后校验字段；新增 `tests/test_org_binding_integrity.py` 3 条）。
+- [x] P2 **应用绑定组织与 owner 成员关系一致性**：已修（第五十八轮，创建/改绑应用校验 owner 为该组织成员（非成员 400 不落库）；移出成员自动解绑其名下绑定本组织的应用并返回 `apps_unbound`、写审计；`resolve_tenant` 的 app 绑定组织分支加成员校验，历史脏绑定回落个人工作区；新增 `tests/test_app_org_membership.py` 4 条）。
 - [ ] P2 **知识库文档管理（上传/删除/重建索引）**：知识库页目前只读展示状态；上传文档/重建索引仍走 Agentic RAG 外部服务。
 - [x] P2 **本轮提问在上下文里重复**：已修（第七轮，`service/stream` history 去掉末尾本轮 user 消息 + `core.dedup_history` 兜底）。
 - [x] P1 **部门/组织树管理**：已修（第十二轮，部门 CRUD/移动子树/成员归部门/审计 + 组织页部门树）。
