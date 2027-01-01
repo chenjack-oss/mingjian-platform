@@ -106,8 +106,19 @@ def _normalize_app_name(val: Any) -> str:
     return nm
 
 
+def _ensure_owner_in_org(org_id: Optional[str], owner_id: str) -> None:
+    """应用绑定组织时校验 owner 是该组织成员（2027-01-01 第五十八轮）。
+
+    应用 Key 请求走 `resolve_tenant` 的 `app_org_id` 分支会自动进入绑定组织的租户
+    上下文（计组织共享配额池/组织账本）。若 owner 非该组织成员，等于把外部人的应用
+    塞进租户池白嫖配额——绑定关系必须建立在真实成员关系上。
+    """
+    if org_id and repo.get_membership(org_id, owner_id) is None:
+        raise BadRequestError("应用拥有者不是该组织成员，不能将应用绑定到该组织")
+
+
 def create_app(data: Dict[str, Any]) -> Dict[str, Any]:
-    """创建接入应用（校验 owner 活跃、组织存在、名称/scope/配额/预算字段）。"""
+    """创建接入应用（校验 owner 活跃、组织存在且 owner 为组织成员、名称/scope/配额/预算字段）。"""
     name = _normalize_app_name(data.get("name"))
     owner = repo.get_user_by_id(data["owner_id"])
     if owner is None:
@@ -117,6 +128,7 @@ def create_app(data: Dict[str, Any]) -> Dict[str, Any]:
     org_id = (data.get("org_id") or "").strip() or None
     if org_id and repo.get_org_row(org_id) is None:
         raise NotFoundError("组织不存在")
+    _ensure_owner_in_org(org_id, data["owner_id"])
     try:
         scopes = app_scope.normalize_scopes(data.get("scopes", _DEFAULT_SCOPES))
     except ValueError as e:
@@ -163,6 +175,7 @@ def update_app(app_id: str, raw: Dict[str, Any]) -> Dict[str, Any]:
         org_id = str(raw["org_id"] or "").strip() or None
         if org_id and repo.get_org_row(org_id) is None:
             raise NotFoundError("组织不存在")
+        _ensure_owner_in_org(org_id, cur.get("owner_id") or "")
         new["org_id"] = org_id
     if "scopes" in raw:
         try:

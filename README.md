@@ -8,7 +8,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white&style=flat-square)](#)
 [![LangGraph](https://img.shields.io/badge/LangGraph-1.x-1C3C3C?style=flat-square)](#)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white&style=flat-square)](#)
-[![Tests](https://img.shields.io/badge/tests-466%20passed-2ea44f?style=flat-square)](#质量与评测)
+[![Tests](https://img.shields.io/badge/tests-470%20passed-2ea44f?style=flat-square)](#质量与评测)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 [快速开始](#快速开始) · [架构](#架构) · [核心特性](#核心特性) · [可观测性与告警](#可观测性与告警) · [质量与评测](#质量与评测) · [已知边界与决策](#已知边界与决策) · [交付记录](docs/DELIVERY_LOG.md)
@@ -134,6 +134,7 @@ curl -s -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
 ## 安全与权限
 
 - **信任边界**：鉴权入参永远是服务端从 DB 解出的用户与资源记录，不接受 Agent 自称的角色
+- **应用绑定组织一致性**：创建/改绑应用要求 owner 是该组织成员（非成员 400 不落库）；成员被移出组织时其名下绑定该组织的应用自动解绑为个人应用（返回 `apps_unbound` 并写审计）；`resolve_tenant` 对历史脏绑定（owner 非成员）读侧回落个人工作区，不进入组织租户上下文、不消耗组织共享池
 - **ABAC 四维**：租户 `org_id` · 部门 `dept_id` · 角色 `employee / manager / hr / admin` · 密级 1/2/3；`can_access` 四条规则（owner / 公开 / 同部门且密级达标 / hr·admin 跨部门且密级达标）；未知角色密级上限兜底 1（fail-closed）
 - **ReBAC**：上级看下级（`is_manager_of`），下级集合缓存 TTL 300s，BFS 深度上限 6；Redis 挂掉回退实时遍历不降级
 - **Tool Gateway 三级**：工具白名单 → 资源级 `doc_id` 校验 → 参数级（只能查自己的数据）；拒绝不抛异常，返回 `denied` 让模型收敛；分层拒绝指标 `mj_authz_denied_total{level}`
@@ -248,7 +249,7 @@ docker run --rm -v "$PWD/deploy/observability/alertmanager.yml:/cfg.yml:ro" prom
 
 | 维度 | 现状 |
 |---|---|
-| 自动化测试 | **466 项**（CI 全量通过）+ **13** 个脚本式自检（`python -m tests.run_scripts`） |
+| 自动化测试 | **470 项**（CI 全量通过）+ **13** 个脚本式自检（`python -m tests.run_scripts`） |
 | CI | pytest + 脚本自检 + compileall + 密钥形态扫描；PR → CI 绿 → squash 合并 |
 | 评测门禁 | evalops 中台 HTTP 适配器接入；22 题分层子集；确定性指标（拒答三档 / 工具使用 / 澄清 / 检索），当前 🟢 pass（avg 4.81s） |
 | 故障注入 A/B | 主备降级：仅主供应商 100% 失败时成功率 0/30 → 加入备用链 30/30 |
@@ -289,7 +290,7 @@ src/
 ├── observe/        # 指标、日志、告警规则
 ├── db/             # 引擎、表结构、repo
 └── web/            # 控制台（HTML 壳 + app.css + app.js + 15 个 js 模块）
-tests/              # 99 个测试文件：pytest 466 项 + 13 个脚本式自检
+tests/              # 100 个测试文件：pytest 470 项 + 13 个脚本式自检
 scripts/            # bootstrap / smoke / 评测适配与门禁 / 运维探针
 deploy/             # 部署文档、nginx 配置、observability（prometheus / alerts / alertmanager / grafana）
 evals/              # evalops 报告、基线与门禁策略

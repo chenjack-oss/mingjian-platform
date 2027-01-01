@@ -1612,8 +1612,28 @@ def _clear_dept_of_member(org_id: str, user_id: str) -> str:
     return did
 
 
-def remove_member(org_id: str, user_id: str) -> str:
-    """移除成员。不能移除 owner。返回被一并清空的部门 id（无则 ""）。"""
+def _unbind_owner_apps_in_org(org_id: str, owner_id: str) -> int:
+    """把该成员在本组织下作为 owner 的应用解绑为个人应用（org_id→NULL）。
+
+    2027-01-01 审查（第五十八轮）：应用绑定组织要求 owner 是组织成员（服务层创建/
+    PATCH 校验）；成员离组织后若不把其名下绑定应用解绑，应用 Key 走 resolve_tenant
+    仍会进入组织租户上下文（配额/账本残留），与 delete_org 解绑口径不一致。
+    """
+    bound = db.fetch_all(apps.select().where(
+        (apps.c.org_id == org_id) & (apps.c.owner_id == owner_id)))
+    if bound:
+        db.execute(apps.update().where(
+            (apps.c.org_id == org_id) & (apps.c.owner_id == owner_id)
+        ).values(org_id=None))
+    return len(bound)
+
+
+def remove_member(org_id: str, user_id: str) -> Dict[str, Any]:
+    """移除成员。不能移除 owner。
+
+    返回 {"dept_cleared": str, "apps_unbound": int}：被一并清空的部门 id（无则 ""）
+    与该成员名下被解绑为个人应用的绑定应用数。
+    """
     cur = get_membership(org_id, user_id)
     if cur is None:
         raise NotFound(f"成员不存在: {user_id}")
@@ -1621,7 +1641,9 @@ def remove_member(org_id: str, user_id: str) -> str:
         raise Forbidden("不能移除组织 owner（如需解散请删除组织）")
     db.execute(org_members.delete().where(
         (org_members.c.org_id == org_id) & (org_members.c.user_id == user_id)))
-    return _clear_dept_of_member(org_id, user_id)
+    dept_cleared = _clear_dept_of_member(org_id, user_id)
+    apps_unbound = _unbind_owner_apps_in_org(org_id, user_id)
+    return {"dept_cleared": dept_cleared, "apps_unbound": apps_unbound}
 
 
 # ---------------------------------------------------------------------------

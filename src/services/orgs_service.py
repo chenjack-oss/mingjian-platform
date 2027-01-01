@@ -159,19 +159,26 @@ def remove_member(org_id: str, member_id: str, user_id: str) -> Dict[str, Any]:
     2026-12-30（第五十六轮）：移除成员时一并清空其在本组织部门下的 users.dept_id
     （repo.remove_member 负责），避免离组织的人继续享有 ABAC 同部门权限 / 卡住部门删除。
     返回体带 dept_cleared（被清空的部门 id，无则省略），审计 detail 同步记录。
+    2027-01-01（第五十八轮）：返回体补 apps_unbound（该成员名下绑定本组织的应用
+    被解绑为个人应用的个数，无则省略），审计 detail 同步记录。
     """
     _require_org_admin(org_id, user_id)
     try:
-        dept_cleared = repo.remove_member(org_id, member_id)
+        res = repo.remove_member(org_id, member_id)
     except repo.Forbidden as e:
         raise ForbiddenError(str(e))
     except repo.NotFound:
         raise NotFoundError("成员不存在")
+    dept_cleared = res.get("dept_cleared") or ""
+    apps_unbound = int(res.get("apps_unbound") or 0)
     detail = f"member={member_id}"
     out: Dict[str, Any] = {"status": "removed", "org_id": org_id, "user_id": member_id}
     if dept_cleared:
         detail += f", dept_cleared={dept_cleared}"
         out["dept_cleared"] = dept_cleared
+    if apps_unbound:
+        detail += f", apps_unbound={apps_unbound}"
+        out["apps_unbound"] = apps_unbound
     repo.add_audit(user_id, "org_remove_member", target=org_id, detail=detail)
     return out
 
