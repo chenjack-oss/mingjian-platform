@@ -85,21 +85,43 @@ def _record_evidence(tool_name: str, res: Any) -> None:
 
 
 def _with_evidence_probe(t: Any) -> Any:
-    """包一层：保留 name/description/args_schema，执行后记录证据探针。"""
+    """包一层：保留 name/description/args_schema，执行前注入用户身份、执行后记录证据探针。
+
+    F2②：kb_* 工具的文档可见性取决于身份参数（user_id/role/dept）。
+    身份**只能从服务端上下文取并覆盖模型传入值**（防 prompt 注入伪造 role=hr）；
+    只注入 args_schema 里确实存在的字段，兼容旧版 MCP server / 测试桩。
+    """
     original = getattr(t, "coroutine", None) or getattr(t, "func", None)
     if original is None:
         return t
     name = getattr(t, "name", "kb") or "kb"
     desc = getattr(t, "description", "") or ""
     schema = getattr(t, "args_schema", None)
+    try:
+        _fields = set((getattr(schema, "model_fields", {}) or {}).keys())
+    except Exception:  # noqa: BLE001
+        _fields = set()
+
+    def _inject(kw: Dict[str, Any]) -> Dict[str, Any]:
+        if not _fields:
+            return kw
+        try:
+            from src.capabilities import rag_identity
+            kw.update(rag_identity.tool_args(_fields))   # 覆盖模型传入的同名字段
+        except Exception:  # noqa: BLE001
+            pass
+        return kw
+
     if inspect.iscoroutinefunction(original):
         async def _w(*a, _orig=original, _name=name, **kw):
+            kw = _inject(kw)
             res = await _orig(*a, **kw)
             _record_evidence(_name, res)
             return res
         return StructuredTool.from_function(coroutine=_w, name=name,
                                             description=desc, args_schema=schema)
     def _ws(*a, _orig=original, _name=name, **kw):
+        kw = _inject(kw)
         res = _orig(*a, **kw)
         _record_evidence(_name, res)
         return res

@@ -8,7 +8,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white&style=flat-square)](#)
 [![LangGraph](https://img.shields.io/badge/LangGraph-1.x-1C3C3C?style=flat-square)](#)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white&style=flat-square)](#)
-[![Tests](https://img.shields.io/badge/tests-470%20passed-2ea44f?style=flat-square)](#质量与评测)
+[![Tests](https://img.shields.io/badge/tests-484%20passed-2ea44f?style=flat-square)](#质量与评测)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 [快速开始](#快速开始) · [架构](#架构) · [核心特性](#核心特性) · [可观测性与告警](#可观测性与告警) · [质量与评测](#质量与评测) · [已知边界与决策](#已知边界与决策) · [交付记录](docs/DELIVERY_LOG.md)
@@ -28,7 +28,7 @@
 | **模型与容错** | 10 个模型按请求切换；跨供应商主备降级、熔断、重试；`/health` 如实上报各依赖状态 |
 | **异步与续跑** | Celery 长任务、SSE 流式、断点续跑（checkpoint + 心跳 + reaper）、工具副作用幂等保护 |
 | **四层记忆** | 语义 / 情节 / 反思 / 实体图；BGE-M3 稀疏 + 稠密检索；写入前过闸门 |
-| **租户与权限** | 组织 / 部门 / 成员 / 角色；ABAC（租户·部门·角色·密级）+ ReBAC（上级看下级）+ Tool Gateway 三级鉴权（工具 / 资源 / 参数）；三层配额（用户 / 组织 / 应用）；部门与应用月度预算 + 超预算动作（alert / downgrade / block） |
+| **租户与权限** | 组织 / 部门 / 成员 / 角色；ABAC（部门·角色·密级 + owner/公开 四规则）+ ReBAC（上级看下级）+ Tool Gateway 三级鉴权（工具 / 资源 / 参数）；三层配额（用户 / 组织 / 应用）；部门与应用月度预算 + 超预算动作（alert / downgrade / block） |
 | **Prompt 资产化** | 7 个 prompt 资产生命周期管理：草稿 → 灰度（按用户分桶）→ 生产 → 回滚，`meta.prompt_versions` 逐轮留痕 |
 | **内容安全** | 手机号 / 身份证 / 银行卡 / 邮箱 / 座机 + 词表双向闸门（mask / block），覆盖对话输入输出、上传文件文本、记忆读写、反馈备注、异步任务结果重放、生成产物写入与下载 |
 | **可观测性** | Prometheus 指标 + Grafana 面板 + 8 条告警规则 + Alertmanager + 4 条 SLO + 逐条 Runbook |
@@ -134,9 +134,10 @@ curl -s -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
 ## 安全与权限
 
 - **信任边界**：鉴权入参永远是服务端从 DB 解出的用户与资源记录，不接受 Agent 自称的角色
+- **知识库检索身份透传**：`capabilities/rag_identity.py` 从请求 ContextVar(user_id) + DB 用户记录取身份，三处通道统一注入——HTTP 主通道 `/agent/query` 发 `X-User-Id/Role/Dept/Clearance` 头、MCP 预检索 `kb_lookup` 传 `user_id/user_role/user_dept/user_clearance`、`kb_*` 工具调用前**覆盖模型传入的同名字段**（防 prompt 注入自称 `role=hr`）；只注入工具 `args_schema` 里存在的字段以兼容旧 server；显式 `secret_clearance` 一并透传，避免「明辨密级 1 的员工在 RAG 被按角色推成 2」两边口径倒挂；无当前用户（离线/单测）不携带，行为与改造前一致；`MJ_AGENTIC_RAG_API_KEY` 配了就以 `X-API-Key` 调 RAG 业务接口
 - **应用绑定组织一致性**：创建/改绑应用要求 owner 是该组织成员（非成员 400 不落库）；成员被移出组织时其名下绑定该组织的应用自动解绑为个人应用（返回 `apps_unbound` 并写审计）；`resolve_tenant` 对历史脏绑定（owner 非成员）读侧回落个人工作区，不进入组织租户上下文、不消耗组织共享池
-- **ABAC 四维**：租户 `org_id` · 部门 `dept_id` · 角色 `employee / manager / hr / admin` · 密级 1/2/3；`can_access` 四条规则（owner / 公开 / 同部门且密级达标 / hr·admin 跨部门且密级达标）；未知角色密级上限兜底 1（fail-closed）
-- **ReBAC**：上级看下级（`is_manager_of`），下级集合缓存 TTL 300s，BFS 深度上限 6；Redis 挂掉回退实时遍历不降级
+- **ABAC 属性 + 四规则**：部门 `dept_id` · 角色 `employee / manager / hr / admin` · 密级（`secret_level` vs `secret_clearance` 1/2/3）· 文档 `owner_id`；`can_access` 四条规则（owner / 公开 / 同部门且密级达标 / hr·admin 跨部门且密级达标）；未知角色密级上限兜底 1（fail-closed）。⚠️ 已知边界：`documents.org_id` 字段已存但 `can_access` 暂未比较文档所属组织与用户当前租户——跨租户隔离目前靠入口 `X-Org-Id` 成员校验、配额/预算按组织记账、审计 org_id 与缓存 key 带 uid
+- **ReBAC**：上级看下级（`is_manager_of`），下级集合缓存 TTL 300s，BFS 深度上限 6；Redis 挂掉回退实时遍历不降级；`invalidate_chain(uid)` 沿 `reports_to` 向上清「本人 + 所有祖先管理者」的 `mj:rebac:down:*` 缓存（深度上限 6、成环安全），移除组织成员 / 调整部门 / 管理员改用户 `role·dept_id·status·secret_clearance` 时触发，不再只靠 TTL 兜底
 - **Tool Gateway 三级**：工具白名单 → 资源级 `doc_id` 校验 → 参数级（只能查自己的数据）；拒绝不抛异常，返回 `denied` 让模型收敛；分层拒绝指标 `mj_authz_denied_total{level}`
 - **Web 安全**：CSP（`script-src 'self'; style-src 'self'`，无 `unsafe-inline`）、nosniff、X-Frame-Options、Referrer-Policy、Permissions-Policy、COOP；CORS 生产 fail-closed；密钥形态扫描进 CI
 - **指标端点**：生产环境 `/metrics` 仅放行容器内直连抓取（私网/回环且无反向代理转发头）或正确管理员令牌（`X-Admin-Token` / `Bearer`）；经 nginx 的 `/mj/metrics` 匿名访问返回 403
@@ -249,7 +250,7 @@ docker run --rm -v "$PWD/deploy/observability/alertmanager.yml:/cfg.yml:ro" prom
 
 | 维度 | 现状 |
 |---|---|
-| 自动化测试 | **470 项**（CI 全量通过）+ **13** 个脚本式自检（`python -m tests.run_scripts`） |
+| 自动化测试 | **484 项**（CI 全量通过）+ **13** 个脚本式自检（`python -m tests.run_scripts`） |
 | CI | pytest + 脚本自检 + compileall + 密钥形态扫描；PR → CI 绿 → squash 合并 |
 | 评测门禁 | evalops 中台 HTTP 适配器接入；22 题分层子集；确定性指标（拒答三档 / 工具使用 / 澄清 / 检索），当前 🟢 pass（avg 4.81s） |
 | 故障注入 A/B | 主备降级：仅主供应商 100% 失败时成功率 0/30 → 加入备用链 30/30 |
@@ -261,7 +262,7 @@ docker run --rm -v "$PWD/deploy/observability/alertmanager.yml:/cfg.yml:ro" prom
 
 | 事项 | 决策 / 边界 |
 |---|---|
-| KB 检索 chunk 级访问控制 | **不做（架构边界）**：单租户共享语料无 ACL 字段；需在 Agentic RAG 侧建文档级 ACL + 重索引 |
+| KB 检索 chunk 级访问控制 | **明辨侧已透传身份，过滤仍依赖 RAG 侧**：三条检索通道（HTTP `/agent/query` 的 `X-User-*` 头、MCP `kb_lookup` 与 `kb_*` 工具参数）已由服务端从 ContextVar + DB 注入当前用户身份并覆盖模型自报值；但文档级 ACL 模型 / 重索引仍在 Agentic RAG 仓，明辨侧不单独决定可见性；RAG 业务接口支持 `RAG_API_KEY`（明辨以 `X-API-Key` 发送，`MJ_AGENTIC_RAG_API_KEY` 配置，留空不发） |
 | 前端 ES Module 化 | **不做**：15 个脚本已按功能拆分；无打包器下改写跨模块引用收益偏形式 |
 | API 文档端点 | 生产关闭（`MJ_ENV=production` 时 `/docs` / `/redoc` / `/openapi.json` 不注册），本地 / 测试保留 |
 | 告警通知通道 | 默认不接外部通道（告警在 Prometheus / Alertmanager UI 可见），需自行配 webhook 转发器 |
@@ -290,7 +291,7 @@ src/
 ├── observe/        # 指标、日志、告警规则
 ├── db/             # 引擎、表结构、repo
 └── web/            # 控制台（HTML 壳 + app.css + app.js + 15 个 js 模块）
-tests/              # 100 个测试文件：pytest 470 项 + 13 个脚本式自检
+tests/              # 103 个测试文件：pytest 484 项 + 13 个脚本式自检
 scripts/            # bootstrap / smoke / 评测适配与门禁 / 运维探针
 deploy/             # 部署文档、nginx 配置、observability（prometheus / alerts / alertmanager / grafana）
 evals/              # evalops 报告、基线与门禁策略

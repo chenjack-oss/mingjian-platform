@@ -21,6 +21,21 @@ from src.services.errors import (BadRequestError, ConflictError, ForbiddenError,
 from src.services.quota_service import KINDS, org_quota_state
 
 
+def _invalidate_rebac_chain(*user_ids: str) -> None:
+    """鉴权归属变更（成员移除/部门调整）后失效 ReBAC 下级集合缓存（失败不影响主流程）。
+
+    只清 `user_id` 本人不够：cache key 是 `mj:rebac:down:{manager}`，
+    真正受影响的是其祖先管理者 → 调 invalidate_chain 沿 reports_to 向上清。
+    """
+    try:
+        from src.authz import rebac_cache
+        for uid in user_ids:
+            if uid:
+                rebac_cache.invalidate_chain(str(uid))
+    except Exception:  # noqa: BLE001 —— 缓存失效失败不能阻断业务写操作
+        pass
+
+
 def _require_org_admin(org_id: str, user_id: str) -> None:
     """确认 user 在 org 里是 owner 或 admin；成员表里都没有 → 无权访问该组织。"""
     role = repo.get_membership(org_id, user_id)
@@ -180,6 +195,7 @@ def remove_member(org_id: str, member_id: str, user_id: str) -> Dict[str, Any]:
         detail += f", apps_unbound={apps_unbound}"
         out["apps_unbound"] = apps_unbound
     repo.add_audit(user_id, "org_remove_member", target=org_id, detail=detail)
+    _invalidate_rebac_chain(member_id)
     return out
 
 
@@ -394,6 +410,7 @@ def assign_department_member(user_id: str, org_id: str, dept_id: str,
         raise BadRequestError(str(e))
     repo.add_audit(user_id, "dept_assign_member", target=dept_id,
                    detail=f"org={org_id}, member={member_id}")
+    _invalidate_rebac_chain(member_id)
     return {"status": "assigned", "dept_id": dept_id, "user_id": member_id,
             "user": public_user(u)}
 
@@ -412,5 +429,6 @@ def remove_department_member(user_id: str, org_id: str, dept_id: str,
         raise BadRequestError(str(e))
     repo.add_audit(user_id, "dept_remove_member", target=dept_id,
                    detail=f"org={org_id}, member={member_id}")
+    _invalidate_rebac_chain(member_id)
     return {"status": "removed", "dept_id": dept_id, "user_id": member_id,
             "user": public_user(u)}

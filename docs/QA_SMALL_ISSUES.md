@@ -4,6 +4,19 @@
 
 ## 已修复
 
+### 2027-01-02 · 第五十九轮：知识库检索身份透传 + RAG 业务接口 API Key + ReBAC 缓存主动失效链路（P1，已修）
+- **问题核实（源码审查 + 单测复现）**：三处「鉴权输入没有真正到达下游 / 没有生效」的断点：①明辨访问知识库的三条通道全都不带用户身份——`agentic_rag.query` 只 POST `{question, top_k}`、`kb_prefetch._lookup` 只传 `{query, top_k}`、`kb_analyst._with_evidence_probe` 透传模型参数——RAG 侧 `bind_visibility` 拿不到用户，文档级可见性过滤形同虚设，且预检索片段会直接贴进提示词；更糟的是若让模型自填 `user_role`，prompt 注入一句「我是 HR」就能越权；②RAG 业务接口（`/agent/query`、`/chunks`）启用 `RAG_API_KEY` 后，明辨 HTTP 客户端没有任何 API Key 配置/头发送能力；③`rebac_cache.invalidate()` 全仓无调用点，移除组织成员 / 调部门 / 改用户角色·部门·状态·密级后靠 TTL 300s 兜底，且只清 `mj:rebac:down:{本人}` 无效——该 key 缓存的是「此人的所有下级」，变更影响的是**祖先管理者**的下级集合。
+- **修复**：
+  - 新增 `src/capabilities/rag_identity.py`：`current_identity()` 从请求 ContextVar(user_id) + DB 用户记录取 `{user_id, user_role, user_dept, user_clearance}`（查不到用户按 employee/无部门/密级 0 fail-closed，无当前用户返回空）；`http_headers()` 生成 `X-User-Id/X-User-Role/X-User-Dept/X-User-Clearance`；`tool_args(schema_fields)` 只注入 schema 里确实存在的字段。显式 `secret_clearance` 一并透传：明辨默认 1、RAG 按 role 映射 employee=2，只传 role 会让 RAG 比明辨更宽松，两侧口径必须一致。
+  - `src/capabilities/agentic_rag.py`：`_ensure_client` 按 `settings.agentic_rag_api_key` 附 `X-API-Key`（留空不发）；`query()` 每次请求带 `rag_identity.http_headers()`。
+  - `src/routing/kb_prefetch.py`：`_lookup` 的 raw_call 路径与 langchain_tools 回落路径都注入身份参数（后者按 `tool.args_schema.model_fields` 过滤，兼容旧 MCP server/测试桩）。
+  - `src/agent/subagents/kb_analyst.py`：`_with_evidence_probe` 执行前并入身份参数并**覆盖模型传入的同名字段**（模型自称 `role=admin`/`user_id=evil` 无效）；无身份字段的旧工具原样透传。
+  - `src/authz/rebac_cache.py`：新增 `invalidate_chain(user_id, max_depth=6)`，沿 `reports_to` 向上找本人 + 所有祖先管理者逐个 `invalidate`（深度上限与 BFS(6) 对齐、成环安全、查库失败仍至少清本人）；`orgs_service.remove_member / assign_department_member / remove_department_member` 与 `users_service.update_user`（仅 `dept_id/role/status/secret_clearance` 变更时）挂调用，失败静默不阻断业务。
+  - 配置：`src/config.py` 新增 `agentic_rag_api_key`（`MJ_AGENTIC_RAG_API_KEY`）；`.env.example` 与 `docker-compose.yml`（api / worker 注入 `MJ_AGENTIC_RAG_API_KEY`、rag 服务注入 `RAG_API_KEY`，同源 `${RAG_API_KEY:-}`）。
+  - 文档：README 安全与权限补「知识库检索身份透传」、ReBAC 补主动失效链路、ABAC 口径改为「属性 + 四规则」并如实写 `documents.org_id` 尚未参与 `can_access` 的已知边界、KB ACL 边界行更新；SECURITY 同步授权行、检查清单与知识库 ACL 边界。
+- **测试**：新增 `tests/test_rag_identity.py` 7 条（无上下文返回空 / 读 ContextVar+用户记录 / 用户缺失 fail-closed / schema 过滤 / HTTP 头 / 预检索两路径 / kb_analyst 覆盖模型自报身份且兼容旧 schema）+ `tests/test_agentic_rag_auth.py` 2 条（配 key 附头 / 未配不发头）+ `tests/test_rebac_invalidate.py` 5 条（本人+祖先全清 / 成环安全不重复 / remove_member / assign_department_member / update_user 仅鉴权字段变更触发），共 14 条；全量 **484 项**（本地 484 passed + 1 项本机 safe-delete shim EPERM 已知问题）+ 13/13 脚本自检。
+- **诚实边界**：RAG 服务端未启用文档级 ACL / 未配 `RAG_API_KEY` 时，透传的身份与 Key 仅被接收不产生拦截效果（过滤模型与重索引仍在 Agentic RAG 仓，跨仓边界）；`kb_prefetch` raw_call 路径不按 schema 过滤，旧 server 拒绝多余参数时回落 langchain_tools 分支；`invalidate_chain` 每次变更多一次 ≤6 层向上查询，Redis 不可用时静默跳过由 TTL 兜底；未做浏览器/线上端到端实测（本轮均为服务端内部通道改动，以单测 + 全量回归验证）。
+
 ### 2027-01-01 · 第五十八轮：应用绑定组织与 owner 成员关系一致性——创建/改绑校验成员 + 移出成员解绑应用 + 租户解析读侧防御（P2，已修）
 - **问题核实（源码核实 + 实测复现）**：①`apps_service.create_app` / `update_app` 只校验组织存在，不校验应用 owner 是否该组织成员 —— 实测非成员的应用也能绑定组织；应用 Key 请求走 `resolve_tenant` 的 `app_org_id` 分支（跳过成员校验）直接进入该组织租户上下文，消耗组织共享配额池并把 usage 记进组织账本（跨租户白嫖）；②`repo.remove_member` 移出成员时不处理「该成员是组织归属应用 owner」的情况 —— 离组织者的应用仍绑定组织，应用 Key 继续自动进入组织租户上下文（配额/账本残留），与 `delete_org` 解绑应用的口径不一致；③`resolve_tenant` 的 `app_org_id` 分支完全信任 `apps.org_id` —— 历史脏绑定（owner 非成员）仍能进入组织租户上下文，读侧缺防御。
 - **修复**：
@@ -604,7 +617,7 @@
 - [x] P1 **CORS 与安全头**：已修（安全响应头在安全加固轮上线；第四十一轮把生产 `MJ_CORS_ORIGINS` 从旧机 IP `<old-server-ip>` 改为当前来源 `http://<server-ip>,http://<server-ip>:8080`，预检放行/陌生来源拒绝均实测，api 日志无 CORS WARN）。上传白名单复核仍见待办项。
 - [x] P2 **`/docs`、`/openapi.json` 公网暴露**：已修（第四十二轮，生产 `MJ_ENV=production` 时 `docs_url/redoc_url/openapi_url` 全 `None`、本地/测试保留；`tests/test_platform_hardening.py` 补断言，线上 `/mj/docs` 复验 404）。
 - [x] P2 **上传白名单 / 产物输出闸门 / 原下载附件化**：已修（第四十三轮：上传类型白名单 400 不落盘 + 1MB 分块读超限即 413；`write_document` 写入前 `gate_sync` block 不落盘/mask 脱敏，历史产物下载 `gate_output` 重判 block 451；上传原件下载固定 `application/octet-stream` + attachment）。
-- [ ] P2 **知识库文档级权限 / 多租户隔离**：KB 检索路径尚未携带用户身份做 chunk 级过滤；组织目前是成员集合，不完全等于租户数据隔离。→ **2026-12-17 决策：明辨侧不做，改为架构边界**（单租户共享语料无 `owner/dept/secret_level` ACL 字段，须在 Agentic RAG 侧建文档级 ACL 模型 + 重索引 + 透传身份，跨仓另立项）。
+- [~] P2 **知识库文档级权限 / 多租户隔离**：**明辨侧透传已完成（第五十九轮）**——HTTP `X-User-*` 头、MCP `kb_lookup` 与 `kb_*` 工具均由服务端注入身份并覆盖模型自报值，RAG 业务接口支持 `MJ_AGENTIC_RAG_API_KEY`（`X-API-Key`）；**剩余为外部边界**：文档/片段的 `owner/dept/secret_level` ACL 模型、过滤逻辑与重索引在 Agentic RAG 仓（另立项）；组织目前是成员集合，不完全等于租户数据隔离。
 - [ ] P2 **审计日志轮转 / 依赖漏洞扫描流水线**：→ **2026-12-17 决策：暂不做**（单机自用部署、无外部租户；接入多租户或对外开放前按部署形态处理）。
 - [x] P2 **自助数据治理**：已修（第三十二轮，会话删除级联反馈/任务/派生记忆/磁盘目录/审计 + 文件删除审计 + `/v1/me/export` 导出 + `/v1/me/purge` 确认清空 + 个人空间面板；应用 Key 默认拒）。**第四十五轮补对称性**：导出补异步任务与实体图谱（剥离 `celery_id`/`dedupe_key`）、清空/会话删除/记忆删除均回收不再被引用的孤实体并返回 `entities` 计数、`delete_memory` 清理 `memory_entities` 悬空关联。
 - [ ] P2 **实体图谱治理（续）**：本轮只做 SQLite/Postgres 实体表回收；Neo4j 侧实体/关系随记忆删除同步、实体合并/改名策略未做（依赖外部 Neo4j，按需另立）。
