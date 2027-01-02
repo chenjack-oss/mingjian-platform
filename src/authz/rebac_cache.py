@@ -60,6 +60,43 @@ def invalidate(user_id: str) -> None:
         pass
 
 
+def invalidate_chain(user_id: str, max_depth: int = 6) -> None:
+    """失效 user_id **及其所有上级**的下级集合缓存（沿 reports_to 向上走）。
+
+    为什么不能只清 `invalidate(user_id)`：`mj:rebac:down:{uid}` 缓存的是「uid 的所有下级」，
+    员工换上级 / 离职 / 关系变更时，受影响的是**其祖先管理者**的下级集合——
+    只清本人缓存等于没清。深度上限与 `is_manager_of` 的 BFS(6) 对齐，防脏数据成环。
+    Redis 不可用时 `cache_delete` 静默失败（功能回退实时 BFS，不降级）。
+    """
+    if not user_id:
+        return
+    ids = {str(user_id)}
+    try:
+        import sqlalchemy as sa
+
+        from src.db import engine as db
+        from src.db.engine import user_relations as ur
+
+        frontier = {str(user_id)}
+        for _ in range(max_depth):
+            if not frontier:
+                break
+            rows = db.fetch_all(
+                sa.select(ur.c.object_id)
+                .where(ur.c.subject_id.in_(list(frontier)))
+                .where(ur.c.relation == "reports_to")
+            )
+            nxt = {str(r["object_id"]) for r in rows if r.get("object_id")} - ids
+            if not nxt:
+                break
+            ids |= nxt
+            frontier = nxt
+    except Exception:          # noqa: BLE001 —— 查关系失败也至少清本人缓存
+        pass
+    for uid in ids:
+        invalidate(uid)
+
+
 def _compute_downstream(user_id: str, max_depth: int = 6) -> Set[str]:
     """BFS：从 user_id 出发，找所有「沿 reports_to 向下」能到达的下级。
 

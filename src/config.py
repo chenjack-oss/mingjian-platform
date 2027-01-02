@@ -306,6 +306,9 @@ class Settings:
     # 客户端并发闸门：**必须 ≤ 服务端 CapacityLimiter（默认 4）**。
     # 客户端不限流 = 请求在服务端排队却仍占着本地协程与连接，表现为"没崩但全变慢"。
     agentic_rag_concurrency: int = 4
+    # Agentic RAG 业务接口的 API Key（对应 RAG 服务端的 RAG_API_KEY）：
+    # 客户端以 `X-API-Key` 头发送；留空 = 不发（服务端未配 key 时仅允许本机/容器直连）。
+    agentic_rag_api_key: str = ""
 
     # ---------- 本地 trace 兜底（P7）----------
     # Langfuse 没配 Key 时整条观测链是 no-op，排查"这次为什么慢"完全没数据。
@@ -452,6 +455,7 @@ class Settings:
             agentic_rag_timeout=float(_env("MJ_AGENTIC_RAG_TIMEOUT", "110")),
             agentic_rag_connect_timeout=float(_env("MJ_AGENTIC_RAG_CONNECT_TIMEOUT", "5")),
             agentic_rag_concurrency=int(_env("MJ_AGENTIC_RAG_CONCURRENCY", "4")),
+            agentic_rag_api_key=_env("MJ_AGENTIC_RAG_API_KEY", ""),
             trace_local=_env_bool("MJ_TRACE_LOCAL", True),
             trace_dir=_env("MJ_TRACE_DIR", "./.data/traces"),
         )

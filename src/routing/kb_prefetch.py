@@ -104,13 +104,17 @@ async def _lookup(query: str, top_k: int = 5) -> Dict[str, Any]:
     StructuredTool（实测给每次预检索多加 100~400ms）；只需一次 JSON-RPC 调用。
     配置里没有 rag server 时退回 langchain_tools（兼容单 server 部署与测试）。
     """
+    from src.capabilities import rag_identity
     from src.mcp_client import client as _mc
 
+    # F2②：预检索也必须带用户身份（否则 kb_lookup 拉到全员可见的片段，
+    # 等于绕过文档级权限——预检索的片段会直接贴进提示词）。
+    _args = {"query": query, "top_k": top_k}
+    _args.update(rag_identity.tool_args())
     try:
         names = _mc.server_names()
         if "rag" in names:
-            res, _ms = await _mc.raw_call("kb_lookup", {"query": query, "top_k": top_k},
-                                          server="rag")
+            res, _ms = await _mc.raw_call("kb_lookup", _args, server="rag")
             return _as_dict(res)
     except Exception as e:  # noqa: BLE001 退回旧路径
         logger.warning(f"[kb_prefetch] raw_call 失败，退回 langchain_tools: {type(e).__name__}: {e}")
@@ -118,7 +122,11 @@ async def _lookup(query: str, top_k: int = 5) -> Dict[str, Any]:
     tool = next((t for t in tools if getattr(t, "name", "") == "kb_lookup"), None)
     if tool is None:
         return {}
-    res = await tool.ainvoke({"query": query, "top_k": top_k})
+    _schema = getattr(tool, "args_schema", None)
+    _fields = set((getattr(_schema, "model_fields", {}) or {}).keys()) if _schema is not None else set()
+    _call_args = {"query": query, "top_k": top_k}
+    _call_args.update(rag_identity.tool_args(_fields))
+    res = await tool.ainvoke(_call_args)
     return _as_dict(res)
 
 

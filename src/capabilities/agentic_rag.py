@@ -128,11 +128,16 @@ def _ensure_client() -> httpx.AsyncClient:
                 asyncio.get_event_loop().create_task(_client.aclose())
             except Exception:  # 换 loop 时关不掉就算了，交给 GC
                 pass
+        _headers = {}
+        _api_key = (getattr(settings, "agentic_rag_api_key", "") or "").strip()
+        if _api_key:
+            _headers["X-API-Key"] = _api_key
         _client = httpx.AsyncClient(
             base_url=_BASE_URL,
             timeout=httpx.Timeout(_TIMEOUT, connect=_CONNECT_TIMEOUT),
             limits=httpx.Limits(max_connections=_MAX_CONCURRENCY,
                                 max_keepalive_connections=_MAX_CONCURRENCY),
+            headers=_headers or None,
         )
         _client_loop = loop
     return _client
@@ -216,12 +221,16 @@ async def query(question: str, top_k: int = 5,
     sem = _ensure_sem()
     client = _ensure_client()
     last_err: Optional[str] = None
+    # F2②：带当前用户身份（服务端从 ContextVar+DB 取，模型的输入无法伪造它），
+    # 否则 RAG 侧 bind_visibility 永远拿不到用户 → 文档级 ACL 形同虚设。
+    from src.capabilities import rag_identity
+    _ident_headers = rag_identity.http_headers() or None
 
     for attempt in range(_RETRY_ON_CONNECT + 1):
         t0 = time.perf_counter()
         try:
             async with sem:  # 纪律 1：客户端闸门
-                resp = await client.post("/agent/query", json=body)
+                resp = await client.post("/agent/query", json=body, headers=_ident_headers)
         except (httpx.ConnectError, httpx.ConnectTimeout) as e:
             last_err = f"{type(e).__name__}: {e}"
             logger.warning("[agentic-rag] 连接失败(%d/%d): %s", attempt + 1,

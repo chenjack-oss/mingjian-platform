@@ -143,4 +143,12 @@ def update_user(user_id: str, raw: Dict[str, Any]) -> Dict[str, Any]:
     updated = repo.update_user(user_id, new)
     diff = "; ".join(f"{k}:{old}->{val}" for k, (old, val) in changed.items())
     repo.add_audit(user_id, "user_update", target=user_id, detail=f"by=admin; {diff}")
+    # 鉴权输入变更（角色/部门/状态/密级）→ 失效 ReBAC 下级集合缓存链路（含其上级）。
+    # 失败静默：缓存失效不能阻断管理操作，最坏由 TTL(300s) 兜底。
+    if set(changed) & {"dept_id", "role", "status", "secret_clearance"}:
+        try:
+            from src.authz import rebac_cache
+            rebac_cache.invalidate_chain(user_id)
+        except Exception:  # noqa: BLE001
+            pass
     return {"user": public_user(updated), "changed": changed}

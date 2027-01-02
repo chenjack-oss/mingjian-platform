@@ -112,6 +112,8 @@ services:
       # 客户端超时必须小于服务端的 120s，否则拿不到服务端 504，分不清"真慢"和"断网"
       MJ_AGENTIC_RAG_TIMEOUT: "110"
       MJ_AGENTIC_RAG_CONCURRENCY: "4"
+      # 业务接口 API Key（RAG 服务的 RAG_API_KEY）：明辨 → RAG 的 /agent/query 带 X-API-Key
+      MJ_AGENTIC_RAG_API_KEY: ${RAG_API_KEY:-}
       # P8：容器里日志必须带级别与模块名，否则排障时一堆输出分不清先后
       MJ_LOG_LEVEL: INFO
       # P8：Langfuse 缺席时把 trace 落到本地 JSONL（挂卷后重启不丢）
@@ -173,6 +175,8 @@ services:
       # （记忆是明辨自己的核心能力，不该绑在「知识库服务」的可用性上）
       BGE_M3_PATH: /opt/models/bge-m3
       MJ_EMBEDDING_BACKEND: bge-m3
+      # worker 里也会走 HTTP 通道调 RAG（kb-analyst），同样要带 API Key
+      MJ_AGENTIC_RAG_API_KEY: ${RAG_API_KEY:-}
       # 允许用宿主机环境变量临时覆盖，方便做混沌实验
       # （例：MJ_TASK_VISIBILITY_TIMEOUT=60 docker compose up -d worker，
       #   用来验证"worker 被 kill 后任务会被重新投递"）
@@ -230,6 +234,8 @@ services:
       LOCAL_INDEX_DIR: /opt/agentic-rag/.index/local_norefine
       # 关闭观测：镜像里没装 langfuse（可选依赖），总开关关掉最省心
       USE_LANGFUSE: "false"
+      # 业务接口鉴权（/agent/query、/chunks）：与明辨 api 的 MJ_AGENTIC_RAG_API_KEY 同值
+      RAG_API_KEY: ${RAG_API_KEY:-}
     volumes:
       - /home/ubuntu/agentic-rag:/opt/agentic-rag:ro
       - /home/ubuntu/models:/opt/models:ro

@@ -20,7 +20,7 @@
 |---|---|
 | 认证与密钥 | API Key 仅存 sha256、明文只显示一次；Key 过期（`MJ_KEY_TTL_DAYS`）；轮换宽限期（旧 Key 进 `prev_key_hash` 并限时失效）；停用用户立即 401 |
 | 接入方应用 | `apps` + `app_keys`：应用凭证独立前缀 `mj_app_`，可多把/带 label/过期/宽限期轮换/吊销/最后使用时间；scope 最小权限（`chat/files/usage/memory`），缺 scope 403，**管理类接口对应用凭证一律 403**（仅 `/v1/me` 等只读元信息豁免）；应用级每日配额独立记账；停用应用或其 owner 立即 401 |
-| 授权 | `src/authz/`：ABAC（租户/部门/角色/密级四维）+ ReBAC（`reports_to` 上级看下级，BFS 深度 6，Redis 缓存 TTL 300s，挂了回退实时遍历）；Tool Gateway 三级鉴权（工具白名单默认拒 / 文档密级 / 参数归属）；写操作二次确认 token 绑参数指纹（sha256 前 16 位，TTL 300s，单次消费） |
+| 授权 | `src/authz/`：ABAC（属性：部门 `dept_id` / 角色 / 密级 1~3 / 文档 `owner_id`，`can_access` 四规则：owner / 公开 / 同部门且密级达标 / hr·admin 跨部门且密级达标，未知角色密级兜底 1 fail-closed）+ ReBAC（`reports_to` 上级看下级，BFS 深度 6，Redis 缓存 TTL 300s，挂了回退实时遍历；`invalidate_chain` 在成员移除/调部门/改鉴权字段时主动清本人及祖先管理者缓存）；Tool Gateway 三级鉴权（工具白名单默认拒 / 文档密级 / 参数归属）；写操作二次确认 token 绑参数指纹（sha256 前 16 位，TTL 300s，单次消费）；**知识库检索身份透传**（`capabilities/rag_identity.py`：HTTP `X-User-*` 头 / MCP `user_*` 参数由服务端从 ContextVar+DB 注入并覆盖模型自报值，只注入 schema 存在的字段；`MJ_AGENTIC_RAG_API_KEY` 以 `X-API-Key` 调 RAG 业务接口） |
 | 配额与限流 | 令牌桶速率限流（按 user，Redis 缺席时有界本地桶兜底）；两层每日配额硬限流（个人配额 + 组织共享池，UTC 日界，429 带 `Retry-After` 与分层 `X-Quota-*` / `X-Org-Quota-*` 头）；拒绝按 `scope × dimension` 记 Prometheus `mj_quota_exceeded_total` |
 | 传输与浏览器侧 | CORS 可配置（`MJ_ENV=production` 且未配 `MJ_CORS_ORIGINS` 时 fail-closed；跨源方法与请求头白名单收敛）；安全响应头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、CSP（`script-src 'self'` + `style-src 'self'`，均无 unsafe-inline、无行内 style 属性 / `frame-ancestors 'none'` / `object-src 'none'` / `base-uri 'self'` / `connect-src 'self'`）、`Referrer-Policy: no-referrer`、`Permissions-Policy` 关闭传感器/支付、`Cross-Origin-Opener-Policy: same-origin`；前端拆为 HTML 壳 + 白名单静态资源 `/app.css` `/app.js` `/js/{name}`（15 个功能模块，不拼用户路径，无路径穿越）；`/v1/*` 响应 `Cache-Control: no-store`；HTTPS 请求（含反代 `X-Forwarded-Proto: https`）下发 HSTS |
 | 输入与文件 | 上传单文件上限（`MJ_MAX_UPLOAD_MB`，API 层**分块读、超限立刻 413**，不再先整包读进内存） + 单用户存储总量配额（`MJ_STORAGE_QUOTA_MB`，默认 500MB，**上传原件与 `write_document` 生成产物共用同一额度**：上传超额 413 不落盘不记账、产物超额拒写不落盘；`GET /v1/files` 返回 `storage` 已用/上限/剩余及 `upload_bytes`/`artifact_bytes` 分解；0=不限）；产物列表 `GET /v1/sessions/{id}/artifacts` 只列本会话 `.md` 产物并排除上传原件，`DELETE /v1/sessions/{id}/artifacts/{name}` 单删文件 + 写 `artifact_delete` 审计并立即释放配额（校验复用下载的 `resolve_artifact_path`，上传原件冒名/路径穿越统一 404，删会话/一键清空仍整体释放）；列表接口 limit 统一收敛（会话/文件 1~500、任务 1~200，负数不再等价无限制）；**上传类型白名单**（只收解析链路支持的文本/办公文档，其余 400 不落盘）；文件名净化（basename、控制/文件系统保留字符替换、按 UTF-8 字节上限 180 截断防超 255 字节路径上限）+ 产物下载路径穿越校验 + 会话归属校验；上传原件下载固定 `application/octet-stream` + `Content-Disposition: attachment`（防 .html/.svg 同源内联渲染）；生成产物写入前过同步输出闸门、下载时按当前策略重判（见下）；下载/产物不返回服务器绝对路径；Markdown 渲染前端转义（防 XSS） |
@@ -40,10 +40,11 @@
 - [ ] 网关层注入并剥离 `X-Org-Id`（若对外暴露租户上下文）
 - [ ] `.env` 不入库（已 `.gitignore`）；数据库口令非默认值
 - [ ] 定期轮换 API Key 与管理员令牌（管理后台可一键轮换，旧 Key 有宽限期）
+- [ ] 若 Agentic RAG 服务端配置了 `RAG_API_KEY`，明辨 api / worker 需设同值 `MJ_AGENTIC_RAG_API_KEY`（docker compose 由同一 `RAG_API_KEY` 注入），否则 `/agent/query` 返回 401；未配置时留空即可
 
 ## 5. 已知边界与未覆盖（诚实披露）
 
-- **知识库检索没有 chunk 级访问控制（架构边界，2026-12-17 决策不做）**：`kb_search` 等 RAG 工具未携带用户身份，文档级密级过滤尚未下沉到检索侧；KB 语料是单租户共享库、文档/片段没有 `owner/dept/secret_level` 这类 ACL 字段，网关层只能做工具级/参数级鉴权。要做必须先在 Agentic RAG 侧建文档级 ACL 模型 + 重索引 + 透传用户身份，属跨仓另立项（见 `docs/QA_SMALL_ISSUES.md`）。
+- **知识库检索的 chunk 级过滤仍取决于 Agentic RAG 侧（架构边界，2026-12-17 决策；2027-01-02 更新）**：明辨侧三条检索通道（HTTP `/agent/query`、MCP 预检索 `kb_lookup`、`kb_*` 工具）已统一由服务端透传当前用户身份（`userId/role/dept/clearance` 四元组，覆盖模型自报值，防 prompt 注入伪造 `role=hr`），并支持用 `X-API-Key`（`MJ_AGENTIC_RAG_API_KEY`）调 RAG 业务接口；但文档/片段的 `owner/dept/secret_level` ACL 字段与过滤逻辑仍在 Agentic RAG 仓（需其建文档级 ACL 模型 + 重索引），明辨侧不单独决定可见性，RAG 未启用 ACL 时身份只记录不拦截（见 `docs/QA_SMALL_ISSUES.md`）。
 - **CSP `script-src` / `style-src` 均已收紧为 `'self'`（2026-12-17 前端三刀）**：前端已是 HTML 壳 + `/app.css` + 入口 `/app.js` + 15 个 `js/*.js` 功能模块；静态壳与 JS 生成 HTML 中的 `style="..."` 行内属性全部迁为 `app.css` 工具类/组件类，显隐统一 `hidden` 属性，动态宽高用 `data-w`/`data-h` + CSSOM 赋值，故 `style-src` 不再需要 `'unsafe-inline'`（`img-src`/`font-src` 仍允许 `data:` 给 favicon 内联 SVG）；CSSOM 逐属性赋值（如 `el.style.height`）不受 CSP `style-src` 限制，属浏览器规范行为。
 - **配额是「入口检查 + 完成记账」**：并发在途请求可能造成 ≤ 并发数量级的瞬时越界，不做分布式预占/令牌预留。
 - **应用 Key 以 owner 用户身份访问其工作区**：同一 owner 的多个应用共享 owner 的会话/文件/记忆数据域（应用级独立边界是凭证/scope/配额/用量/成本/审计，不是数据所有权隔离）；应用管理目前仅平台管理员（`X-Admin-Token`）可操作，未开放用户自助创建。
